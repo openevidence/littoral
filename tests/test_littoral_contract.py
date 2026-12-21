@@ -101,10 +101,12 @@ def mini_index(tmp_path_factory: pytest.TempPathFactory):
 
 
 def test_version_and_cli_help():
-    assert littoral.__version__ == "0.3.2"
+    assert littoral.__version__ == "0.4.0"
     p = subprocess.run([sys.executable, "-m", "littoral.cli", "--version"], capture_output=True, text=True)
     assert p.returncode == 0
-    assert "0.3.2" in p.stdout
+    assert littoral.__version__ in p.stdout
+    pn = subprocess.run([str(littoral.get_binary()), "--version"], capture_output=True, text=True)
+    assert pn.returncode == 0 and littoral.__version__ in pn.stdout, (pn.returncode, pn.stdout, pn.stderr)
 
 
 def test_reference_twin_math():

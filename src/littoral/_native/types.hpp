@@ -17,7 +17,7 @@
 
 namespace litd {
 
-static constexpr const char* VERSION_STR = "0.3.2";
+static constexpr const char* VERSION_STR = "0.4.0";
 static constexpr char IDX_MAGIC[16] = {
     'L','I','T','T','O','R','A','L','_','I','D','X','_','0','0','1'
 };
@@ -95,10 +95,10 @@ static constexpr uint64_t MIN_UNIQUE_READS = 3;
 static constexpr uint32_t MIN_OBS_BINS = 3;
 static constexpr double MIN_UNIFORMITY_UNIQ = 0.40;
 static constexpr double MIN_UNIFORMITY_BEST = 0.25;
-static constexpr double MIN_UNIFORMITY_RAW = 0.10;
 static constexpr double SPECIES_ANI_CUTOFF = 0.95;
 static constexpr double GENUS_ANI_CUTOFF = 0.86;
 static constexpr double FAMILY_ANI_CUTOFF = 0.78;
+static constexpr double ALPHA_RANK = 0.05;
 static constexpr double ANI_Z_95 = 1.6448536269514722;
 static constexpr double LCA_GENUS_MAJORITY = 0.75;
 
@@ -764,6 +764,8 @@ struct RadixTableView {
                        uint64_t& inline_buf) const noexcept {
         if (!valid) return false;
         uint64_t key = h >> key_shift;
+        const uint64_t max_key = 1ULL << (64 - key_shift);
+        if (key >= max_key) return false;
         uint32_t pre = static_cast<uint32_t>(key >> 32);
         uint32_t suf = static_cast<uint32_t>(key & 0xFFFFFFFFULL);
         uint32_t lo = prefix[pre];

@@ -253,7 +253,7 @@ int main() {
 
 
 def _compile_cpp_helper(tmp_path: Path, code: str, name: str) -> Path:
-    nat = Path(__file__).resolve().parents[1] / "src/littoral/_native"
+    nat = _native_dir()
     src = tmp_path / f"{name}.cpp"
     exe = tmp_path / name
     src.write_text(code)
@@ -372,10 +372,10 @@ def test_f2_discordant_host_rejected_and_f3_dual_and_host_se_scaling(tmp_path: P
 
 
 def test_fast_path_only_host_ooa_excludes_low_fraction_reads(tmp_path: Path):
-    """Pins fast-path-only host OOA (reads failing frac >= host_min_frac excluded).
+    """Pins exact fast-path-truncated host OOA stopping time m_req_fast(n).
 
-    On uniform 2 kb reads at 13% error, fast-path-only gives a conservative downward shift
-    (~0.116 vs. ~0.130 if slow-path accum_host_ooa is restored), while 4% error stays unbiased.
+    On uniform 2 kb reads at 4% and 13% error, conditioning strictly on the fast-path stopping
+    time eliminates the -0.014 truncation bias without re-admitting slow-path reads.
     """
     rng = random.Random(5151)
     alph = "ACGT"
@@ -407,4 +407,4 @@ def test_fast_path_only_host_ooa_excludes_low_fraction_reads(tmp_path: Path):
     s4 = run_err(0.04, 1500, "e04")
     s13 = run_err(0.13, 3000, "e13")
     assert s4["error_rate_source"] == "host" and abs(s4["estimated_error_rate"] - 0.04) < 0.004, s4
-    assert s13["error_rate_source"] == "host" and 0.100 <= s13["estimated_error_rate"] <= 0.1235, s13
+    assert s13["error_rate_source"] == "host" and abs(s13["estimated_error_rate"] - 0.13) < 0.008, s13

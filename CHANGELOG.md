@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0] — 2026-12-20
+
+### Added
+- **Certified active-set SQP + cost-based matrix-free primal-dual PCG EM solver (`stats.hpp`):** Union-Find connected components, nats-scaled stopping certificate `N * log1p(gap) < 1e-3` nats (`em_nats_gap` emitted in `summary.json`), extended-precision drift-free line search, cancellation-free `gs - H*(y - x0)` SQP residuals and shift-invariant `gd = sum (long double)(gs - 1.0) * (y - x0)` (fixing a stall at `kkt = 3.3e-10` on `strmgCAMI2_sample_0`), and exact per-iteration flop-cost routing to a permutation-invariant, tie-symmetric simultaneous diagonal-MM + Jacobi-PCG solver with explicit non-convergence exit. Achieves `0/19` non-converged on open `bb_eval` (was `4/19`; runtime `1,424 s -> 529 s`, `2.69x` faster) and `6/6` converged on 48.8 GB `bb_refseq_8500` CAMI II (was `0/6`; `8.0x` faster mmap / `6.1x` faster stream overall).
+- **Read-once streaming projection (`stream_index.hpp`, `--index-mode auto|mmap|stream`):** Streams unmodified Format v2 `.lit` indexes in a single verified pass with `POSIX_FADV_DONTNEED` and unlinked temp spill files (`17.0 MiB` `VmHWM` under a `256 MiB` `RLIMIT_AS` join on 48.8 GB `bb_refseq_8500`; `1.57–3.65 GiB` end-to-end vs. `47–48 GiB` `mmap`, `100%` byte-identical 4 TSVs; `232/232` static bit-flips and `5/5` read-once boundary probes verified). Adds `prefix[2^22] == n_keys` check on open and `key < 2^54` guard.
+- **Zero-magic-constant read-level chimera filter (`profiler.hpp`):** Rejects fragments where `fd2 > 0 && fd2 >= cd2` (order-, RC-, and mate-swap-invariant). Reduces `mapped_structureless` 5x30-bp chimeric species calls from `0/0/17` (`first40`) and `0/17/66` (`all305`) to **`0/0/0` on both `Q40` and `Q8`**.
+- **CLI flags `--alpha` (default `0.01`) and `--alpha-rank` (default `0.05`):** Exposes both declared operating-point levels (and Python `profile()`/`classify()` kwargs), rejecting out-of-range values with exit code `2`.
+- **Permanent regression tests (`61` tests total):** Added `tests/test_v040_c1.py`, `tests/test_v040_c2_stream.py`, and `tests/test_v040_debt.py`; aligned `tests/test_v032_regressions.py:_compile_cpp_helper` with `_native_dir()`.
+
+### Changed
+- **Eliminated `MIN_UNIFORMITY_RAW = 0.10` (`18 -> 17` open cliffs):** Recovers VZV `3050294` (`SRR8580949`, `ANI = 0.99744`, `log10 BF = 19.336`) and *S. epidermidis* `1282` (both competitively confirmed), with `0` trap/null FPs.
+- **Exact fast-path-only host stopping time `m_req_fast(n)` + `inv_norm_sf` + Cochran–Birge pooling:** Cuts 2 kb uniform-error host bias at 13% error from `-0.0142` to `+0.0008` (`max |bias| = 0.0008`), eliminates hardcoded `Z_99` literals via safeguarded Newton `inv_norm_sf`, uses Bonferroni `inv_norm_sf(alpha / max(1, n_ub))` for host-vs-`theta_ub` consistency (`27/27` real human-host samples retained, up from `25/27`), and replaces `k = 2` DerSimonian–Laird with fixed-effect inverse-variance pooling and Cochran–Birge SE.
+- **Fixed `v0.3.2` non-blocking metadata nits:** Updated `C3_CONSTANT_AUDIT.md`, the open constant-cliff list, and `benchmarks/numbers.json` to match `v0.4.0` `src/` tree `fbf5f0b6c609d2b66d2b1c71d9c50629e0d5cdc7` and `61` tests (`17` open cliffs + `2` declared CLI levels).
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed
@@ -14,7 +28,7 @@
 - **Additive `summary.json` fields (`species.tsv` columns `0..15` unchanged):** `estimated_error_rate_se`, `estimated_error_rate_lo`, `estimated_error_rate_hi`, `error_rate_source`, and `index_canonical_contigs`.
 - **Compiler determinism:** Added `-ffp-contract=off` in `_backend.py` and `CMakeLists.txt` (0 FMA instructions across GCC and Clang; 3-toolchain byte-exact 4-TSV parity).
 - **Permanent regression tests (`tests/test_v032_regressions.py`, now 51 tests total):** Pins all four TSV headers verbatim, verifies canonical `.lit` byte-identity (true IUPAC and naive ACGT RC + full shuffle + mixed case) and duplicate `genome_id` rejection, verifies zero low-ANI species calls and quality-swap invariance, and runs forced-wrap capacity-guard + C++ Strong-Markov symmetry tests. Updated `tests/test_v031_regressions.py:165` mosaic-sister threshold from `< 0.946` to `< 0.95` (retaining `assert called == 0`; `ani = 0.94836` under `F1` projection vs. `0.94436` midpoint).
-- **Constant-cliff audit expanded to 37 constants (`C3_CONSTANT_AUDIT.md`):** `18` open `CLIFF/HEURISTIC` rows (incl. `MIN_UNIFORMITY_RAW` promoted from 22-clinical-run sweep: `+2/-0` at `0.05`, `+0/-8` at `0.20`) (exact 1:1 parity with `KEPT_CLIFFS.md`: `DISCORDANT_UNPAIRED_OOA_WEIGHT` removed; 4 newly swept non-zero rows `MAX_SPECIES_PER_KEY`, `MAX_AMR_POSTINGS`, `SIGMA_HOST_BIO`, `MAX_OCC_PER_GENOME` added; `SIG_DIV_HALF` & `BEST_QDLL_CUTOFF` & `Z_99` are `0/0/0/0`) plus `2` accepted declared operating-point levels (`ALPHA_FDR = 0.01` and `ANI_Z_95 = 1.6448536`; `--alpha` and `--alpha-rank` planned for v0.4.0).
+- **Constant-cliff audit expanded to 37 constants (`C3_CONSTANT_AUDIT.md`):** `18` open `CLIFF/HEURISTIC` rows (incl. `MIN_UNIFORMITY_RAW` promoted from 22-clinical-run sweep: `+2/-0` at `0.05`, `+0/-8` at `0.20`) (exact 1:1 parity with the open constant-cliff list: `DISCORDANT_UNPAIRED_OOA_WEIGHT` removed; 4 newly swept non-zero rows `MAX_SPECIES_PER_KEY`, `MAX_AMR_POSTINGS`, `SIGMA_HOST_BIO`, `MAX_OCC_PER_GENOME` added; `SIG_DIV_HALF` & `BEST_QDLL_CUTOFF` & `Z_99` are `0/0/0/0`) plus `2` accepted declared operating-point levels (`ALPHA_FDR = 0.01` and `ANI_Z_95 = 1.6448536`; `--alpha` and `--alpha-rank` planned for v0.4.0).
 
 ## [0.3.1] — 2026-12-20
 

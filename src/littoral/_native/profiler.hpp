@@ -6,6 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -33,11 +38,26 @@
 
 #include "chainer.hpp"
 #include "index_io.hpp"
+#include "stream_index.hpp"
 #include "io_util.hpp"
 #include "stats.hpp"
 #include "types.hpp"
 
 namespace litd {
+
+enum class IndexMode : uint8_t {
+    AUTO = 0,
+    MMAP = 1,
+    STREAM = 2,
+};
+
+inline const char* index_mode_name(IndexMode m) noexcept {
+    switch (m) {
+        case IndexMode::MMAP: return "mmap";
+        case IndexMode::STREAM: return "stream";
+        default: return "auto";
+    }
+}
 
 struct ProfileConfig {
     std::string index_path;
@@ -45,8 +65,17 @@ struct ProfileConfig {
     std::string r2_path;
     std::string out_dir;
     int threads = 1;
+    double alpha = ALPHA_FDR;
+    double alpha_rank = ALPHA_RANK;
     bool emit_unclassified = false;
     bool emit_reads = false;
+    IndexMode index_mode = IndexMode::AUTO;
+    // Pure runtime/memory scaling knobs (100% mathematically bit-identical outputs):
+    // 0 = auto power-of-2 stripe count from main_tbl size (<= 192 MiB/stripe);
+    // 1 = force inline random-mmap; 16..256 = force striped lookup (for unit testing).
+    uint32_t stripe_count_override = 0;
+    size_t stripe_ram_budget = 256ULL << 20;
+    uint64_t stream_window_units = 0;
 };
 
 namespace pdetail {
@@ -378,6 +407,471 @@ struct EmitInfo {
     uint32_t n_seeds = 0;
 };
 
+// Read available RAM from /proc/meminfo (MemAvailable) bounded by cgroup v2/v1 headroom when present.
+inline uint64_t get_available_ram_bytes() noexcept {
+    uint64_t avail = 0ULL;
+    #ifdef __linux__
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char buf[256];
+        while (std::fgets(buf, sizeof(buf), f)) {
+            unsigned long long kb = 0;
+            if (std::strncmp(buf, "MemAvailable:", 13) == 0 && std::sscanf(buf + 13, "%llu", &kb) == 1) {
+                avail = static_cast<uint64_t>(kb) * 1024ULL;
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    auto read_u64_file = [](const char* path, uint64_t& out) noexcept -> bool {
+        FILE* f = std::fopen(path, "r");
+        if (!f) return false;
+        char buf[128];
+        bool ok = false;
+        if (std::fgets(buf, sizeof(buf), f)) {
+            if (std::strncmp(buf, "max", 3) != 0) {
+                unsigned long long v = 0;
+                if (std::sscanf(buf, "%llu", &v) == 1) {
+                    out = static_cast<uint64_t>(v);
+                    ok = true;
+                }
+            }
+        }
+        std::fclose(f);
+        return ok;
+    };
+    uint64_t cg_max = 0, cg_cur = 0;
+    if (read_u64_file("/sys/fs/cgroup/memory.max", cg_max) && cg_max > 0ULL && cg_max < (1ULL << 60)) {
+        (void)read_u64_file("/sys/fs/cgroup/memory.current", cg_cur);
+        const uint64_t cg_head = (cg_max > cg_cur) ? (cg_max - cg_cur) : 0ULL;
+        avail = (avail > 0ULL) ? std::min(avail, cg_head) : cg_head;
+    } else if (read_u64_file("/sys/fs/cgroup/memory/memory.limit_in_bytes", cg_max) && cg_max > 0ULL && cg_max < (1ULL << 60)) {
+        (void)read_u64_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", cg_cur);
+        const uint64_t cg_head = (cg_max > cg_cur) ? (cg_max - cg_cur) : 0ULL;
+        avail = (avail > 0ULL) ? std::min(avail, cg_head) : cg_head;
+    }
+    #elif defined(_SC_AVPHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = ::sysconf(_SC_AVPHYS_PAGES);
+    const long psz = ::sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psz > 0) avail = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz);
+    #endif
+    return avail;
+}
+
+// Read cgroup memory.peak in MiB when readable (Linux cgroup v2 / v1); returns -1.0 if unavailable.
+inline double get_cgroup_memory_peak_mb() noexcept {
+    #ifdef __linux__
+    const char* paths[2] = {
+        "/sys/fs/cgroup/memory.peak",
+        "/sys/fs/cgroup/memory/memory.max_usage_in_bytes"
+    };
+    for (const char* p : paths) {
+        if (FILE* f = std::fopen(p, "r")) {
+            unsigned long long bytes = 0;
+            int n = std::fscanf(f, "%llu", &bytes);
+            std::fclose(f);
+            if (n == 1 && bytes > 0ULL) return static_cast<double>(bytes) / (1024.0 * 1024.0);
+        }
+    }
+    #endif
+    return -1.0;
+}
+
+// Pure O(main_tbl / P) runtime/memory scaling rule: 100% bit-identical for every P >= 1.
+inline uint32_t compute_stripe_count(uint64_t main_tbl_bytes, uint32_t override_p) noexcept {
+    if (override_p >= 1U) {
+        if (override_p == 1U) return 1U;
+        uint32_t p = 16U;
+        while (p < override_p && p < 256U) p <<= 1;
+        return p;
+    }
+    constexpr uint64_t TARGET_STRIPE_BYTES = 192ULL << 20;
+    uint32_t p = 16U;
+    while (p < 256U && ((main_tbl_bytes + p - 1ULL) / p) > TARGET_STRIPE_BYTES) p <<= 1;
+    return p;
+}
+
+// 16-byte cache-line-aligned query record for single-sweep hash-striped/streamed radix lookup.
+struct StripeQuery {
+    uint64_t key54_flags; // [0..53]: k54, [54]: mate, [55]: is_rev, [56..63]: pos >> 16
+    uint32_t frag_id;
+    uint16_t sync_idx;
+    uint16_t pos_lo;
+
+    static inline StripeQuery pack(uint64_t h, uint32_t frag_id_, uint8_t mate,
+                                   uint8_t is_rev, uint32_t pos, uint16_t sidx) noexcept {
+        const uint64_t k54 = h >> KEY54_SHIFT;
+        const uint64_t hi_pos = static_cast<uint64_t>((pos >> 16) & 0xFFU);
+        StripeQuery q;
+        q.key54_flags = k54
+                      | (static_cast<uint64_t>(mate & 1U) << 54)
+                      | (static_cast<uint64_t>(is_rev & 1U) << 55)
+                      | (hi_pos << 56);
+        q.frag_id = frag_id_;
+        q.sync_idx = sidx;
+        q.pos_lo = static_cast<uint16_t>(pos & 0xFFFFU);
+        return q;
+    }
+    inline uint64_t key54() const noexcept { return key54_flags & ((1ULL << 54) - 1ULL); }
+    inline uint8_t mate() const noexcept { return static_cast<uint8_t>((key54_flags >> 54) & 1ULL); }
+    inline uint8_t is_rev() const noexcept { return static_cast<uint8_t>((key54_flags >> 55) & 1ULL); }
+    inline uint32_t pos() const noexcept {
+        return (static_cast<uint32_t>(key54_flags >> 56) << 16) | static_cast<uint32_t>(pos_lo);
+    }
+};
+static_assert(sizeof(StripeQuery) == 16, "StripeQuery must be 16 bytes");
+
+// Fast L1-cached LSD radix sort of StripeQuery by its low `vary_bits` bits of key54.
+// Within stripe s (of 2^b stripes), all records share identical top b bits of key54.
+inline void sort_stripe_queries_by_key54(std::vector<StripeQuery>& sq,
+                                         std::vector<StripeQuery>& tmp,
+                                         int stripe_bits) {
+    const size_t n = sq.size();
+    if (n <= 1U) return;
+    if (n <= 4096U) {
+        std::sort(sq.begin(), sq.end(), [](const StripeQuery& a, const StripeQuery& b) noexcept {
+            return a.key54() < b.key54();
+        });
+        return;
+    }
+    const int vary_bits = std::max(1, 54 - std::max(0, stripe_bits));
+    tmp.resize(n);
+    StripeQuery* src = sq.data();
+    StripeQuery* dst = tmp.data();
+    int shift = 0;
+    while (shift < vary_bits) {
+        const int bits = std::min(10, vary_bits - shift);
+        const size_t buckets = size_t(1) << bits;
+        const uint64_t mask = (uint64_t(1) << bits) - 1ULL;
+        size_t cnt[1024];
+        std::memset(cnt, 0, buckets * sizeof(size_t));
+        for (size_t i = 0; i < n; ++i) {
+            ++cnt[(src[i].key54_flags >> shift) & mask];
+        }
+        size_t off = 0;
+        bool already_single = false;
+        for (size_t b = 0; b < buckets; ++b) {
+            const size_t c = cnt[b];
+            if (c == n) already_single = true;
+            cnt[b] = off;
+            off += c;
+        }
+        if (!already_single) {
+            for (size_t i = 0; i < n; ++i) {
+                const size_t b = static_cast<size_t>((src[i].key54_flags >> shift) & mask);
+                dst[cnt[b]++] = src[i];
+            }
+            std::swap(src, dst);
+        }
+        shift += bits;
+    }
+    if (src != sq.data()) {
+        sq.swap(tmp);
+    }
+}
+
+struct SurvFragHdr {
+    uint32_t frag_bp = 0;
+    uint32_t rlen1 = 0;
+    uint32_t rlen2 = 0;
+    uint32_t hh = 0;
+    uint32_t he = 0;
+    uint32_t elig_all = 0;
+    uint32_t elig_base = 0;
+    uint32_t frag_nq = 0;
+    uint64_t frag_qfp = 0;
+    uint32_t n_s1 = 0;
+    uint32_t n_s2 = 0;
+};
+
+struct FragChunkMem {
+    std::vector<SurvFragHdr> hdrs;
+    std::vector<uint64_t> hashes;
+    std::vector<uint32_t> pos_flags; // [0..29]: pos, [30]: is_rev, [31]: is_host
+
+    size_t bytes() const noexcept {
+        return hdrs.size() * sizeof(SurvFragHdr)
+             + hashes.size() * sizeof(uint64_t)
+             + pos_flags.size() * sizeof(uint32_t);
+    }
+    void clear_and_free() noexcept {
+        std::vector<SurvFragHdr>().swap(hdrs);
+        std::vector<uint64_t>().swap(hashes);
+        std::vector<uint32_t>().swap(pos_flags);
+    }
+};
+
+struct ChunkAnchor {
+    uint32_t local_slot; // (frag_id - chunk_base) * 2 + mate
+    Anchor anc;          // 16 bytes (raw read pos stored in dir_q until Pass 3 orientation flip)
+};
+static_assert(sizeof(ChunkAnchor) == 20, "ChunkAnchor must be 20 bytes");
+
+// Unlinked-FD temporary spill store under $TMPDIR.
+// Every scratch FD is unlinked immediately after mkstemp(), guaranteeing ZERO leftover files
+// on any error, bit-flip, SIGTERM, or SIGKILL while using at most 3 file descriptors total.
+struct UnlinkedSpool {
+    struct Extent {
+        uint64_t off;
+        uint32_t bytes;
+    };
+    struct FragLoc {
+        uint64_t off = 0;
+        uint64_t n_hdrs = 0;
+        uint64_t n_syn = 0;
+        bool spilled = false;
+    };
+
+    int stripe_fd = -1;
+    int frag_fd = -1;
+    int anc_fd = -1;
+    uint64_t stripe_off = 0;
+    uint64_t frag_off = 0;
+    uint64_t anc_off = 0;
+    std::mutex stripe_mu;
+    std::mutex anc_mu;
+    std::vector<std::vector<Extent>> stripe_ext;
+    std::vector<FragLoc> frag_loc;
+    std::vector<std::vector<Extent>> anc_ext;
+
+    UnlinkedSpool() = default;
+    ~UnlinkedSpool() { close_all(); }
+    UnlinkedSpool(const UnlinkedSpool&) = delete;
+    UnlinkedSpool& operator=(const UnlinkedSpool&) = delete;
+
+    static int open_unlinked_tmp(const char* tag, std::string& err) {
+        const char* td = std::getenv("TMPDIR");
+        std::string base = (td && td[0] != '\0') ? std::string(td) : std::string("/tmp");
+        while (base.size() > 1 && base.back() == '/') base.pop_back();
+        std::string tmpl = base + "/littoral_" + tag + "_XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        int fd = ::mkstemp(buf.data());
+        if (fd < 0) {
+            err = "cannot create temporary spill file in " + base + ": " + std::strerror(errno);
+            return -1;
+        }
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        if (::unlink(buf.data()) != 0) {
+            const int saved = errno;
+            ::close(fd);
+            err = "cannot unlink temporary spill file in " + base + ": " + std::strerror(saved);
+            return -1;
+        }
+        return fd;
+    }
+
+    static bool pwrite_exact(int fd, const void* src, size_t nbytes, uint64_t off, std::string& err) {
+        const unsigned char* p = static_cast<const unsigned char*>(src);
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t w = ::pwrite(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                err = std::string("spill write failed: ") + (w < 0 ? std::strerror(errno) : "short write");
+                return false;
+            }
+            done += static_cast<size_t>(w);
+        }
+        return true;
+    }
+
+    static bool pread_exact(int fd, void* dst, size_t nbytes, uint64_t off, std::string& err) {
+        unsigned char* p = static_cast<unsigned char*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t r = ::pread(fd, p + done, nbytes - done, static_cast<off_t>(off + done));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                err = std::string("spill read failed: ") + (r < 0 ? std::strerror(errno) : "unexpected EOF");
+                return false;
+            }
+            done += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
+    static void advise_dontneed(int fd, uint64_t off, uint64_t len) noexcept {
+        #ifdef __linux__
+        if (fd >= 0 && len > 0ULL) {
+            (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+        }
+        #else
+        (void)fd; (void)off; (void)len;
+        #endif
+    }
+
+    bool ensure_stripe_fd(size_t n_stripes, std::string& err) {
+        if (stripe_fd >= 0) return true;
+        stripe_fd = open_unlinked_tmp("stripes", err);
+        if (stripe_fd < 0) return false;
+        stripe_ext.assign(n_stripes, {});
+        return true;
+    }
+
+    bool append_stripe(size_t s, const void* data, size_t nbytes, std::string& err) {
+        if (nbytes == 0) return true;
+        if (stripe_fd < 0) { err = "stripe spill fd not initialized"; return false; }
+        const unsigned char* p = static_cast<const unsigned char*>(data);
+        size_t rem = nbytes;
+        while (rem > 0) {
+            const uint32_t take = static_cast<uint32_t>(std::min<size_t>(rem, 1ULL << 30));
+            uint64_t off = 0;
+            {
+                std::lock_guard<std::mutex> lk(stripe_mu);
+                off = stripe_off;
+                stripe_off += take;
+                stripe_ext[s].push_back({off, take});
+            }
+            if (!pwrite_exact(stripe_fd, p, take, off, err)) return false;
+            advise_dontneed(stripe_fd, off, take);
+            p += take;
+            rem -= take;
+        }
+        return true;
+    }
+
+    bool read_stripe(size_t s, std::vector<StripeQuery>& out, std::string& err) {
+        out.clear();
+        if (stripe_fd < 0 || s >= stripe_ext.size() || stripe_ext[s].empty()) return true;
+        uint64_t total_b = 0;
+        for (const auto& e : stripe_ext[s]) total_b += e.bytes;
+        if ((total_b % sizeof(StripeQuery)) != 0ULL) {
+            err = "corrupt stripe spill size";
+            return false;
+        }
+        out.resize(static_cast<size_t>(total_b / sizeof(StripeQuery)));
+        unsigned char* dst = reinterpret_cast<unsigned char*>(out.data());
+        uint64_t pos = 0;
+        for (const auto& e : stripe_ext[s]) {
+            if (!pread_exact(stripe_fd, dst + pos, e.bytes, e.off, err)) return false;
+            advise_dontneed(stripe_fd, e.off, e.bytes);
+            pos += e.bytes;
+        }
+        std::vector<Extent>().swap(stripe_ext[s]);
+        return true;
+    }
+
+    void close_stripes() noexcept {
+        if (stripe_fd >= 0) { ::close(stripe_fd); stripe_fd = -1; }
+        std::vector<std::vector<Extent>>().swap(stripe_ext);
+    }
+
+    bool write_frag_chunk(size_t cid, const FragChunkMem& fc, std::string& err) {
+        if (frag_fd < 0) {
+            frag_fd = open_unlinked_tmp("frags", err);
+            if (frag_fd < 0) return false;
+        }
+        if (cid >= frag_loc.size()) frag_loc.resize(cid + 1);
+        const uint64_t off0 = frag_off;
+        const size_t b_h = fc.hdrs.size() * sizeof(SurvFragHdr);
+        const size_t b_ha = fc.hashes.size() * sizeof(uint64_t);
+        const size_t b_pf = fc.pos_flags.size() * sizeof(uint32_t);
+        if (b_h > 0 && !pwrite_exact(frag_fd, fc.hdrs.data(), b_h, frag_off, err)) return false;
+        frag_off += b_h;
+        if (b_ha > 0 && !pwrite_exact(frag_fd, fc.hashes.data(), b_ha, frag_off, err)) return false;
+        frag_off += b_ha;
+        if (b_pf > 0 && !pwrite_exact(frag_fd, fc.pos_flags.data(), b_pf, frag_off, err)) return false;
+        frag_off += b_pf;
+        advise_dontneed(frag_fd, off0, frag_off - off0);
+        frag_loc[cid] = {off0, static_cast<uint64_t>(fc.hdrs.size()), static_cast<uint64_t>(fc.hashes.size()), true};
+        return true;
+    }
+
+    bool is_frag_spilled(size_t cid) const noexcept {
+        return cid < frag_loc.size() && frag_loc[cid].spilled;
+    }
+
+    bool read_frag_chunk(size_t cid, FragChunkMem& fc, std::string& err) {
+        fc.clear_and_free();
+        if (!is_frag_spilled(cid)) return true;
+        const auto loc = frag_loc[cid];
+        uint64_t cur = loc.off;
+        fc.hdrs.resize(static_cast<size_t>(loc.n_hdrs));
+        fc.hashes.resize(static_cast<size_t>(loc.n_syn));
+        fc.pos_flags.resize(static_cast<size_t>(loc.n_syn));
+        const size_t b_h = fc.hdrs.size() * sizeof(SurvFragHdr);
+        const size_t b_ha = fc.hashes.size() * sizeof(uint64_t);
+        const size_t b_pf = fc.pos_flags.size() * sizeof(uint32_t);
+        if (b_h > 0 && !pread_exact(frag_fd, fc.hdrs.data(), b_h, cur, err)) return false;
+        cur += b_h;
+        if (b_ha > 0 && !pread_exact(frag_fd, fc.hashes.data(), b_ha, cur, err)) return false;
+        cur += b_ha;
+        if (b_pf > 0 && !pread_exact(frag_fd, fc.pos_flags.data(), b_pf, cur, err)) return false;
+        cur += b_pf;
+        advise_dontneed(frag_fd, loc.off, cur - loc.off);
+        frag_loc[cid].spilled = false;
+        return true;
+    }
+
+    bool ensure_anc_fd(size_t n_chunks, std::string& err) {
+        if (anc_fd >= 0) return true;
+        anc_fd = open_unlinked_tmp("anchors", err);
+        if (anc_fd < 0) return false;
+        anc_ext.assign(n_chunks, {});
+        return true;
+    }
+
+    bool append_anc(size_t c, const void* data, size_t nbytes, std::string& err) {
+        if (nbytes == 0) return true;
+        if (anc_fd < 0) { err = "anchor spill fd not initialized"; return false; }
+        const unsigned char* p = static_cast<const unsigned char*>(data);
+        size_t rem = nbytes;
+        while (rem > 0) {
+            const uint32_t take = static_cast<uint32_t>(std::min<size_t>(rem, 1ULL << 30));
+            uint64_t off = 0;
+            {
+                std::lock_guard<std::mutex> lk(anc_mu);
+                off = anc_off;
+                anc_off += take;
+                anc_ext[c].push_back({off, take});
+            }
+            if (!pwrite_exact(anc_fd, p, take, off, err)) return false;
+            advise_dontneed(anc_fd, off, take);
+            p += take;
+            rem -= take;
+        }
+        return true;
+    }
+
+    bool read_anc(size_t c, std::vector<ChunkAnchor>& out, std::string& err) {
+        out.clear();
+        if (anc_fd < 0 || c >= anc_ext.size() || anc_ext[c].empty()) return true;
+        uint64_t total_b = 0;
+        for (const auto& e : anc_ext[c]) total_b += e.bytes;
+        if ((total_b % sizeof(ChunkAnchor)) != 0ULL) {
+            err = "corrupt anchor spill size";
+            return false;
+        }
+        out.resize(static_cast<size_t>(total_b / sizeof(ChunkAnchor)));
+        unsigned char* dst = reinterpret_cast<unsigned char*>(out.data());
+        uint64_t pos = 0;
+        for (const auto& e : anc_ext[c]) {
+            if (!pread_exact(anc_fd, dst + pos, e.bytes, e.off, err)) return false;
+            advise_dontneed(anc_fd, e.off, e.bytes);
+            pos += e.bytes;
+        }
+        std::vector<Extent>().swap(anc_ext[c]);
+        return true;
+    }
+
+    uint64_t total_spill_bytes() const noexcept {
+        return stripe_off + frag_off + anc_off;
+    }
+
+    void close_all() noexcept {
+        close_stripes();
+        if (frag_fd >= 0) { ::close(frag_fd); frag_fd = -1; }
+        if (anc_fd >= 0) { ::close(anc_fd); anc_fd = -1; }
+        std::vector<FragLoc>().swap(frag_loc);
+        std::vector<std::vector<Extent>>().swap(anc_ext);
+    }
+};
+
+inline bool is_regular_input_file(const std::string& path) noexcept {
+    struct stat st {};
+    return (::stat(path.c_str(), &st) == 0) && S_ISREG(st.st_mode);
+}
+
 // Dedicated persistent async producer streaming one FASTQ/FASTA input into 2 reusable arenas.
 // For gzipped FASTQ inputs, runs raw gzip inflate on its own thread into a 2-slot 2 MiB ring
 // so newline/record parsing never stalls inflate throughput.
@@ -564,6 +1058,9 @@ struct BloomQueryItem {
 };
 
 struct ThreadScratch {
+    struct FamSync { uint32_t pos; uint64_t fam; };
+    std::vector<FamSync> fam_sync1, fam_sync2;
+    std::vector<uint32_t> chim_pos;
     std::vector<Syncmer> s1[CLS_TILE], s2[CLS_TILE];
     std::vector<uint8_t> h1[CLS_TILE], h2[CLS_TILE];
     std::vector<Anchor> anc_pool;
@@ -767,6 +1264,16 @@ inline bool write_fq_gz(lit::StrictGzWriter& gz, std::string_view name,
 } // namespace pdetail
 
 inline int profile_reads(const ProfileConfig& cfg) {
+    if (!std::isfinite(cfg.alpha) || cfg.alpha <= 0.0 || cfg.alpha >= 0.5) {
+        std::cerr << "error: --alpha must be a finite number strictly in (0, 0.5)\n";
+        return lit::EXIT_INPUT_ERR;
+    }
+    if (!std::isfinite(cfg.alpha_rank) || cfg.alpha_rank <= 0.0 || cfg.alpha_rank >= 0.5) {
+        std::cerr << "error: --alpha-rank must be a finite number strictly in (0, 0.5)\n";
+        return lit::EXIT_INPUT_ERR;
+    }
+    const double alpha_fdr = cfg.alpha;
+    const double z_rank = inv_norm_sf(cfg.alpha_rank);
     const auto t_start = std::chrono::steady_clock::now();
     const bool is_pe = !cfg.r2_path.empty();
 
@@ -794,12 +1301,60 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
     }
 
-    // 2. Validate & open index BEFORE touching FASTQ (so empty FASTQ + missing index -> exit 2!).
+    // 2. Resolve index mode from available RAM vs index file size, then validate & open index
+    //    BEFORE touching FASTQ (so empty FASTQ + missing/corrupt index -> exit 2!).
+    const bool need_emit_early = (cfg.emit_unclassified || cfg.emit_reads);
+    IndexMode active_mode = cfg.index_mode;
+    {
+        struct stat idx_st {};
+        const uint64_t idx_fsize = (::stat(cfg.index_path.c_str(), &idx_st) == 0 && S_ISREG(idx_st.st_mode))
+            ? static_cast<uint64_t>(idx_st.st_size) : 0ULL;
+        if (active_mode == IndexMode::AUTO) {
+            if (cfg.stripe_count_override == 1U) {
+                active_mode = IndexMode::MMAP;
+            } else if (cfg.stripe_count_override >= 16U) {
+                active_mode = IndexMode::STREAM;
+            } else {
+                const uint64_t avail_ram = pdetail::get_available_ram_bytes();
+                if (avail_ram > 0ULL) {
+                    active_mode = (idx_fsize <= avail_ram / 2ULL) ? IndexMode::MMAP : IndexMode::STREAM;
+                } else {
+                    active_mode = (idx_fsize <= (256ULL << 20)) ? IndexMode::MMAP : IndexMode::STREAM;
+                }
+            }
+            if (active_mode != IndexMode::MMAP && need_emit_early) {
+                if (!pdetail::is_regular_input_file(cfg.r1_path) ||
+                    (is_pe && !pdetail::is_regular_input_file(cfg.r2_path))) {
+                    active_mode = IndexMode::MMAP;
+                }
+            }
+        } else if (active_mode != IndexMode::MMAP && need_emit_early) {
+            if (!pdetail::is_regular_input_file(cfg.r1_path) ||
+                (is_pe && !pdetail::is_regular_input_file(cfg.r2_path))) {
+                std::cerr << "error: --index-mode " << index_mode_name(active_mode)
+                          << " with --emit-reads/--emit-unclassified requires regular seekable input files\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        }
+    }
+
     MappedIndex idx;
+    stream::StreamSession stream_sess;
     std::string err;
-    if (!idx.open(cfg.index_path, err)) {
-        std::cerr << "error: " << err << "\n";
-        return lit::EXIT_INPUT_ERR;
+    const int nthreads_early = std::max(1, cfg.threads);
+    const uint64_t stream_wu = (cfg.stream_window_units > 0ULL)
+        ? cfg.stream_window_units
+        : static_cast<uint64_t>(std::clamp(nthreads_early, 1, 16));
+    if (active_mode == IndexMode::STREAM) {
+        if (!stream_sess.open_front_and_amr(cfg.index_path, idx, stream_wu, /*drop_cache=*/true, nthreads_early, err)) {
+            std::cerr << "error: " << err << "\n";
+            return lit::EXIT_INPUT_ERR;
+        }
+    } else {
+        if (!idx.open(cfg.index_path, err, active_mode == IndexMode::MMAP)) {
+            std::cerr << "error: " << err << "\n";
+            return lit::EXIT_INPUT_ERR;
+        }
     }
     if (!idx.canonical_contigs) {
         std::cerr << "warning: index was built without canonical contig orientation/ordering (pre-0.3.2); "
@@ -897,15 +1452,22 @@ inline int profile_reads(const ProfileConfig& cfg) {
         if (cfg.emit_unclassified) ::unlink(uncls_tmp.c_str());
         if (cfg.emit_reads) ::unlink(reads_tmp.c_str());
     };
-    if (cfg.emit_unclassified) {
-        if (lit::is_symlink_path(uncls_tmp)) return lit::EXIT_SAFETY_ERR;
-        if (!gz_uncls.open(uncls_tmp, 1)) { std::cerr << "error: cannot open unclassified.fastq.gz tmp\n"; return lit::EXIT_INPUT_ERR; }
-    }
-    if (cfg.emit_reads) {
-        if (lit::is_symlink_path(reads_tmp)) { cleanup_opt(); return lit::EXIT_SAFETY_ERR; }
-        fp_reads = std::fopen(reads_tmp.c_str(), "wb");
-        if (!fp_reads) { cleanup_opt(); std::cerr << "error: cannot open reads.tsv tmp\n"; return lit::EXIT_INPUT_ERR; }
-        std::fputs("read_id\tstatus\ttop_species_taxid\ttop_genome_id\tn_seeds\n", fp_reads);
+    auto open_opt_outputs = [&]() -> int {
+        if (cfg.emit_unclassified && !gz_uncls.is_open()) {
+            if (lit::is_symlink_path(uncls_tmp)) return lit::EXIT_SAFETY_ERR;
+            if (!gz_uncls.open(uncls_tmp, 1)) { std::cerr << "error: cannot open unclassified.fastq.gz tmp\n"; return lit::EXIT_INPUT_ERR; }
+        }
+        if (cfg.emit_reads && !fp_reads) {
+            if (lit::is_symlink_path(reads_tmp)) { cleanup_opt(); return lit::EXIT_SAFETY_ERR; }
+            fp_reads = std::fopen(reads_tmp.c_str(), "wb");
+            if (!fp_reads) { cleanup_opt(); std::cerr << "error: cannot open reads.tsv tmp\n"; return lit::EXIT_INPUT_ERR; }
+            std::fputs("read_id\tstatus\ttop_species_taxid\ttop_genome_id\tn_seeds\n", fp_reads);
+        }
+        return lit::EXIT_OK;
+    };
+    if (active_mode == IndexMode::MMAP) {
+        int orc = open_opt_outputs();
+        if (orc != lit::EXIT_OK) return orc;
     }
 
     pdetail::FlatShGrpTable sh_grps;
@@ -1032,21 +1594,20 @@ inline int profile_reads(const ProfileConfig& cfg) {
     const double host_p0 = std::clamp(host_fpr, 1e-6, 0.20);
     const double host_min_frac = std::max(0.05, 5.0 * host_p0);
     const double host_p0_slow = std::max(host_fpr, 0.002);
-    // Exact minimal hit count m >= 2 passing the combined host gate (fast or slow) for n syncmers.
+    // Exact minimal hit count m >= 2 passing the fast-path host gate for n syncmers
+    // (matches the exact fast-path stopping event entering accum_host_ooa).
     auto host_gate_m = [&](uint32_t n) noexcept -> uint32_t {
         uint32_t m = 2U;
         while (m < n) {
             double frac = static_cast<double>(m) / static_cast<double>(n);
-            if ((frac >= host_min_frac && log_binom_sf(m, n, host_p0) < -11.5129) ||
-                log_binom_sf(m, n, host_p0_slow) < -6.9078) break;
+            if (frac >= host_min_frac && log_binom_sf(m, n, host_p0) < -11.5129) break;
             ++m;
         }
         return m;
     };
     // RC-symmetric and mate-swap-symmetric Strong-Markov out-of-anchor (OOA) survival on host reads:
-    // conditioned on the stopping event {total host hits >= m_req}, every disjoint syncmer strictly
-    // beyond the m_req-th hit is unconditionally Bernoulli(p_obs), unbiased for fast-path reads
-    // (slow-path reads failing frac >= host_min_frac are excluded; see CLAIM.md for 13% error shift).
+    // conditioned on the exact fast-path stopping event {total host hits >= m_req_fast(n)}, every
+    // disjoint syncmer strictly beyond the m_req_fast-th hit is unconditionally Bernoulli(p_obs).
     auto accum_host_ooa = [&](pdetail::ThreadScratch& ts, size_t k, uint32_t hh_k, uint32_t he_k) noexcept {
         if (hh_k < 2U || he_k < 3U) return;
         const uint32_t m_req = host_gate_m(he_k);
@@ -1203,575 +1764,421 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
     };
 
-    int cur_buf = 0;
-    while (true) {
-        bool ok1 = true, ok2 = true;
-        std::string err1, err2;
-        const lit::SeqArena* pa1 = nullptr;
-        const lit::SeqArena* pa2 = nullptr;
-        if (use_async_io) {
-            pa1 = &async_r1.acquire(cur_buf, ok1, err1);
-            if (is_pe) pa2 = &async_r2.acquire(cur_buf, ok2, err2);
-        } else {
-            ok1 = sr1.fill_arena(sync_a1, batch_cap, BATCH_MAX_BASES, need_emit, !is_pe, err1); sync_a1.is_fastq = sr1.is_fastq();
-            pa1 = &sync_a1;
-            if (is_pe) {
-                ok2 = sr2.fill_arena(sync_a2, batch_cap, BATCH_MAX_BASES, need_emit, false, err2); sync_a2.is_fastq = sr2.is_fastq();
-                pa2 = &sync_a2;
+    // Shared per-fragment microbial chaining + exact thread-local accumulation used identically
+    // by both inline mmap and low-memory striped/streamed lookup paths.
+    auto accumulate_chained_frag = [&](pdetail::ThreadScratch& ts, uint32_t nw_u,
+                                       uint32_t fb, uint32_t fnq, uint64_t fqfp,
+                                       uint32_t hh_v, uint32_t he_v, uint32_t elig_a, uint32_t elig_b,
+                                       size_t rl1, size_t rl2,
+                                       Anchor* a1_ptr, uint32_t a1_len,
+                                       Anchor* a2_ptr, uint32_t a2_len,
+                                       const std::vector<Syncmer>& s1v, const std::vector<uint8_t>& h1v,
+                                       const std::vector<Syncmer>& s2v, const std::vector<uint8_t>& h2v,
+                                       pdetail::EmitInfo* out_emit) {
+        bool is_micro = false;
+        if (a1_len > 0 || a2_len > 0) {
+            // Order-invariant extraction of single-family target syncmers (sorted by query pos),
+            // matching identical behavior between inline mmap (sync_idx-ordered) and streaming (key54-ordered).
+            auto extract_fam_syncs = [&](const Anchor* ap, uint32_t len, const std::vector<Syncmer>& sv,
+                                         std::vector<pdetail::ThreadScratch::FamSync>& out) noexcept {
+                out.clear();
+                if (!ap || len == 0) return;
+                bool sorted_si = true;
+                for (uint32_t i = 1; i < len; ++i) {
+                    if (ap[i].sync_idx < ap[i - 1].sync_idx) { sorted_si = false; break; }
+                }
+                auto emit_run = [&](uint16_t sidx, uint64_t ufam, bool any_t, bool uok) noexcept {
+                    if (any_t && uok && sidx < sv.size()) out.push_back({sv[sidx].pos, ufam});
+                };
+                if (sorted_si) {
+                    uint32_t i = 0;
+                    while (i < len) {
+                        uint16_t sidx = ap[i].sync_idx;
+                        uint32_t j = i + 1;
+                        while (j < len && ap[j].sync_idx == sidx) ++j;
+                        uint64_t ufam = 0; bool uok = true, any_t = false;
+                        for (uint32_t u = i; u < j; ++u) {
+                            uint32_t ek = ap[u].key;
+                            if ((ek >> 21) != 0U) continue;
+                            any_t = true;
+                            uint32_t sp = idx.genomes[(ek >> 1) & 0xFFFFFU].species_idx;
+                            uint64_t fm = idx.species[sp].family_taxid;
+                            if (fm == 0) fm = (1ULL << 62) | sp;
+                            if (ufam == 0) ufam = fm;
+                            else if (ufam != fm) { uok = false; break; }
+                        }
+                        emit_run(sidx, ufam, any_t, uok);
+                        i = j;
+                    }
+                } else {
+                    ts.chim_pos.resize(len);
+                    for (uint32_t i = 0; i < len; ++i) ts.chim_pos[i] = i;
+                    std::sort(ts.chim_pos.begin(), ts.chim_pos.end(), [&](uint32_t a, uint32_t b) noexcept {
+                        return ap[a].sync_idx < ap[b].sync_idx;
+                    });
+                    uint32_t i = 0;
+                    while (i < len) {
+                        uint16_t sidx = ap[ts.chim_pos[i]].sync_idx;
+                        uint32_t j = i + 1;
+                        while (j < len && ap[ts.chim_pos[j]].sync_idx == sidx) ++j;
+                        uint64_t ufam = 0; bool uok = true, any_t = false;
+                        for (uint32_t u = i; u < j; ++u) {
+                            uint32_t ek = ap[ts.chim_pos[u]].key;
+                            if ((ek >> 21) != 0U) continue;
+                            any_t = true;
+                            uint32_t sp = idx.genomes[(ek >> 1) & 0xFFFFFU].species_idx;
+                            uint64_t fm = idx.species[sp].family_taxid;
+                            if (fm == 0) fm = (1ULL << 62) | sp;
+                            if (ufam == 0) ufam = fm;
+                            else if (ufam != fm) { uok = false; break; }
+                        }
+                        emit_run(sidx, ufam, any_t, uok);
+                        i = j;
+                    }
+                }
+            };
+            ts.fam_sync1.clear(); ts.fam_sync2.clear();
+            if (a1_len > 0) {
+                extract_fam_syncs(a1_ptr, a1_len, s1v, ts.fam_sync1);
+                chain_read_anchors_span(ts.cs1, a1_ptr, a1_len, s1v, ani_thresh_raw.data(), ng, KEY54_SHIFT, &h1v, is_dense.data(), rl1);
+            } else {
+                ts.cs1.chains.clear();
+                ts.cs1.sketch_pool.clear();
+                ts.cs1.tb_sync_idx.clear();
             }
-        }
-        const lit::SeqArena& a1 = *pa1;
-        const size_t got1 = a1.recs.size();
-        const size_t got2 = is_pe ? pa2->recs.size() : 0;
+            if (a2_len > 0) {
+                extract_fam_syncs(a2_ptr, a2_len, s2v, ts.fam_sync2);
+                chain_read_anchors_span(ts.cs2, a2_ptr, a2_len, s2v, ani_thresh_raw.data(), ng, KEY54_SHIFT, &h2v, is_dense.data(), rl2);
+            } else {
+                ts.cs2.chains.clear();
+                ts.cs2.sketch_pool.clear();
+                ts.cs2.tb_sync_idx.clear();
+            }
+            combine_fragment_chains(ts.cs1.chains, ts.cs1.sketch_pool,
+                                    ts.cs2.chains, ts.cs2.sketch_pool,
+                                    is_pe, elig_a, elig_b, is_dense.data(),
+                                    ts.tmp_targets, ts.tmp_decoys, ts.tmp_sk,
+                                    &s1v, &h1v, &ts.cs1.tb_sync_idx,
+                                    &s2v, &h2v, &ts.cs2.tb_sync_idx,
+                                    &ts.hit_mark, &ts.hit_gen);
 
-        if (!ok1 || (is_pe && !ok2)) {
-            if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
-            cleanup_opt();
-            std::cerr << "error reading input: " << (!ok1 ? err1 : err2) << "\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        if (is_pe && got1 != got2) {
-            if (use_async_io) { async_r1.shutdown(); async_r2.shutdown(); }
-            cleanup_opt();
-            std::cerr << "error: mismatched R1/R2 read counts\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        if (got1 == 0) break;
-
-        const size_t n_tiles = (got1 + pdetail::CLS_TILE - 1) / pdetail::CLS_TILE;
-        const uint32_t nw_u = static_cast<uint32_t>(nworkers);
-
-        #ifdef _OPENMP
-        #pragma omp parallel num_threads(nworkers)
-        #endif
-        {
-            int tid = 0;
-            #ifdef _OPENMP
-            tid = omp_get_thread_num();
-            #endif
-            auto& ts = tscratch[static_cast<size_t>(tid)];
-
-            #ifdef _OPENMP
-            #pragma omp for schedule(dynamic, 4)
-            #endif
-            for (size_t tile = 0; tile < n_tiles; ++tile) {
-                const size_t i0 = tile * pdetail::CLS_TILE;
-                const size_t tk = std::min(pdetail::CLS_TILE, got1 - i0);
-
-                uint8_t alive[pdetail::CLS_TILE] = {0};
-                size_t rlen1[pdetail::CLS_TILE]{}, rlen2[pdetail::CLS_TILE]{};
-                uint32_t hh[pdetail::CLS_TILE] = {0};
-                uint32_t he[pdetail::CLS_TILE] = {0};
-                uint32_t elig_all[pdetail::CLS_TILE] = {0};
-                uint32_t elig_base[pdetail::CLS_TILE] = {0};
-                uint32_t frag_bp[pdetail::CLS_TILE] = {0};
-                uint32_t frag_nq[pdetail::CLS_TILE] = {0};
-                uint64_t frag_qfp[pdetail::CLS_TILE] = {0};
-                uint32_t max_q[pdetail::CLS_TILE * 2] = {0};
-                uint32_t anc_off[pdetail::CLS_TILE * 2 + 1];
-                const size_t n_slots = tk * 2;
-
-                ts.bloom_q.clear();
-                for (size_t k = 0; k < tk; ++k) {
-                    const size_t i = i0 + k;
-                    std::string_view seq1 = a1.seq_sv(i);
-                    std::string_view seq2 = is_pe ? pa2->seq_sv(i) : std::string_view{};
-                    uint32_t fb = static_cast<uint32_t>(seq1.size() + seq2.size());
-                    frag_bp[k] = fb;
-                    ts.n_reads_input += 1;
-                    ts.n_bases_input += fb;
-
-                    rlen1[k] = seq1.size(); rlen2[k] = is_pe ? seq2.size() : 0;
-                    bool lc1 = analyze_and_extract_syncmers(seq1.data(), seq1.size(), ts.s1[k]);
-                    bool lc2 = is_pe ? analyze_and_extract_syncmers(seq2.data(), seq2.size(), ts.s2[k]) : true;
-                    if (!is_pe) ts.s2[k].clear();
-                    if (lc1 && lc2) {
-                        ts.n_reads_lc += 1;
-                        if (need_emit) slot_emit[i] = {static_cast<uint8_t>(pdetail::FC_LOW_COMPLEX), 0, 0};
-                        continue;
-                    }
-                    uint64_t sq_fp = 0ULL;
-                    uint32_t nq = 0U;
-                    if (!lc1) pdetail::accumulate_syncmer_qsurv(a1.qual_sv(i), ts.s1[k], neg_log1mp_fp, sq_fp, nq);
-                    if (is_pe && !lc2) pdetail::accumulate_syncmer_qsurv(pa2->qual_sv(i), ts.s2[k], neg_log1mp_fp, sq_fp, nq);
-                    ts.global_qerr_fp += sq_fp;
-                    ts.global_qerr_cnt += nq;
-                    frag_nq[k] = nq;
-                    frag_qfp[k] = sq_fp;
-
-                    alive[k] = 1;
-                    if (!lc1 && seq1.size() >= static_cast<size_t>(K_MER)) {
-                        max_q[k * 2] = static_cast<uint32_t>(seq1.size() - static_cast<size_t>(K_MER));
-                    }
-                    if (is_pe && !lc2 && seq2.size() >= static_cast<size_t>(K_MER)) {
-                        max_q[k * 2 + 1] = static_cast<uint32_t>(seq2.size() - static_cast<size_t>(K_MER));
-                    }
-                    if (has_host) {
-                        const auto& sv1 = ts.s1[k];
-                        const auto& sv2 = ts.s2[k];
-                        ts.h1[k].resize(sv1.size());
-                        ts.h2[k].resize(sv2.size());
-                        const uint8_t ms1 = static_cast<uint8_t>(k * 2);
-                        const uint8_t ms2 = static_cast<uint8_t>(k * 2 + 1);
-                        for (uint32_t u = 0; u < static_cast<uint32_t>(sv1.size()); ++u) {
-                            ts.bloom_q.push_back({sv1[u].hash, u, ms1});
-                        }
-                        for (uint32_t u = 0; u < static_cast<uint32_t>(sv2.size()); ++u) {
-                            ts.bloom_q.push_back({sv2[u].hash, u, ms2});
-                        }
-                        he[k] = static_cast<uint32_t>(sv1.size() + sv2.size());
-                    } else {
-                        ts.h1[k].clear();
-                        ts.h2[k].clear();
-                        for (const auto& sm : ts.s1[k]) {
-                            ++elig_all[k];
-                            if (sm.hash <= thresh_base) ++elig_base[k];
-                        }
-                        for (const auto& sm : ts.s2[k]) {
-                            ++elig_all[k];
-                            if (sm.hash <= thresh_base) ++elig_base[k];
+            // Read-level chimeric-fragment filter (exact RC- and mate-swap-invariant):
+            // reject fragments where K_MER-disjoint single-family syncmers from other families
+            // are at least as numerous as K_MER-disjoint syncmers in the winning chain.
+            if (!ts.tmp_targets.empty() && (!ts.fam_sync1.empty() || !ts.fam_sync2.empty())) {
+                uint32_t bg0 = ts.tmp_targets[0].entity_id;
+                uint32_t bsp0 = idx.genomes[bg0].species_idx;
+                uint64_t bfam0 = idx.species[bsp0].family_taxid;
+                if (bfam0 == 0) bfam0 = (1ULL << 62) | bsp0;
+                auto cnt_for = [&](const std::vector<pdetail::ThreadScratch::FamSync>& v) noexcept -> uint32_t {
+                    const size_t nv = v.size();
+                    uint32_t fd2 = 0;
+                    int64_t lf = -1000000;
+                    for (size_t i = 0; i < nv; ++i) {
+                        if (v[i].fam != bfam0) {
+                            int64_t pos = static_cast<int64_t>(v[i].pos);
+                            if (pos - lf >= K_MER) { ++fd2; lf = pos; }
                         }
                     }
-                }
-
-                // Software-prefetched blocked-Bloom host lookup across the tile.
-                if (has_host && !ts.bloom_q.empty()) {
-                    const size_t nb = ts.bloom_q.size();
-                    constexpr size_t PF = 24;
-                    for (size_t u = 0; u < std::min(nb, PF); ++u) idx.host_bloom.prefetch(ts.bloom_q[u].h);
-                    for (size_t u = 0; u < nb; ++u) {
-                        if (u + PF < nb) idx.host_bloom.prefetch(ts.bloom_q[u + PF].h);
-                        const auto& bq = ts.bloom_q[u];
-                        bool hit = idx.host_bloom.contains(bq.h);
-                        size_t k = bq.mslot >> 1;
-                        if ((bq.mslot & 1U) == 0U) ts.h1[k][bq.idx] = static_cast<uint8_t>(hit ? 1 : 0);
-                        else ts.h2[k][bq.idx] = static_cast<uint8_t>(hit ? 1 : 0);
-                        if (hit) {
-                            ++hh[k];
-                        } else {
-                            ++elig_all[k];
-                            if (bq.h <= thresh_base) ++elig_base[k];
+                    lf = 1000000000000LL;
+                    for (size_t i = nv; i-- > 0;) {
+                        if (v[i].fam != bfam0) {
+                            int64_t pos = static_cast<int64_t>(v[i].pos);
+                            if (lf - pos >= K_MER) { ++fd2; lf = pos; }
                         }
                     }
-                }
-
-                // Fast-path host depletion.
-                bool any_micro = false;
-                for (size_t k = 0; k < tk; ++k) {
-                    if (!alive[k]) continue;
-                    if (has_host && hh[k] >= 2 && he[k] > 0) {
-                        double frac = static_cast<double>(hh[k]) / static_cast<double>(he[k]);
-                        if (frac >= host_min_frac && log_binom_sf(hh[k], he[k], host_p0) < -11.5129) {
-                            ts.n_reads_host += 1;
-                            accum_host_ooa(ts, k, hh[k], he[k]);
-                            if (need_emit) slot_emit[i0 + k] = {static_cast<uint8_t>(pdetail::FC_HOST), 0, 0};
-                            alive[k] = 0;
-                            continue;
-                        }
-                    }
-                    if (elig_all[k] >= static_cast<uint32_t>(MIN_CHAIN_SEEDS)) any_micro = true;
-                }
-
-                uint32_t micro_mask = 0U;
-                bool rq_built = false;
-                if (any_micro && (has_main || has_amr)) {
-                    ts.rq.clear();
-                    for (size_t k = 0; k < tk; ++k) {
-                        if (!alive[k] || elig_all[k] < static_cast<uint32_t>(MIN_CHAIN_SEEDS)) continue;
-                        const auto& s1v = ts.s1[k];
-                        const auto& h1v = ts.h1[k];
-                        for (size_t si = 0; si < s1v.size(); ++si) {
-                            if (has_host && h1v[si]) continue;
-                            uint16_t sidx = (si < 65535) ? static_cast<uint16_t>(si) : UINT16_MAX;
-                            ts.rq.push_back({s1v[si].hash, 0, 0, 0, s1v[si].pos, sidx, s1v[si].is_rev, static_cast<uint8_t>(k * 2)});
-                        }
-                        if (is_pe) {
-                            const auto& s2v = ts.s2[k];
-                            const auto& h2v = ts.h2[k];
-                            for (size_t si = 0; si < s2v.size(); ++si) {
-                                if (has_host && h2v[si]) continue;
-                                uint16_t sidx = (si < 65535) ? static_cast<uint16_t>(si) : UINT16_MAX;
-                                ts.rq.push_back({s2v[si].hash, 0, 0, 0, s2v[si].pos, sidx, s2v[si].is_rev, static_cast<uint8_t>(k * 2 + 1)});
+                    return fd2;
+                };
+                uint32_t fd2 = cnt_for(ts.fam_sync1) + cnt_for(ts.fam_sync2);
+                if (fd2 > 0) {
+                    auto cnt_chain = [&](const ChainScratch& cs, const std::vector<Syncmer>& sv) noexcept -> uint32_t {
+                        uint32_t best_c = 0;
+                        for (const auto& rc : cs.chains) {
+                            if ((rc.entity_key >> 20) != 0U) continue;
+                            if ((rc.entity_key & 0xFFFFFU) != bg0) continue;
+                            if (rc.n_seeds < 2 || !rc.has_tb || rc.tb_len == 0) {
+                                if (best_c < 2U) best_c = 2U;
+                                continue;
                             }
-                        }
-                    }
-                    rq_built = true;
-                }
-
-                // Microbial collinear chaining + immediate thread-local accumulation (no FragSlot heap vectors).
-                if (rq_built && has_main) {
-                    uint64_t dirty = execute_batched_radix_gather(ts.rq, max_q, n_slots, ts.anc_pool, anc_off, idx.main_tbl, ts.hit_idx, ts.hit_val);
-                    if (dirty != 0ULL) {
-                        for (size_t k = 0; k < tk; ++k) {
-                            uint64_t pair_bits = (dirty >> (k * 2)) & 3ULL;
-                            if (pair_bits == 0ULL) continue;
-                            if (pair_bits & 1ULL) {
-                                uint32_t o1 = anc_off[k * 2], l1 = anc_off[k * 2 + 1] - o1;
-                                chain_read_anchors_span(ts.cs1, ts.anc_pool.data() + o1, l1, ts.s1[k], ani_thresh_raw.data(), ng, KEY54_SHIFT, &ts.h1[k], is_dense.data(), rlen1[k]);
-                            } else {
-                                ts.cs1.chains.clear();
-                                ts.cs1.sketch_pool.clear();
-                                ts.cs1.tb_sync_idx.clear();
-                            }
-                            if (pair_bits & 2ULL) {
-                                uint32_t o2 = anc_off[k * 2 + 1], l2 = anc_off[k * 2 + 2] - o2;
-                                chain_read_anchors_span(ts.cs2, ts.anc_pool.data() + o2, l2, ts.s2[k], ani_thresh_raw.data(), ng, KEY54_SHIFT, &ts.h2[k], is_dense.data(), rlen2[k]);
-                            } else {
-                                ts.cs2.chains.clear();
-                                ts.cs2.sketch_pool.clear();
-                                ts.cs2.tb_sync_idx.clear();
-                            }
-                            combine_fragment_chains(ts.cs1.chains, ts.cs1.sketch_pool,
-                                                    ts.cs2.chains, ts.cs2.sketch_pool,
-                                                    is_pe, elig_all[k], elig_base[k], is_dense.data(),
-                                                    ts.tmp_targets, ts.tmp_decoys, ts.tmp_sk,
-                                                    &ts.s1[k], &ts.h1[k], &ts.cs1.tb_sync_idx,
-                                                    &ts.s2[k], &ts.h2[k], &ts.cs2.tb_sync_idx,
-                                                    &ts.hit_mark, &ts.hit_gen);
-
-                            if (!ts.tmp_targets.empty()) {
-                                micro_mask |= (1U << k);
-                                const auto& tgts = ts.tmp_targets;
-                                const size_t nt = tgts.size();
-                                const uint32_t fb = frag_bp[k];
-                                if (need_emit) {
-                                    slot_emit[i0 + k] = {static_cast<uint8_t>(pdetail::FC_MICROBIAL), tgts[0].entity_id, tgts[0].n_seeds};
+                            uint32_t ntb = rc.tb_len;
+                            const uint32_t* ptr = cs.tb_sync_idx.data() + rc.tb_begin;
+                            uint32_t pmin = UINT32_MAX, pmax = 0;
+                            for (uint32_t i = 0; i < ntb; ++i) {
+                                uint32_t si = ptr[i];
+                                if (si < sv.size()) {
+                                    uint32_t pp = sv[si].pos;
+                                    if (pp < pmin) pmin = pp;
+                                    if (pp > pmax) pmax = pp;
                                 }
-                                // EC accumulation.
-                                if (nt == 1 && tgts[0].q_dll == 0) {
-                                    auto& sv = ts.single_ec[tgts[0].entity_id];
-                                    sv.first += 1;
-                                    sv.second += fb;
-                                } else if (nt == 2) {
-                                    uint32_t a0 = (tgts[0].entity_id << 8) | tgts[0].q_dll;
-                                    uint32_t a1v = (tgts[1].entity_id << 8) | tgts[1].q_dll;
-                                    if (a0 > a1v) std::swap(a0, a1v);
-                                    ts.pair_ec.add((static_cast<uint64_t>(a0) << 32) | a1v, 1ULL, fb);
+                            }
+                            uint32_t c2 = 2U;
+                            if (pmax >= pmin + static_cast<uint32_t>(K_MER)) {
+                                ts.chim_pos.clear();
+                                for (uint32_t i = 0; i < ntb; ++i) {
+                                    if (ptr[i] < sv.size()) ts.chim_pos.push_back(sv[ptr[i]].pos);
+                                }
+                                std::sort(ts.chim_pos.begin(), ts.chim_pos.end());
+                                c2 = 0;
+                                int64_t lp = -1000000;
+                                for (uint32_t pp : ts.chim_pos) {
+                                    if (static_cast<int64_t>(pp) - lp >= K_MER) { ++c2; lp = pp; }
+                                }
+                                lp = 1000000000000LL;
+                                for (size_t i = ts.chim_pos.size(); i-- > 0;) {
+                                    if (lp - static_cast<int64_t>(ts.chim_pos[i]) >= K_MER) { ++c2; lp = ts.chim_pos[i]; }
+                                }
+                            }
+                            if (c2 > best_c) best_c = c2;
+                        }
+                        return best_c;
+                    };
+                    uint32_t cd2 = 0;
+                    if (a1_len > 0) cd2 += cnt_chain(ts.cs1, s1v);
+                    if (a2_len > 0) cd2 += cnt_chain(ts.cs2, s2v);
+                    if (fd2 >= cd2) ts.tmp_targets.clear();
+                }
+            }
+            if (!ts.tmp_targets.empty()) {
+                is_micro = true;
+                const auto& tgts = ts.tmp_targets;
+                const size_t nt = tgts.size();
+                if (out_emit) {
+                    *out_emit = {static_cast<uint8_t>(pdetail::FC_MICROBIAL), tgts[0].entity_id, tgts[0].n_seeds};
+                }
+                if (nt == 1 && tgts[0].q_dll == 0) {
+                    auto& sv = ts.single_ec[tgts[0].entity_id];
+                    sv.first += 1;
+                    sv.second += fb;
+                } else if (nt == 2) {
+                    uint32_t a0 = (tgts[0].entity_id << 8) | tgts[0].q_dll;
+                    uint32_t a1v = (tgts[1].entity_id << 8) | tgts[1].q_dll;
+                    if (a0 > a1v) std::swap(a0, a1v);
+                    ts.pair_ec.add((static_cast<uint64_t>(a0) << 32) | a1v, 1ULL, fb);
+                } else {
+                    ts.tmp_ec_pack.resize(nt);
+                    for (size_t u = 0; u < nt; ++u) {
+                        ts.tmp_ec_pack[u] = (tgts[u].entity_id << 8) | tgts[u].q_dll;
+                    }
+                    std::sort(ts.tmp_ec_pack.begin(), ts.tmp_ec_pack.end());
+                    uint64_t eh = pdetail::hash_u32_slice(ts.tmp_ec_pack.data(), static_cast<uint32_t>(nt));
+                    ts.local_ec.add(ts.tmp_ec_pack.data(), static_cast<uint32_t>(nt), 1ULL, fb, eh);
+                }
+
+                uint32_t best_g = tgts[0].entity_id;
+                uint32_t best_sp = idx.genomes[best_g].species_idx;
+                bool is_st_uniq = (nt == 1 || tgts[1].q_dll > 4);
+                bool is_sp_uniq = true;
+                for (size_t u = 1; u < nt; ++u) {
+                    if (tgts[u].q_dll <= 4 && idx.genomes[tgts[u].entity_id].species_idx != best_sp) {
+                        is_sp_uniq = false;
+                        break;
+                    }
+                }
+                uint32_t cur_grp_id = UINT32_MAX;
+                if (!is_sp_uniq) {
+                    ts.tmp_sp_set.clear();
+                    for (const auto& h : tgts) {
+                        if (h.q_dll > 4) break;
+                        ts.tmp_sp_set.push_back(idx.genomes[h.entity_id].species_idx);
+                    }
+                    std::sort(ts.tmp_sp_set.begin(), ts.tmp_sp_set.end());
+                    ts.tmp_sp_set.erase(std::unique(ts.tmp_sp_set.begin(), ts.tmp_sp_set.end()), ts.tmp_sp_set.end());
+                    uint64_t gh = pdetail::hash_u32_slice(ts.tmp_sp_set.data(), static_cast<uint32_t>(ts.tmp_sp_set.size()));
+                    cur_grp_id = ts.sh_grps.intern(ts.tmp_sp_set.data(), static_cast<uint32_t>(ts.tmp_sp_set.size()), gh);
+                }
+
+                for (const auto& h : tgts) {
+                    if (h.q_dll > 2) break;
+                    uint32_t g = h.entity_id;
+                    const uint32_t sk_n = idx.genomes[g].sketch_size;
+                    if (sk_n == 0) continue;
+                    const uint64_t fsig28 = pdetail::sig_hash(h.ref_start_q, h.ref_span_q) & 0x0FFFFFFFULL;
+                    uint32_t mb = std::min<uint32_t>(h.mid_bin, idx.genomes[g].n_bins_total - 1);
+                    const uint8_t gb = static_cast<uint8_t>((mb * 16U) / std::max<uint32_t>(1U, idx.genomes[g].n_bins_total));
+                    if (h.sketch_end > h.sketch_begin && !ts.tmp_sk.empty()) {
+                        const uint32_t* sk_arr = idx.sketch_hashes + idx.genomes[g].sketch_offset;
+                        for (uint32_t u = h.sketch_begin; u < h.sketch_end; ++u) {
+                            uint32_t suf = ts.tmp_sk[u];
+                            auto it = std::lower_bound(sk_arr, sk_arr + sk_n, suf);
+                            if (it != sk_arr + sk_n && *it == suf) {
+                                uint64_t slot = static_cast<uint64_t>(idx.genomes[g].sketch_offset) + static_cast<uint64_t>(it - sk_arr);
+                                uint64_t ev = (slot << 28) | fsig28;
+                                if (is_sp_uniq) {
+                                    uint8_t cur = __atomic_load_n(&sketch_blk_ptr[slot], __ATOMIC_RELAXED);
+                                    while (gb < cur && !__atomic_compare_exchange_n(&sketch_blk_ptr[slot], &cur, gb, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                                    ts.sketch_events.push_back(ev);
                                 } else {
-                                    ts.tmp_ec_pack.resize(nt);
-                                    for (size_t u = 0; u < nt; ++u) {
-                                        ts.tmp_ec_pack[u] = (tgts[u].entity_id << 8) | tgts[u].q_dll;
-                                    }
-                                    std::sort(ts.tmp_ec_pack.begin(), ts.tmp_ec_pack.end());
-                                    uint64_t eh = pdetail::hash_u32_slice(ts.tmp_ec_pack.data(), static_cast<uint32_t>(nt));
-                                    ts.local_ec.add(ts.tmp_ec_pack.data(), static_cast<uint32_t>(nt), 1ULL, fb, eh);
-                                }
-
-                                // Species/strain uniqueness & shared-species group interning.
-                                uint32_t best_g = tgts[0].entity_id;
-                                uint32_t best_sp = idx.genomes[best_g].species_idx;
-                                bool is_st_uniq = (nt == 1 || tgts[1].q_dll > 4);
-                                bool is_sp_uniq = true;
-                                for (size_t u = 1; u < nt; ++u) {
-                                    if (tgts[u].q_dll <= 4 && idx.genomes[tgts[u].entity_id].species_idx != best_sp) {
-                                        is_sp_uniq = false;
-                                        break;
-                                    }
-                                }
-                                uint32_t cur_grp_id = UINT32_MAX;
-                                if (!is_sp_uniq) {
-                                    ts.tmp_sp_set.clear();
-                                    for (const auto& h : tgts) {
-                                        if (h.q_dll > 4) break;
-                                        ts.tmp_sp_set.push_back(idx.genomes[h.entity_id].species_idx);
-                                    }
-                                    std::sort(ts.tmp_sp_set.begin(), ts.tmp_sp_set.end());
-                                    ts.tmp_sp_set.erase(std::unique(ts.tmp_sp_set.begin(), ts.tmp_sp_set.end()), ts.tmp_sp_set.end());
-                                    uint64_t gh = pdetail::hash_u32_slice(ts.tmp_sp_set.data(), static_cast<uint32_t>(ts.tmp_sp_set.size()));
-                                    cur_grp_id = ts.sh_grps.intern(ts.tmp_sp_set.data(), static_cast<uint32_t>(ts.tmp_sp_set.size()), gh);
-                                }
-
-                                for (const auto& h : tgts) {
-                                    if (h.q_dll > 2) break;
-                                    uint32_t g = h.entity_id;
-                                    const uint32_t sk_n = idx.genomes[g].sketch_size;
-                                    if (sk_n == 0) continue;
-                                    const uint64_t fsig28 = pdetail::sig_hash(h.ref_start_q, h.ref_span_q) & 0x0FFFFFFFULL;
-                                    uint32_t mb = std::min<uint32_t>(h.mid_bin, idx.genomes[g].n_bins_total - 1);
-                                    const uint8_t gb = static_cast<uint8_t>((mb * 16U) / std::max<uint32_t>(1U, idx.genomes[g].n_bins_total));
-                                    if (h.sketch_end > h.sketch_begin && !ts.tmp_sk.empty()) {
-                                        const uint32_t* sk_arr = idx.sketch_hashes + idx.genomes[g].sketch_offset;
-                                        for (uint32_t u = h.sketch_begin; u < h.sketch_end; ++u) {
-                                            uint32_t suf = ts.tmp_sk[u];
-                                            auto it = std::lower_bound(sk_arr, sk_arr + sk_n, suf);
-                                            if (it != sk_arr + sk_n && *it == suf) {
-                                                uint64_t slot = static_cast<uint64_t>(idx.genomes[g].sketch_offset) + static_cast<uint64_t>(it - sk_arr);
-                                                uint64_t ev = (slot << 28) | fsig28;
-                                                if (is_sp_uniq) {
-                                                    uint8_t cur = __atomic_load_n(&sketch_blk_ptr[slot], __ATOMIC_RELAXED);
-                                                    while (gb < cur && !__atomic_compare_exchange_n(&sketch_blk_ptr[slot], &cur, gb, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-                                                    ts.sketch_events.push_back(ev);
-                                                } else {
-                                                    ts.sketch_events_sh.push_back({ev, cur_grp_id, gb});
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                const uint64_t fqfp = frag_qfp[k];
-                                const uint32_t fnq = frag_nq[k];
-                                ts.sp_best_list.clear();
-                                for (size_t u = 0; u < nt; ++u) {
-                                    const auto& h = tgts[u];
-                                    if (h.q_dll > 2) break;
-                                    uint32_t g = h.entity_id;
-                                    uint32_t sp = idx.genomes[g].species_idx;
-                                    const uint64_t fsig64 = pdetail::sig_hash(h.ref_start_q, h.ref_span_q);
-                                    uint16_t dslot = static_cast<uint16_t>(fsig64 & DEDUP_MASK);
-                                    uint16_t mb = static_cast<uint16_t>(std::min<uint32_t>(h.mid_bin, idx.genomes[g].n_bins_total - 1));
-                                    uint16_t flags = 0;
-                                    if (is_sp_uniq && sp == best_sp) flags |= 1U;
-                                    if (is_st_uniq && g == best_g) flags |= 2U;
-                                    ts.g_bits[g % nw_u].push_back({g, dslot, static_cast<uint16_t>(mb | (flags << 12))});
-
-                                    auto& gs = ts.get_gsum(g);
-                                    gs.raw_best += 1;
-                                    if (flags & 1U) gs.raw_sp += 1;
-                                    if (flags & 2U) gs.raw_st += 1;
-
-                                    if (is_sp_uniq) {
-                                        if (h.ani_e4 > 0) {
-                                            uint64_t e4 = std::min<uint64_t>(h.ani_e4, 4096ULL);
-                                            uint64_t y4 = std::min<uint64_t>(h.ani_y4, e4);
-                                            gs.ooa_n += 1; gs.ooa_nd += std::min<uint64_t>(h.ani_nd, 4096ULL);
-                                            gs.ooa_y4 += y4; gs.ooa_e4 += e4;
-                                            gs.ooa_yy16 += y4 * y4; gs.ooa_ye16 += y4 * e4; gs.ooa_ee16 += e4 * e4;
-                                        }
-                                        gs.sum_n += h.n_seeds;
-                                        gs.sum_e += h.n_eligible;
-                                        gs.n_chains += 1;
-                                        gs.sum_qerr_fp += fqfp;
-                                        gs.n_qbases += fnq; gs.sk_bases += frag_bp[k];
-                                        if ((flags & 1U) && __atomic_load_n(&g_bin_full[g], __ATOMIC_RELAXED) == 0U) {
-                                            uint64_t bev = (static_cast<uint64_t>(g) << 44) | (static_cast<uint64_t>(mb) << 32) | (fsig64 & 0xFFFFFFFFULL);
-                                            ts.spu_bin_events.push_back(bev);
-                                        }
-                                    } else {
-                                        auto& ma = ts.sh_grps.groups[cur_grp_id].get_g(g);
-                                        if (h.ani_e4 > 0) {
-                                            uint64_t e4 = std::min<uint64_t>(h.ani_e4, 4096ULL);
-                                            uint64_t y4 = std::min<uint64_t>(h.ani_y4, e4);
-                                            ma.n += 1; ma.y4 += y4; ma.e4 += e4; ma.nd += std::min<uint64_t>(h.ani_nd, 4096ULL);
-                                            ma.yy16 += y4 * y4; ma.ye16 += y4 * e4; ma.ee16 += e4 * e4;
-                                        }
-                                        ma.sum_n += h.n_seeds;
-                                        ma.sum_e += h.n_eligible;
-                                        ma.n_chains += 1;
-                                        ma.sum_qerr_fp += fqfp;
-                                        ma.n_qbases += fnq; ma.sk_bases += frag_bp[k];
-                                        if (__atomic_load_n(&g_bin_full[g], __ATOMIC_RELAXED) == 0U) {
-                                            uint64_t bev = (static_cast<uint64_t>(g) << 44) | (static_cast<uint64_t>(mb) << 32) | (fsig64 & 0xFFFFFFFFULL);
-                                            ts.bin_events_sh.push_back({bev, cur_grp_id});
-                                        }
-                                    }
-
-                                    bool seen_sp = false;
-                                    for (uint32_t s_prev : ts.sp_best_list) {
-                                        if (s_prev == sp) { seen_sp = true; break; }
-                                    }
-                                    if (!seen_sp) {
-                                        ts.sp_best_list.push_back(sp);
-                                        uint16_t sflags = (flags & 1U) ? 1U : 0U;
-                                        ts.s_bits[sp % nw_u].push_back({sp, dslot, sflags});
-                                        auto& ss = ts.get_ssum(sp);
-                                        ss.raw_best += 1;
-                                        if (sflags & 1U) ss.raw_sp += 1;
-                                    }
-                                }
-                            }
-
-                            if (!ts.tmp_decoys.empty()) {
-                                const auto& decs = ts.tmp_decoys;
-                                uint32_t best_g = decs[0].entity_id;
-                                uint32_t best_sp = idx.genomes[best_g].species_idx;
-                                bool is_sp_uniq_d = true;
-                                for (size_t u = 1; u < decs.size(); ++u) {
-                                    if (decs[u].q_dll <= 4 && idx.genomes[decs[u].entity_id].species_idx != best_sp) {
-                                        is_sp_uniq_d = false;
-                                        break;
-                                    }
-                                }
-                                if (is_sp_uniq_d) {
-                                    const auto& h = decs[0];
-                                    uint16_t dslot = static_cast<uint16_t>(pdetail::sig_hash(h.ref_start_q, h.ref_span_q) & DEDUP_MASK);
-                                    uint16_t mb = static_cast<uint16_t>(std::min<uint32_t>(h.mid_bin, idx.genomes[best_g].n_bins_total - 1));
-                                    ts.g_bits[best_g % nw_u].push_back({best_g, dslot, static_cast<uint16_t>(mb | (4U << 12))});
-                                    ts.s_bits[best_sp % nw_u].push_back({best_sp, dslot, 2U});
-                                    ts.get_gsum(best_g).dg_raw += 1;
-                                    ts.get_ssum(best_sp).ds_raw += 1;
+                                    ts.sketch_events_sh.push_back({ev, cur_grp_id, gb});
                                 }
                             }
                         }
                     }
                 }
 
-                // Independent AMR collinear chaining (reuses ts.rq; skips chaining on tiles with 0 AMR hits).
-                if (rq_built && has_amr) {
-                    uint64_t amr_dirty = execute_batched_radix_gather(ts.rq, max_q, n_slots, ts.anc_pool, anc_off, idx.amr_tbl, ts.hit_idx, ts.hit_val);
-                    if (amr_dirty != 0ULL) {
-                        for (size_t k = 0; k < tk; ++k) {
-                            uint64_t pair_bits = (amr_dirty >> (k * 2)) & 3ULL;
-                            if (pair_bits == 0ULL) continue;
-                            if (pair_bits & 1ULL) {
-                                uint32_t o1 = anc_off[k * 2], l1 = anc_off[k * 2 + 1] - o1;
-                                chain_read_anchors_span(ts.cs1, ts.anc_pool.data() + o1, l1, ts.s1[k], nullptr, na, AMR_KEY50_SHIFT);
-                            } else {
-                                ts.cs1.chains.clear();
-                            }
-                            if (pair_bits & 2ULL) {
-                                uint32_t o2 = anc_off[k * 2 + 1], l2 = anc_off[k * 2 + 2] - o2;
-                                chain_read_anchors_span(ts.cs2, ts.anc_pool.data() + o2, l2, ts.s2[k], nullptr, na, AMR_KEY50_SHIFT);
-                            } else {
-                                ts.cs2.chains.clear();
-                            }
-                            combine_fragment_chains(ts.cs1.chains, ts.cs1.sketch_pool,
-                                                    ts.cs2.chains, ts.cs2.sketch_pool,
-                                                    is_pe, elig_all[k], elig_all[k], nullptr,
-                                                    ts.tmp_amr_t, ts.tmp_amr_d, ts.tmp_sk);
-                            if (!ts.tmp_amr_t.empty()) {
-                                uint32_t off = static_cast<uint32_t>(ts.amr_t_hits.size());
-                                ts.amr_t_hits.insert(ts.amr_t_hits.end(), ts.tmp_amr_t.begin(), ts.tmp_amr_t.end());
-                                ts.amr_t_ops.push_back({off, static_cast<uint32_t>(ts.tmp_amr_t.size()), frag_bp[k]});
-                            }
-                            if (!ts.tmp_amr_d.empty()) {
-                                ts.amr_d_hits.push_back(ts.tmp_amr_d[0]);
-                            }
-                        }
-                    }
-                }
+                ts.sp_best_list.clear();
+                for (size_t u = 0; u < nt; ++u) {
+                    const auto& h = tgts[u];
+                    if (h.q_dll > 2) break;
+                    uint32_t g = h.entity_id;
+                    uint32_t sp = idx.genomes[g].species_idx;
+                    const uint64_t fsig64 = pdetail::sig_hash(h.ref_start_q, h.ref_span_q);
+                    uint16_t dslot = static_cast<uint16_t>(fsig64 & DEDUP_MASK);
+                    uint16_t mb = static_cast<uint16_t>(std::min<uint32_t>(h.mid_bin, idx.genomes[g].n_bins_total - 1));
+                    uint16_t flags = 0;
+                    if (is_sp_uniq && sp == best_sp) flags |= 1U;
+                    if (is_st_uniq && g == best_g) flags |= 2U;
+                    ts.g_bits[g % nw_u].push_back({g, dslot, static_cast<uint16_t>(mb | (flags << 12))});
 
-                // Finalize per-fragment host/unclassified/microbial counts.
-                for (size_t k = 0; k < tk; ++k) {
-                    if (!alive[k]) continue;
-                    if (micro_mask & (1U << k)) {
-                        ts.n_reads_micro += 1;
-                    } else if (has_host && hh[k] >= 1 && he[k] > 0 && (host_llr(hh[k], he[k], host_fpr, 0.25) > 2.0 || (hh[k] >= 2 && log_binom_sf(hh[k], he[k], host_p0_slow) < -6.9078))) {
-                        ts.n_reads_host += 1;
-                        // Fast-path host hits only for OOA error-rate estimation (excludes slow-path reads failing frac >= host_min_frac).
-                        if (need_emit) slot_emit[i0 + k] = {static_cast<uint8_t>(pdetail::FC_HOST), 0, 0};
+                    auto& gs = ts.get_gsum(g);
+                    gs.raw_best += 1;
+                    if (flags & 1U) gs.raw_sp += 1;
+                    if (flags & 2U) gs.raw_st += 1;
+
+                    if (is_sp_uniq) {
+                        if (h.ani_e4 > 0) {
+                            uint64_t e4 = std::min<uint64_t>(h.ani_e4, 4096ULL);
+                            uint64_t y4 = std::min<uint64_t>(h.ani_y4, e4);
+                            gs.ooa_n += 1; gs.ooa_nd += std::min<uint64_t>(h.ani_nd, 4096ULL);
+                            gs.ooa_y4 += y4; gs.ooa_e4 += e4;
+                            gs.ooa_yy16 += y4 * y4; gs.ooa_ye16 += y4 * e4; gs.ooa_ee16 += e4 * e4;
+                        }
+                        gs.sum_n += h.n_seeds;
+                        gs.sum_e += h.n_eligible;
+                        gs.n_chains += 1;
+                        gs.sum_qerr_fp += fqfp;
+                        gs.n_qbases += fnq; gs.sk_bases += fb;
+                        if ((flags & 1U) && __atomic_load_n(&g_bin_full[g], __ATOMIC_RELAXED) == 0U) {
+                            uint64_t bev = (static_cast<uint64_t>(g) << 44) | (static_cast<uint64_t>(mb) << 32) | (fsig64 & 0xFFFFFFFFULL);
+                            ts.spu_bin_events.push_back(bev);
+                        }
                     } else {
-                        ts.n_reads_uncls += 1;
-                        if (need_emit) slot_emit[i0 + k] = {static_cast<uint8_t>(pdetail::FC_UNCLASSIFIED), 0, 0};
+                        auto& ma = ts.sh_grps.groups[cur_grp_id].get_g(g);
+                        if (h.ani_e4 > 0) {
+                            uint64_t e4 = std::min<uint64_t>(h.ani_e4, 4096ULL);
+                            uint64_t y4 = std::min<uint64_t>(h.ani_y4, e4);
+                            ma.n += 1; ma.y4 += y4; ma.e4 += e4; ma.nd += std::min<uint64_t>(h.ani_nd, 4096ULL);
+                            ma.yy16 += y4 * y4; ma.ye16 += y4 * e4; ma.ee16 += e4 * e4;
+                        }
+                        ma.sum_n += h.n_seeds;
+                        ma.sum_e += h.n_eligible;
+                        ma.n_chains += 1;
+                        ma.sum_qerr_fp += fqfp;
+                        ma.n_qbases += fnq; ma.sk_bases += fb;
+                        if (__atomic_load_n(&g_bin_full[g], __ATOMIC_RELAXED) == 0U) {
+                            uint64_t bev = (static_cast<uint64_t>(g) << 44) | (static_cast<uint64_t>(mb) << 32) | (fsig64 & 0xFFFFFFFFULL);
+                            ts.bin_events_sh.push_back({bev, cur_grp_id});
+                        }
+                    }
+
+                    bool seen_sp = false;
+                    for (uint32_t s_prev : ts.sp_best_list) {
+                        if (s_prev == sp) { seen_sp = true; break; }
+                    }
+                    if (!seen_sp) {
+                        ts.sp_best_list.push_back(sp);
+                        uint16_t sflags = (flags & 1U) ? 1U : 0U;
+                        ts.s_bits[sp % nw_u].push_back({sp, dslot, sflags});
+                        auto& ss = ts.get_ssum(sp);
+                        ss.raw_best += 1;
+                        if (sflags & 1U) ss.raw_sp += 1;
                     }
                 }
             }
 
-            // Disjoint-slice parallel drain of genome/species bitset updates (bucket b owns entity % nworkers == b).
-            #ifdef _OPENMP
-            #pragma omp for schedule(static)
-            #endif
-            for (int b = 0; b < nworkers; ++b) {
-                const size_t bu = static_cast<size_t>(b);
-                for (int src = 0; src < nworkers; ++src) {
-                    auto& gv = tscratch[static_cast<size_t>(src)].g_bits[bu];
-                    for (const auto& op : gv) {
-                        uint32_t g = op.g;
-                        uint16_t flags = op.mb_flags >> 12;
-                        uint16_t mb = op.mb_flags & 0xFFFU;
-                        uint64_t dbit = 1ULL << (op.dslot & 63U);
-                        uint32_t dw = op.dslot >> 6;
-                        uint64_t bbit = 1ULL << (mb & 63U);
-                        uint32_t bw = mb >> 6;
-                        if (flags & 4U) {
-                            if (dg_dedup_sp_uniq[g].empty()) dg_dedup_sp_uniq[g].assign(DEDUP_WORDS, 0ULL);
-                            if (dg_bins_sp_uniq[g].empty()) dg_bins_sp_uniq[g].assign(BIN_WORDS, 0ULL);
-                            dg_dedup_sp_uniq[g][dw] |= dbit;
-                            dg_bins_sp_uniq[g][bw] |= bbit;
-                        } else {
-                            pdetail::ensure_words(g_dedup_best[g], DEDUP_WORDS)[dw] |= dbit;
-                            pdetail::ensure_words(g_bins_best[g], BIN_WORDS)[bw] |= bbit;
-                            if (flags & 1U) {
-                                pdetail::ensure_words(g_dedup_sp_uniq[g], DEDUP_WORDS)[dw] |= dbit;
-                                uint64_t* bs = pdetail::ensure_words(g_bins_sp_uniq[g], BIN_WORDS);
-                                if ((bs[bw] & bbit) == 0ULL) {
-                                    bs[bw] |= bbit;
-                                    g_spu_bin_cnt[g] += 1;
-                                    if (g_bin_full[g] == 0U && !bin_below_min_frac(g)) {
-                                        __atomic_store_n(&g_bin_full[g], 1U, __ATOMIC_RELAXED);
-                                    }
-                                }
-                            }
-                            if (flags & 2U) {
-                                pdetail::ensure_words(g_dedup_st_uniq[g], DEDUP_WORDS)[dw] |= dbit;
-                                pdetail::ensure_words(g_bins_st_uniq[g], BIN_WORDS)[bw] |= bbit;
-                            }
-                        }
+            if (!ts.tmp_decoys.empty()) {
+                const auto& decs = ts.tmp_decoys;
+                uint32_t best_g = decs[0].entity_id;
+                uint32_t best_sp = idx.genomes[best_g].species_idx;
+                bool is_sp_uniq_d = true;
+                for (size_t u = 1; u < decs.size(); ++u) {
+                    if (decs[u].q_dll <= 4 && idx.genomes[decs[u].entity_id].species_idx != best_sp) {
+                        is_sp_uniq_d = false;
+                        break;
                     }
-                    gv.clear();
-                    if (gv.capacity() > 65536U) std::vector<pdetail::GBitOp>().swap(gv);
-
-                    auto& sv = tscratch[static_cast<size_t>(src)].s_bits[bu];
-                    for (const auto& op : sv) {
-                        uint32_t sp = op.sp;
-                        uint64_t dbit = 1ULL << (op.dslot & 63U);
-                        uint32_t dw = op.dslot >> 6;
-                        if (op.flags & 2U) {
-                            if (ds_dedup_sp_uniq[sp].empty()) ds_dedup_sp_uniq[sp].assign(DEDUP_WORDS, 0ULL);
-                            ds_dedup_sp_uniq[sp][dw] |= dbit;
-                        } else {
-                            pdetail::ensure_words(s_dedup_best[sp], DEDUP_WORDS)[dw] |= dbit;
-                            if (op.flags & 1U) pdetail::ensure_words(s_dedup_sp_uniq[sp], DEDUP_WORDS)[dw] |= dbit;
-                        }
-                    }
-                    sv.clear();
-                    if (sv.capacity() > 65536U) std::vector<pdetail::SBitOp>().swap(sv);
+                }
+                if (is_sp_uniq_d) {
+                    const auto& h = decs[0];
+                    uint16_t dslot = static_cast<uint16_t>(pdetail::sig_hash(h.ref_start_q, h.ref_span_q) & DEDUP_MASK);
+                    uint16_t mb = static_cast<uint16_t>(std::min<uint32_t>(h.mid_bin, idx.genomes[best_g].n_bins_total - 1));
+                    ts.g_bits[best_g % nw_u].push_back({best_g, dslot, static_cast<uint16_t>(mb | (4U << 12))});
+                    ts.s_bits[best_sp % nw_u].push_back({best_sp, dslot, 2U});
+                    ts.get_gsum(best_g).dg_raw += 1;
+                    ts.get_ssum(best_sp).ds_raw += 1;
                 }
             }
         }
-
-        // Optional canonical emission (must run before releasing async input arena cur_buf).
-        if (need_emit) {
-            std::string safe_nm;
-            for (size_t i = 0; i < got1; ++i) {
-                const auto& ei = slot_emit[i];
-                if (ei.cls == pdetail::FC_UNCLASSIFIED && gz_uncls.is_open()) {
-                    bool wok = pdetail::write_fq_gz(gz_uncls, a1.name_sv(i), a1.seq_sv(i), a1.qual_sv(i), a1.is_fastq, uncls_line_buf);
-                    if (wok && is_pe) {
-                        wok = pdetail::write_fq_gz(gz_uncls, pa2->name_sv(i), pa2->seq_sv(i), pa2->qual_sv(i), pa2->is_fastq, uncls_line_buf);
-                    }
-                    if (!wok) {
-                        if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
-                        cleanup_opt();
-                        std::cerr << "error writing unclassified.fastq.gz\n";
-                        return lit::EXIT_INPUT_ERR;
-                    }
-                }
-                if (fp_reads) {
-                    const char* st_s = (ei.cls == pdetail::FC_HOST) ? "host"
-                                     : (ei.cls == pdetail::FC_LOW_COMPLEX) ? "low_complexity"
-                                     : (ei.cls == pdetail::FC_MICROBIAL) ? "microbial" : "unclassified";
-                    std::string_view nm = a1.name_sv(i);
-                    safe_nm.assign(nm.data(), nm.size());
-                    for (char& ch : safe_nm) {
-                        if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
-                    }
-                    if (ei.cls == pdetail::FC_MICROBIAL) {
-                        auto gn = idx.get_str(idx.genomes[ei.g0].gid_str_off, idx.genomes[ei.g0].gid_str_len);
-                        std::fprintf(fp_reads, "%s\t%s\t%llu\t%.*s\t%u\n",
-                                     safe_nm.c_str(), st_s,
-                                     static_cast<unsigned long long>(idx.genomes[ei.g0].species_taxid),
-                                     static_cast<int>(gn.size()), gn.data(), ei.n_seeds);
-                    } else {
-                        std::fprintf(fp_reads, "%s\t%s\t0\t*\t0\n", safe_nm.c_str(), st_s);
-                    }
-                }
-            }
-        }
-
-        // Release read arena immediately so reader threads overlap next batch with reductions below.
-        if (use_async_io) {
-            async_r1.release(cur_buf);
-            if (is_pe) async_r2.release(cur_buf);
-            cur_buf ^= 1;
+        if (is_micro) {
+            ts.n_reads_micro += 1;
+        } else if (has_host && hh_v >= 1 && he_v > 0 &&
+                   (host_llr(hh_v, he_v, host_fpr, 0.25) > 2.0 ||
+                    (hh_v >= 2 && log_binom_sf(hh_v, he_v, host_p0_slow) < -6.9078))) {
+            ts.n_reads_host += 1;
+            if (out_emit) *out_emit = {static_cast<uint8_t>(pdetail::FC_HOST), 0, 0};
         } else {
-            constexpr size_t MAX_KEEP_BYTES = 64ULL << 20;
-            if (sync_a1.data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(sync_a1.data); sync_a1.data_len = 0; }
-            if (is_pe && sync_a2.data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(sync_a2.data); sync_a2.data_len = 0; }
+            ts.n_reads_uncls += 1;
+            if (out_emit) *out_emit = {static_cast<uint8_t>(pdetail::FC_UNCLASSIFIED), 0, 0};
         }
+    };
 
+    auto drain_thread_bits_bucket = [&](int b) {
+        const size_t bu = static_cast<size_t>(b);
+        for (int src = 0; src < nworkers; ++src) {
+            auto& gv = tscratch[static_cast<size_t>(src)].g_bits[bu];
+            for (const auto& op : gv) {
+                uint32_t g = op.g;
+                uint16_t flags = op.mb_flags >> 12;
+                uint16_t mb = op.mb_flags & 0xFFFU;
+                uint64_t dbit = 1ULL << (op.dslot & 63U);
+                uint32_t dw = op.dslot >> 6;
+                uint64_t bbit = 1ULL << (mb & 63U);
+                uint32_t bw = mb >> 6;
+                if (flags & 4U) {
+                    if (dg_dedup_sp_uniq[g].empty()) dg_dedup_sp_uniq[g].assign(DEDUP_WORDS, 0ULL);
+                    if (dg_bins_sp_uniq[g].empty()) dg_bins_sp_uniq[g].assign(BIN_WORDS, 0ULL);
+                    dg_dedup_sp_uniq[g][dw] |= dbit;
+                    dg_bins_sp_uniq[g][bw] |= bbit;
+                } else {
+                    pdetail::ensure_words(g_dedup_best[g], DEDUP_WORDS)[dw] |= dbit;
+                    pdetail::ensure_words(g_bins_best[g], BIN_WORDS)[bw] |= bbit;
+                    if (flags & 1U) {
+                        pdetail::ensure_words(g_dedup_sp_uniq[g], DEDUP_WORDS)[dw] |= dbit;
+                        uint64_t* bs = pdetail::ensure_words(g_bins_sp_uniq[g], BIN_WORDS);
+                        if ((bs[bw] & bbit) == 0ULL) {
+                            bs[bw] |= bbit;
+                            g_spu_bin_cnt[g] += 1;
+                            if (g_bin_full[g] == 0U && !bin_below_min_frac(g)) {
+                                __atomic_store_n(&g_bin_full[g], 1U, __ATOMIC_RELAXED);
+                            }
+                        }
+                    }
+                    if (flags & 2U) {
+                        pdetail::ensure_words(g_dedup_st_uniq[g], DEDUP_WORDS)[dw] |= dbit;
+                        pdetail::ensure_words(g_bins_st_uniq[g], BIN_WORDS)[bw] |= bbit;
+                    }
+                }
+            }
+            gv.clear();
+            if (gv.capacity() > 65536U) std::vector<pdetail::GBitOp>().swap(gv);
 
-        // Drain rare AMR hits and periodically flush oversized per-thread EC/event buffers.
+            auto& sv = tscratch[static_cast<size_t>(src)].s_bits[bu];
+            for (const auto& op : sv) {
+                uint32_t sp = op.sp;
+                uint64_t dbit = 1ULL << (op.dslot & 63U);
+                uint32_t dw = op.dslot >> 6;
+                if (op.flags & 2U) {
+                    if (ds_dedup_sp_uniq[sp].empty()) ds_dedup_sp_uniq[sp].assign(DEDUP_WORDS, 0ULL);
+                    ds_dedup_sp_uniq[sp][dw] |= dbit;
+                } else {
+                    pdetail::ensure_words(s_dedup_best[sp], DEDUP_WORDS)[dw] |= dbit;
+                    if (op.flags & 1U) pdetail::ensure_words(s_dedup_sp_uniq[sp], DEDUP_WORDS)[dw] |= dbit;
+                }
+            }
+            sv.clear();
+            if (sv.capacity() > 65536U) std::vector<pdetail::SBitOp>().swap(sv);
+        }
+    };
+
+    auto drain_amr_and_flush_scratch = [&]() {
         for (auto& ts : tscratch) {
             if (!ts.amr_t_ops.empty()) {
                 for (const auto& op : ts.amr_t_ops) {
@@ -1787,6 +2194,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                         const auto& h = ptr[u];
                         if (h.q_dll > 1) break;
                         uint32_t a = h.entity_id;
+                        if (a >= na) continue;
                         uint32_t nb = idx.amr[a].n_bins_total;
                         uint32_t b0 = std::min<uint32_t>(h.start_bin, nb - 1);
                         uint32_t b1i = std::min<uint32_t>(h.end_bin, nb - 1);
@@ -1809,6 +2217,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             if (!ts.amr_d_hits.empty()) {
                 for (const auto& h : ts.amr_d_hits) {
                     uint32_t a = h.entity_id;
+                    if (a >= na) continue;
                     uint32_t nb = idx.amr[a].n_bins_total;
                     uint32_t b0 = std::min<uint32_t>(h.start_bin, nb - 1);
                     uint32_t b1i = std::min<uint32_t>(h.end_bin, nb - 1);
@@ -1841,19 +2250,1391 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 ts.pair_ec.clear_reuse(65536U);
             }
         }
-    }
+    };
 
-    // Stop async reader threads and free streaming arenas + query-only mmap pages before EM.
-    if (use_async_io) {
-        async_r1.shutdown();
-        if (is_pe) async_r2.shutdown();
+    auto emit_one_record = [&](const pdetail::EmitInfo& ei, const lit::SeqArena& a1_r,
+                               const lit::SeqArena* pa2_r, size_t idx_i, std::string& safe_nm) -> bool {
+        if (ei.cls == pdetail::FC_UNCLASSIFIED && gz_uncls.is_open()) {
+            bool wok = pdetail::write_fq_gz(gz_uncls, a1_r.name_sv(idx_i), a1_r.seq_sv(idx_i), a1_r.qual_sv(idx_i), a1_r.is_fastq, uncls_line_buf);
+            if (wok && is_pe) {
+                wok = pdetail::write_fq_gz(gz_uncls, pa2_r->name_sv(idx_i), pa2_r->seq_sv(idx_i), pa2_r->qual_sv(idx_i), pa2_r->is_fastq, uncls_line_buf);
+            }
+            if (!wok) return false;
+        }
+        if (fp_reads) {
+            const char* st_s = (ei.cls == pdetail::FC_HOST) ? "host"
+                             : (ei.cls == pdetail::FC_LOW_COMPLEX) ? "low_complexity"
+                             : (ei.cls == pdetail::FC_MICROBIAL) ? "microbial" : "unclassified";
+            std::string_view nm = a1_r.name_sv(idx_i);
+            safe_nm.assign(nm.data(), nm.size());
+            for (char& ch : safe_nm) {
+                if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+            }
+            if (ei.cls == pdetail::FC_MICROBIAL) {
+                auto gn = idx.get_str(idx.genomes[ei.g0].gid_str_off, idx.genomes[ei.g0].gid_str_len);
+                std::fprintf(fp_reads, "%s\t%s\t%llu\t%.*s\t%u\n",
+                             safe_nm.c_str(), st_s,
+                             static_cast<unsigned long long>(idx.genomes[ei.g0].species_taxid),
+                             static_cast<int>(gn.size()), gn.data(), ei.n_seeds);
+            } else {
+                std::fprintf(fp_reads, "%s\t%s\t0\t*\t0\n", safe_nm.c_str(), st_s);
+            }
+        }
+        return true;
+    };
+
+    const uint32_t nw_u = static_cast<uint32_t>(nworkers);
+    uint64_t stat_spill_bytes = 0ULL;
+    uint64_t stat_projected_bytes = 0ULL;
+
+    if (active_mode == IndexMode::MMAP || (!has_main && active_mode != IndexMode::STREAM)) {
+        if (has_main) {
+            std::string merr;
+            if (!idx.ensure_full_main_mapped(merr)) {
+                if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                cleanup_opt();
+                std::cerr << "error: " << merr << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        }
+        if (need_emit && active_mode != IndexMode::MMAP) {
+            int orc = open_opt_outputs();
+            if (orc != lit::EXIT_OK) {
+                if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                return orc;
+            }
+        }
+        int cur_buf = 0;
+        while (true) {
+            bool ok1 = true, ok2 = true;
+            std::string err1, err2;
+            const lit::SeqArena* pa1 = nullptr;
+            const lit::SeqArena* pa2 = nullptr;
+            if (use_async_io) {
+                pa1 = &async_r1.acquire(cur_buf, ok1, err1);
+                if (is_pe) pa2 = &async_r2.acquire(cur_buf, ok2, err2);
+            } else {
+                ok1 = sr1.fill_arena(sync_a1, batch_cap, BATCH_MAX_BASES, need_emit, !is_pe, err1); sync_a1.is_fastq = sr1.is_fastq();
+                pa1 = &sync_a1;
+                if (is_pe) {
+                    ok2 = sr2.fill_arena(sync_a2, batch_cap, BATCH_MAX_BASES, need_emit, false, err2); sync_a2.is_fastq = sr2.is_fastq();
+                    pa2 = &sync_a2;
+                }
+            }
+            const lit::SeqArena& a1 = *pa1;
+            const size_t got1 = a1.recs.size();
+            const size_t got2 = is_pe ? pa2->recs.size() : 0;
+
+            if (!ok1 || (is_pe && !ok2)) {
+                if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                cleanup_opt();
+                std::cerr << "error reading input: " << (!ok1 ? err1 : err2) << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+            if (is_pe && got1 != got2) {
+                if (use_async_io) { async_r1.shutdown(); async_r2.shutdown(); }
+                cleanup_opt();
+                std::cerr << "error: mismatched R1/R2 read counts\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+            if (got1 == 0) break;
+
+            const size_t n_tiles = (got1 + pdetail::CLS_TILE - 1) / pdetail::CLS_TILE;
+
+            #ifdef _OPENMP
+            #pragma omp parallel num_threads(nworkers)
+            #endif
+            {
+                int tid = 0;
+                #ifdef _OPENMP
+                tid = omp_get_thread_num();
+                #endif
+                auto& ts = tscratch[static_cast<size_t>(tid)];
+
+                #ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 4)
+                #endif
+                for (size_t tile = 0; tile < n_tiles; ++tile) {
+                    const size_t i0 = tile * pdetail::CLS_TILE;
+                    const size_t tk = std::min(pdetail::CLS_TILE, got1 - i0);
+
+                    uint8_t alive[pdetail::CLS_TILE] = {0};
+                    size_t rlen1[pdetail::CLS_TILE]{}, rlen2[pdetail::CLS_TILE]{};
+                    uint32_t hh[pdetail::CLS_TILE] = {0};
+                    uint32_t he[pdetail::CLS_TILE] = {0};
+                    uint32_t elig_all[pdetail::CLS_TILE] = {0};
+                    uint32_t elig_base[pdetail::CLS_TILE] = {0};
+                    uint32_t frag_bp[pdetail::CLS_TILE] = {0};
+                    uint32_t frag_nq[pdetail::CLS_TILE] = {0};
+                    uint64_t frag_qfp[pdetail::CLS_TILE] = {0};
+                    uint32_t max_q[pdetail::CLS_TILE * 2] = {0};
+                    uint32_t anc_off[pdetail::CLS_TILE * 2 + 1];
+                    const size_t n_slots = tk * 2;
+
+                    ts.bloom_q.clear();
+                    for (size_t k = 0; k < tk; ++k) {
+                        const size_t i = i0 + k;
+                        std::string_view seq1 = a1.seq_sv(i);
+                        std::string_view seq2 = is_pe ? pa2->seq_sv(i) : std::string_view{};
+                        uint32_t fb = static_cast<uint32_t>(seq1.size() + seq2.size());
+                        frag_bp[k] = fb;
+                        ts.n_reads_input += 1;
+                        ts.n_bases_input += fb;
+
+                        rlen1[k] = seq1.size(); rlen2[k] = is_pe ? seq2.size() : 0;
+                        bool lc1 = analyze_and_extract_syncmers(seq1.data(), seq1.size(), ts.s1[k]);
+                        bool lc2 = is_pe ? analyze_and_extract_syncmers(seq2.data(), seq2.size(), ts.s2[k]) : true;
+                        if (!is_pe) ts.s2[k].clear();
+                        if (lc1 && lc2) {
+                            ts.n_reads_lc += 1;
+                            if (need_emit) slot_emit[i] = {static_cast<uint8_t>(pdetail::FC_LOW_COMPLEX), 0, 0};
+                            continue;
+                        }
+                        uint64_t sq_fp = 0ULL;
+                        uint32_t nq = 0U;
+                        if (!lc1) pdetail::accumulate_syncmer_qsurv(a1.qual_sv(i), ts.s1[k], neg_log1mp_fp, sq_fp, nq);
+                        if (is_pe && !lc2) pdetail::accumulate_syncmer_qsurv(pa2->qual_sv(i), ts.s2[k], neg_log1mp_fp, sq_fp, nq);
+                        ts.global_qerr_fp += sq_fp;
+                        ts.global_qerr_cnt += nq;
+                        frag_nq[k] = nq;
+                        frag_qfp[k] = sq_fp;
+
+                        alive[k] = 1;
+                        if (!lc1 && seq1.size() >= static_cast<size_t>(K_MER)) {
+                            max_q[k * 2] = static_cast<uint32_t>(seq1.size() - static_cast<size_t>(K_MER));
+                        }
+                        if (is_pe && !lc2 && seq2.size() >= static_cast<size_t>(K_MER)) {
+                            max_q[k * 2 + 1] = static_cast<uint32_t>(seq2.size() - static_cast<size_t>(K_MER));
+                        }
+                        if (has_host) {
+                            const auto& sv1 = ts.s1[k];
+                            const auto& sv2 = ts.s2[k];
+                            ts.h1[k].resize(sv1.size());
+                            ts.h2[k].resize(sv2.size());
+                            const uint8_t ms1 = static_cast<uint8_t>(k * 2);
+                            const uint8_t ms2 = static_cast<uint8_t>(k * 2 + 1);
+                            for (uint32_t u = 0; u < static_cast<uint32_t>(sv1.size()); ++u) {
+                                ts.bloom_q.push_back({sv1[u].hash, u, ms1});
+                            }
+                            for (uint32_t u = 0; u < static_cast<uint32_t>(sv2.size()); ++u) {
+                                ts.bloom_q.push_back({sv2[u].hash, u, ms2});
+                            }
+                            he[k] = static_cast<uint32_t>(sv1.size() + sv2.size());
+                        } else {
+                            ts.h1[k].clear();
+                            ts.h2[k].clear();
+                            for (const auto& sm : ts.s1[k]) {
+                                ++elig_all[k];
+                                if (sm.hash <= thresh_base) ++elig_base[k];
+                            }
+                            for (const auto& sm : ts.s2[k]) {
+                                ++elig_all[k];
+                                if (sm.hash <= thresh_base) ++elig_base[k];
+                            }
+                        }
+                    }
+
+                    if (has_host && !ts.bloom_q.empty()) {
+                        const size_t nb = ts.bloom_q.size();
+                        constexpr size_t PF = 24;
+                        for (size_t u = 0; u < std::min(nb, PF); ++u) idx.host_bloom.prefetch(ts.bloom_q[u].h);
+                        for (size_t u = 0; u < nb; ++u) {
+                            if (u + PF < nb) idx.host_bloom.prefetch(ts.bloom_q[u + PF].h);
+                            const auto& bq = ts.bloom_q[u];
+                            bool hit = idx.host_bloom.contains(bq.h);
+                            size_t k = bq.mslot >> 1;
+                            if ((bq.mslot & 1U) == 0U) ts.h1[k][bq.idx] = static_cast<uint8_t>(hit ? 1 : 0);
+                            else ts.h2[k][bq.idx] = static_cast<uint8_t>(hit ? 1 : 0);
+                            if (hit) {
+                                ++hh[k];
+                            } else {
+                                ++elig_all[k];
+                                if (bq.h <= thresh_base) ++elig_base[k];
+                            }
+                        }
+                    }
+
+                    bool any_micro = false;
+                    for (size_t k = 0; k < tk; ++k) {
+                        if (!alive[k]) continue;
+                        if (has_host && hh[k] >= 2 && he[k] > 0) {
+                            double frac = static_cast<double>(hh[k]) / static_cast<double>(he[k]);
+                            if (frac >= host_min_frac && log_binom_sf(hh[k], he[k], host_p0) < -11.5129) {
+                                ts.n_reads_host += 1;
+                                accum_host_ooa(ts, k, hh[k], he[k]);
+                                if (need_emit) slot_emit[i0 + k] = {static_cast<uint8_t>(pdetail::FC_HOST), 0, 0};
+                                alive[k] = 0;
+                                continue;
+                            }
+                        }
+                        if (elig_all[k] >= static_cast<uint32_t>(MIN_CHAIN_SEEDS)) any_micro = true;
+                    }
+
+                    bool rq_built = false;
+                    if (any_micro && (has_main || has_amr)) {
+                        ts.rq.clear();
+                        for (size_t k = 0; k < tk; ++k) {
+                            if (!alive[k] || elig_all[k] < static_cast<uint32_t>(MIN_CHAIN_SEEDS)) continue;
+                            const auto& s1v = ts.s1[k];
+                            const auto& h1v = ts.h1[k];
+                            for (size_t si = 0; si < s1v.size(); ++si) {
+                                if (has_host && h1v[si]) continue;
+                                uint16_t sidx = (si < 65535) ? static_cast<uint16_t>(si) : UINT16_MAX;
+                                ts.rq.push_back({s1v[si].hash, 0, 0, 0, s1v[si].pos, sidx, s1v[si].is_rev, static_cast<uint8_t>(k * 2)});
+                            }
+                            if (is_pe) {
+                                const auto& s2v = ts.s2[k];
+                                const auto& h2v = ts.h2[k];
+                                for (size_t si = 0; si < s2v.size(); ++si) {
+                                    if (has_host && h2v[si]) continue;
+                                    uint16_t sidx = (si < 65535) ? static_cast<uint16_t>(si) : UINT16_MAX;
+                                    ts.rq.push_back({s2v[si].hash, 0, 0, 0, s2v[si].pos, sidx, s2v[si].is_rev, static_cast<uint8_t>(k * 2 + 1)});
+                                }
+                            }
+                        }
+                        rq_built = true;
+                    }
+
+                    uint64_t dirty = 0ULL;
+                    if (rq_built && has_main) {
+                        dirty = execute_batched_radix_gather(ts.rq, max_q, n_slots, ts.anc_pool, anc_off, idx.main_tbl, ts.hit_idx, ts.hit_val);
+                    }
+                    for (size_t k = 0; k < tk; ++k) {
+                        if (!alive[k]) continue;
+                        uint64_t pair_bits = (dirty >> (k * 2)) & 3ULL;
+                        Anchor* a1p = (pair_bits & 1ULL) ? (ts.anc_pool.data() + anc_off[k * 2]) : nullptr;
+                        uint32_t a1l = (pair_bits & 1ULL) ? (anc_off[k * 2 + 1] - anc_off[k * 2]) : 0U;
+                        Anchor* a2p = (pair_bits & 2ULL) ? (ts.anc_pool.data() + anc_off[k * 2 + 1]) : nullptr;
+                        uint32_t a2l = (pair_bits & 2ULL) ? (anc_off[k * 2 + 2] - anc_off[k * 2 + 1]) : 0U;
+                        accumulate_chained_frag(ts, nw_u, frag_bp[k], frag_nq[k], frag_qfp[k],
+                                                hh[k], he[k], elig_all[k], elig_base[k], rlen1[k], rlen2[k],
+                                                a1p, a1l, a2p, a2l,
+                                                ts.s1[k], ts.h1[k], ts.s2[k], ts.h2[k],
+                                                need_emit ? &slot_emit[i0 + k] : nullptr);
+                    }
+
+                    if (rq_built && has_amr) {
+                        uint64_t amr_dirty = execute_batched_radix_gather(ts.rq, max_q, n_slots, ts.anc_pool, anc_off, idx.amr_tbl, ts.hit_idx, ts.hit_val);
+                        if (amr_dirty != 0ULL) {
+                            for (size_t k = 0; k < tk; ++k) {
+                                uint64_t pair_bits = (amr_dirty >> (k * 2)) & 3ULL;
+                                if (pair_bits == 0ULL) continue;
+                                if (pair_bits & 1ULL) {
+                                    uint32_t o1 = anc_off[k * 2], l1 = anc_off[k * 2 + 1] - o1;
+                                    chain_read_anchors_span(ts.cs1, ts.anc_pool.data() + o1, l1, ts.s1[k], nullptr, na, AMR_KEY50_SHIFT);
+                                } else {
+                                    ts.cs1.chains.clear();
+                                }
+                                if (pair_bits & 2ULL) {
+                                    uint32_t o2 = anc_off[k * 2 + 1], l2 = anc_off[k * 2 + 2] - o2;
+                                    chain_read_anchors_span(ts.cs2, ts.anc_pool.data() + o2, l2, ts.s2[k], nullptr, na, AMR_KEY50_SHIFT);
+                                } else {
+                                    ts.cs2.chains.clear();
+                                }
+                                combine_fragment_chains(ts.cs1.chains, ts.cs1.sketch_pool,
+                                                        ts.cs2.chains, ts.cs2.sketch_pool,
+                                                        is_pe, elig_all[k], elig_all[k], nullptr,
+                                                        ts.tmp_amr_t, ts.tmp_amr_d, ts.tmp_sk);
+                                if (!ts.tmp_amr_t.empty()) {
+                                    uint32_t off = static_cast<uint32_t>(ts.amr_t_hits.size());
+                                    ts.amr_t_hits.insert(ts.amr_t_hits.end(), ts.tmp_amr_t.begin(), ts.tmp_amr_t.end());
+                                    ts.amr_t_ops.push_back({off, static_cast<uint32_t>(ts.tmp_amr_t.size()), frag_bp[k]});
+                                }
+                                if (!ts.tmp_amr_d.empty()) {
+                                    ts.amr_d_hits.push_back(ts.tmp_amr_d[0]);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                #ifdef _OPENMP
+                #pragma omp for schedule(static)
+                #endif
+                for (int b = 0; b < nworkers; ++b) drain_thread_bits_bucket(b);
+            }
+
+            if (need_emit) {
+                std::string safe_nm;
+                for (size_t i = 0; i < got1; ++i) {
+                    if (!emit_one_record(slot_emit[i], a1, pa2, i, safe_nm)) {
+                        if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                        cleanup_opt();
+                        std::cerr << "error writing unclassified.fastq.gz\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                }
+            }
+
+            if (use_async_io) {
+                async_r1.release(cur_buf);
+                if (is_pe) async_r2.release(cur_buf);
+                cur_buf ^= 1;
+            } else {
+                constexpr size_t MAX_KEEP_BYTES = 64ULL << 20;
+                if (sync_a1.data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(sync_a1.data); sync_a1.data_len = 0; }
+                if (is_pe && sync_a2.data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(sync_a2.data); sync_a2.data_len = 0; }
+            }
+
+            drain_amr_and_flush_scratch();
+        }
+
+        if (use_async_io) {
+            async_r1.shutdown();
+            if (is_pe) async_r2.shutdown();
+        } else {
+            sync_a1.release();
+            sync_a2.release();
+        }
+        sr1.close();
+        if (is_pe) sr2.close();
+        std::vector<pdetail::EmitInfo>().swap(slot_emit);
     } else {
-        sync_a1.release();
-        sync_a2.release();
+        // Low-memory single-sweep hash-striped path (FORMAT_VERSION = 2, 100% bit-identical to inline).
+        const uint32_t n_stripes = pdetail::compute_stripe_count(idx.main_table_bytes(), cfg.stripe_count_override);
+        const int stripe_shift = PREFIX_BITS - static_cast<int>(std::countr_zero(n_stripes));
+        constexpr uint32_t CHUNK_FRAGS = 65536U;
+        const size_t ram_budget = std::max<size_t>(cfg.stripe_ram_budget, 1ULL << 20);
+        const size_t stripe_flush_items = std::max<size_t>(
+            1024U, std::min<size_t>(16384U, (ram_budget / 8U) / (static_cast<size_t>(n_stripes) * sizeof(pdetail::StripeQuery))));
+
+        pdetail::UnlinkedSpool spool;
+        std::string spool_err;
+        bool q_spilled = false;
+        std::vector<std::vector<pdetail::StripeQuery>> stripe_buf(n_stripes);
+        size_t q_ram_bytes = 0;
+
+        std::vector<pdetail::FragChunkMem> frag_mem;
+        size_t f_ram_bytes = 0;
+        uint32_t n_surv = 0;
+        uint64_t total_stripe_queries = 0ULL;
+
+        std::vector<uint8_t> pass1_cls;
+
+        auto ensure_stripe_spill = [&]() -> bool {
+            if (q_spilled) return true;
+            if (!spool.ensure_stripe_fd(n_stripes, spool_err)) return false;
+            q_spilled = true;
+            return true;
+        };
+
+        auto flush_all_stripes = [&](bool free_cap) -> bool {
+            if (!ensure_stripe_spill()) return false;
+            for (uint32_t s = 0; s < n_stripes; ++s) {
+                if (!stripe_buf[s].empty()) {
+                    if (!spool.append_stripe(s, stripe_buf[s].data(),
+                                             stripe_buf[s].size() * sizeof(pdetail::StripeQuery), spool_err)) {
+                        return false;
+                    }
+                    stripe_buf[s].clear();
+                }
+                if (free_cap) std::vector<pdetail::StripeQuery>().swap(stripe_buf[s]);
+            }
+            q_ram_bytes = 0;
+            return true;
+        };
+
+        auto spill_completed_frags = [&](size_t keep_open_cid) -> bool {
+            for (size_t c = 0; c < frag_mem.size(); ++c) {
+                if (c == keep_open_cid || spool.is_frag_spilled(c) || frag_mem[c].hdrs.empty()) continue;
+                if (!spool.write_frag_chunk(c, frag_mem[c], spool_err)) return false;
+                f_ram_bytes -= frag_mem[c].bytes();
+                frag_mem[c].clear_and_free();
+            }
+            return true;
+        };
+
+        struct BatchSurvRec {
+            pdetail::SurvFragHdr hdr{};
+            std::vector<uint64_t> hashes;
+            std::vector<uint32_t> pos_flags;
+            uint8_t is_surv = 0;
+            uint8_t p1_cls = pdetail::FC_UNCLASSIFIED;
+        };
+        std::vector<BatchSurvRec> b_surv(batch_cap);
+        std::vector<uint32_t> batch_fids(batch_cap, UINT32_MAX);
+        std::vector<size_t> batch_syn_off(batch_cap + 1, 0);
+        std::vector<std::vector<std::vector<pdetail::StripeQuery>>> th_sq(
+            static_cast<size_t>(nworkers), std::vector<std::vector<pdetail::StripeQuery>>(n_stripes));
+
+        int cur_buf = 0;
+        while (true) {
+            bool ok1 = true, ok2 = true;
+            std::string err1, err2;
+            const lit::SeqArena* pa1 = nullptr;
+            const lit::SeqArena* pa2 = nullptr;
+            if (use_async_io) {
+                pa1 = &async_r1.acquire(cur_buf, ok1, err1);
+                if (is_pe) pa2 = &async_r2.acquire(cur_buf, ok2, err2);
+            } else {
+                ok1 = sr1.fill_arena(sync_a1, batch_cap, BATCH_MAX_BASES, false, !is_pe, err1); sync_a1.is_fastq = sr1.is_fastq();
+                pa1 = &sync_a1;
+                if (is_pe) {
+                    ok2 = sr2.fill_arena(sync_a2, batch_cap, BATCH_MAX_BASES, false, false, err2); sync_a2.is_fastq = sr2.is_fastq();
+                    pa2 = &sync_a2;
+                }
+            }
+            const lit::SeqArena& a1 = *pa1;
+            const size_t got1 = a1.recs.size();
+            const size_t got2 = is_pe ? pa2->recs.size() : 0;
+
+            if (!ok1 || (is_pe && !ok2)) {
+                if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                cleanup_opt();
+                std::cerr << "error reading input: " << (!ok1 ? err1 : err2) << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+            if (is_pe && got1 != got2) {
+                if (use_async_io) { async_r1.shutdown(); async_r2.shutdown(); }
+                cleanup_opt();
+                std::cerr << "error: mismatched R1/R2 read counts\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+            if (got1 == 0) break;
+
+            const size_t n_tiles = (got1 + pdetail::CLS_TILE - 1) / pdetail::CLS_TILE;
+            int pos_overflow = 0;
+
+            #ifdef _OPENMP
+            #pragma omp parallel num_threads(nworkers) reduction(|:pos_overflow)
+            #endif
+            {
+                int tid = 0;
+                #ifdef _OPENMP
+                tid = omp_get_thread_num();
+                #endif
+                auto& ts = tscratch[static_cast<size_t>(tid)];
+
+                #ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 4)
+                #endif
+                for (size_t tile = 0; tile < n_tiles; ++tile) {
+                    const size_t i0 = tile * pdetail::CLS_TILE;
+                    const size_t tk = std::min(pdetail::CLS_TILE, got1 - i0);
+
+                    uint8_t alive[pdetail::CLS_TILE] = {0};
+                    size_t rlen1[pdetail::CLS_TILE]{}, rlen2[pdetail::CLS_TILE]{};
+                    uint32_t hh[pdetail::CLS_TILE] = {0};
+                    uint32_t he[pdetail::CLS_TILE] = {0};
+                    uint32_t elig_all[pdetail::CLS_TILE] = {0};
+                    uint32_t elig_base[pdetail::CLS_TILE] = {0};
+                    uint32_t frag_bp[pdetail::CLS_TILE] = {0};
+                    uint32_t frag_nq[pdetail::CLS_TILE] = {0};
+                    uint64_t frag_qfp[pdetail::CLS_TILE] = {0};
+                    uint32_t max_q[pdetail::CLS_TILE * 2] = {0};
+                    uint32_t anc_off[pdetail::CLS_TILE * 2 + 1];
+                    const size_t n_slots = tk * 2;
+
+                    ts.bloom_q.clear();
+                    for (size_t k = 0; k < tk; ++k) {
+                        const size_t i = i0 + k;
+                        b_surv[i].is_surv = 0;
+                        std::string_view seq1 = a1.seq_sv(i);
+                        std::string_view seq2 = is_pe ? pa2->seq_sv(i) : std::string_view{};
+                        uint32_t fb = static_cast<uint32_t>(seq1.size() + seq2.size());
+                        frag_bp[k] = fb;
+                        ts.n_reads_input += 1;
+                        ts.n_bases_input += fb;
+
+                        rlen1[k] = seq1.size(); rlen2[k] = is_pe ? seq2.size() : 0;
+                        bool lc1 = analyze_and_extract_syncmers(seq1.data(), seq1.size(), ts.s1[k]);
+                        bool lc2 = is_pe ? analyze_and_extract_syncmers(seq2.data(), seq2.size(), ts.s2[k]) : true;
+                        if (!is_pe) ts.s2[k].clear();
+                        if (lc1 && lc2) {
+                            ts.n_reads_lc += 1;
+                            b_surv[i].p1_cls = static_cast<uint8_t>(pdetail::FC_LOW_COMPLEX);
+                            continue;
+                        }
+                        uint64_t sq_fp = 0ULL;
+                        uint32_t nq = 0U;
+                        if (!lc1) pdetail::accumulate_syncmer_qsurv(a1.qual_sv(i), ts.s1[k], neg_log1mp_fp, sq_fp, nq);
+                        if (is_pe && !lc2) pdetail::accumulate_syncmer_qsurv(pa2->qual_sv(i), ts.s2[k], neg_log1mp_fp, sq_fp, nq);
+                        ts.global_qerr_fp += sq_fp;
+                        ts.global_qerr_cnt += nq;
+                        frag_nq[k] = nq;
+                        frag_qfp[k] = sq_fp;
+
+                        alive[k] = 1;
+                        if (!lc1 && seq1.size() >= static_cast<size_t>(K_MER)) {
+                            max_q[k * 2] = static_cast<uint32_t>(seq1.size() - static_cast<size_t>(K_MER));
+                        }
+                        if (is_pe && !lc2 && seq2.size() >= static_cast<size_t>(K_MER)) {
+                            max_q[k * 2 + 1] = static_cast<uint32_t>(seq2.size() - static_cast<size_t>(K_MER));
+                        }
+                        if (has_host) {
+                            const auto& sv1 = ts.s1[k];
+                            const auto& sv2 = ts.s2[k];
+                            ts.h1[k].resize(sv1.size());
+                            ts.h2[k].resize(sv2.size());
+                            const uint8_t ms1 = static_cast<uint8_t>(k * 2);
+                            const uint8_t ms2 = static_cast<uint8_t>(k * 2 + 1);
+                            for (uint32_t u = 0; u < static_cast<uint32_t>(sv1.size()); ++u) ts.bloom_q.push_back({sv1[u].hash, u, ms1});
+                            for (uint32_t u = 0; u < static_cast<uint32_t>(sv2.size()); ++u) ts.bloom_q.push_back({sv2[u].hash, u, ms2});
+                            he[k] = static_cast<uint32_t>(sv1.size() + sv2.size());
+                        } else {
+                            ts.h1[k].clear();
+                            ts.h2[k].clear();
+                            for (const auto& sm : ts.s1[k]) {
+                                ++elig_all[k];
+                                if (sm.hash <= thresh_base) ++elig_base[k];
+                            }
+                            for (const auto& sm : ts.s2[k]) {
+                                ++elig_all[k];
+                                if (sm.hash <= thresh_base) ++elig_base[k];
+                            }
+                        }
+                    }
+
+                    if (has_host && !ts.bloom_q.empty()) {
+                        const size_t nb = ts.bloom_q.size();
+                        constexpr size_t PF = 24;
+                        for (size_t u = 0; u < std::min(nb, PF); ++u) idx.host_bloom.prefetch(ts.bloom_q[u].h);
+                        for (size_t u = 0; u < nb; ++u) {
+                            if (u + PF < nb) idx.host_bloom.prefetch(ts.bloom_q[u + PF].h);
+                            const auto& bq = ts.bloom_q[u];
+                            bool hit = idx.host_bloom.contains(bq.h);
+                            size_t k = bq.mslot >> 1;
+                            if ((bq.mslot & 1U) == 0U) ts.h1[k][bq.idx] = static_cast<uint8_t>(hit ? 1 : 0);
+                            else ts.h2[k][bq.idx] = static_cast<uint8_t>(hit ? 1 : 0);
+                            if (hit) {
+                                ++hh[k];
+                            } else {
+                                ++elig_all[k];
+                                if (bq.h <= thresh_base) ++elig_base[k];
+                            }
+                        }
+                    }
+
+                    bool any_micro = false;
+                    for (size_t k = 0; k < tk; ++k) {
+                        if (!alive[k]) continue;
+                        const size_t i = i0 + k;
+                        if (has_host && hh[k] >= 2 && he[k] > 0) {
+                            double frac = static_cast<double>(hh[k]) / static_cast<double>(he[k]);
+                            if (frac >= host_min_frac && log_binom_sf(hh[k], he[k], host_p0) < -11.5129) {
+                                ts.n_reads_host += 1;
+                                accum_host_ooa(ts, k, hh[k], he[k]);
+                                b_surv[i].p1_cls = static_cast<uint8_t>(pdetail::FC_HOST);
+                                alive[k] = 0;
+                                continue;
+                            }
+                        }
+                        if (elig_all[k] >= static_cast<uint32_t>(MIN_CHAIN_SEEDS)) {
+                            any_micro = true;
+                        } else {
+                            if (has_host && hh[k] >= 1 && he[k] > 0 &&
+                                (host_llr(hh[k], he[k], host_fpr, 0.25) > 2.0 ||
+                                 (hh[k] >= 2 && log_binom_sf(hh[k], he[k], host_p0_slow) < -6.9078))) {
+                                ts.n_reads_host += 1;
+                                b_surv[i].p1_cls = static_cast<uint8_t>(pdetail::FC_HOST);
+                            } else {
+                                ts.n_reads_uncls += 1;
+                                b_surv[i].p1_cls = static_cast<uint8_t>(pdetail::FC_UNCLASSIFIED);
+                            }
+                            alive[k] = 0;
+                        }
+                    }
+
+                    if (any_micro && has_amr) {
+                        ts.rq.clear();
+                        for (size_t k = 0; k < tk; ++k) {
+                            if (!alive[k]) continue;
+                            const auto& s1v = ts.s1[k];
+                            const auto& h1v = ts.h1[k];
+                            for (size_t si = 0; si < s1v.size(); ++si) {
+                                if (has_host && h1v[si]) continue;
+                                uint16_t sidx = (si < 65535) ? static_cast<uint16_t>(si) : UINT16_MAX;
+                                ts.rq.push_back({s1v[si].hash, 0, 0, 0, s1v[si].pos, sidx, s1v[si].is_rev, static_cast<uint8_t>(k * 2)});
+                            }
+                            if (is_pe) {
+                                const auto& s2v = ts.s2[k];
+                                const auto& h2v = ts.h2[k];
+                                for (size_t si = 0; si < s2v.size(); ++si) {
+                                    if (has_host && h2v[si]) continue;
+                                    uint16_t sidx = (si < 65535) ? static_cast<uint16_t>(si) : UINT16_MAX;
+                                    ts.rq.push_back({s2v[si].hash, 0, 0, 0, s2v[si].pos, sidx, s2v[si].is_rev, static_cast<uint8_t>(k * 2 + 1)});
+                                }
+                            }
+                        }
+                        uint64_t amr_dirty = execute_batched_radix_gather(ts.rq, max_q, n_slots, ts.anc_pool, anc_off, idx.amr_tbl, ts.hit_idx, ts.hit_val);
+                        if (amr_dirty != 0ULL) {
+                            for (size_t k = 0; k < tk; ++k) {
+                                uint64_t pair_bits = (amr_dirty >> (k * 2)) & 3ULL;
+                                if (pair_bits == 0ULL) continue;
+                                if (pair_bits & 1ULL) {
+                                    uint32_t o1 = anc_off[k * 2], l1 = anc_off[k * 2 + 1] - o1;
+                                    chain_read_anchors_span(ts.cs1, ts.anc_pool.data() + o1, l1, ts.s1[k], nullptr, na, AMR_KEY50_SHIFT);
+                                } else ts.cs1.chains.clear();
+                                if (pair_bits & 2ULL) {
+                                    uint32_t o2 = anc_off[k * 2 + 1], l2 = anc_off[k * 2 + 2] - o2;
+                                    chain_read_anchors_span(ts.cs2, ts.anc_pool.data() + o2, l2, ts.s2[k], nullptr, na, AMR_KEY50_SHIFT);
+                                } else ts.cs2.chains.clear();
+                                combine_fragment_chains(ts.cs1.chains, ts.cs1.sketch_pool,
+                                                        ts.cs2.chains, ts.cs2.sketch_pool,
+                                                        is_pe, elig_all[k], elig_all[k], nullptr,
+                                                        ts.tmp_amr_t, ts.tmp_amr_d, ts.tmp_sk);
+                                if (!ts.tmp_amr_t.empty()) {
+                                    uint32_t off = static_cast<uint32_t>(ts.amr_t_hits.size());
+                                    ts.amr_t_hits.insert(ts.amr_t_hits.end(), ts.tmp_amr_t.begin(), ts.tmp_amr_t.end());
+                                    ts.amr_t_ops.push_back({off, static_cast<uint32_t>(ts.tmp_amr_t.size()), frag_bp[k]});
+                                }
+                                if (!ts.tmp_amr_d.empty()) ts.amr_d_hits.push_back(ts.tmp_amr_d[0]);
+                            }
+                        }
+                    }
+
+                    if (any_micro) {
+                        for (size_t k = 0; k < tk; ++k) {
+                            if (!alive[k]) continue;
+                            const size_t i = i0 + k;
+                            auto& rec = b_surv[i];
+                            rec.is_surv = 1;
+                            rec.p1_cls = 4U;
+                            rec.hdr = {
+                                frag_bp[k], static_cast<uint32_t>(rlen1[k]), static_cast<uint32_t>(rlen2[k]),
+                                hh[k], he[k], elig_all[k], elig_base[k], frag_nq[k], frag_qfp[k],
+                                static_cast<uint32_t>(ts.s1[k].size()), static_cast<uint32_t>(ts.s2[k].size())
+                            };
+                            const size_t n1 = ts.s1[k].size(), n2 = ts.s2[k].size();
+                            rec.hashes.resize(n1 + n2);
+                            rec.pos_flags.resize(n1 + n2);
+                            for (size_t u = 0; u < n1; ++u) {
+                                const auto& sm = ts.s1[k][u];
+                                if (sm.pos >= (1U << 24)) pos_overflow = 1;
+                                const uint32_t hf = (has_host && ts.h1[k][u]) ? (1U << 31) : 0U;
+                                rec.hashes[u] = sm.hash;
+                                rec.pos_flags[u] = (sm.pos & 0x3FFFFFFFU) | (static_cast<uint32_t>(sm.is_rev & 1U) << 30) | hf;
+                            }
+                            for (size_t u = 0; u < n2; ++u) {
+                                const auto& sm = ts.s2[k][u];
+                                if (sm.pos >= (1U << 24)) pos_overflow = 1;
+                                const uint32_t hf = (has_host && ts.h2[k][u]) ? (1U << 31) : 0U;
+                                rec.hashes[n1 + u] = sm.hash;
+                                rec.pos_flags[n1 + u] = (sm.pos & 0x3FFFFFFFU) | (static_cast<uint32_t>(sm.is_rev & 1U) << 30) | hf;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (use_async_io) {
+                async_r1.release(cur_buf);
+                if (is_pe) async_r2.release(cur_buf);
+                cur_buf ^= 1;
+            } else {
+                constexpr size_t MAX_KEEP_BYTES = 64ULL << 20;
+                if (sync_a1.data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(sync_a1.data); sync_a1.data_len = 0; }
+                if (is_pe && sync_a2.data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(sync_a2.data); sync_a2.data_len = 0; }
+            }
+
+            if (pos_overflow) {
+                if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                cleanup_opt();
+                std::cerr << "error: single read length exceeds 16.77 Mb striped-query limit\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+
+            drain_amr_and_flush_scratch();
+
+            size_t n_batch_surv = 0;
+            size_t last_cid = 0;
+            size_t first_cid = SIZE_MAX;
+            for (size_t i = 0; i < got1; ++i) {
+                auto& rec = b_surv[i];
+                if (need_emit) pass1_cls.push_back(rec.p1_cls);
+                if (!rec.is_surv) { batch_fids[i] = UINT32_MAX; continue; }
+                const uint32_t fid = n_surv++;
+                batch_fids[i] = fid;
+                ++n_batch_surv;
+                const size_t cid = static_cast<size_t>(fid / CHUNK_FRAGS);
+                if (first_cid == SIZE_MAX) first_cid = cid;
+                last_cid = cid;
+                if (cid >= frag_mem.size()) {
+                    frag_mem.resize(cid + 1);
+                }
+            }
+            const bool single_cid_batch = (n_batch_surv > 0 && first_cid == last_cid);
+            if (single_cid_batch) {
+                if (first_cid > 0 && (q_spilled || (q_ram_bytes + f_ram_bytes > ram_budget))) {
+                    if (!spill_completed_frags(first_cid)) {
+                        if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                        cleanup_opt();
+                        std::cerr << "error: " << spool_err << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                }
+                auto& fc = frag_mem[first_cid];
+                const size_t old_sz = fc.hashes.size();
+                size_t cur_off = old_sz;
+                fc.hdrs.reserve(fc.hdrs.size() + n_batch_surv);
+                for (size_t i = 0; i < got1; ++i) {
+                    if (batch_fids[i] == UINT32_MAX) continue;
+                    fc.hdrs.push_back(b_surv[i].hdr);
+                    batch_syn_off[i] = cur_off;
+                    cur_off += b_surv[i].hashes.size();
+                }
+                fc.hashes.resize(cur_off);
+                fc.pos_flags.resize(cur_off);
+                f_ram_bytes += (cur_off - old_sz) * (sizeof(uint64_t) + sizeof(uint32_t)) + n_batch_surv * sizeof(pdetail::SurvFragHdr);
+            } else if (n_batch_surv > 0) {
+                for (size_t i = 0; i < got1; ++i) {
+                    const uint32_t fid = batch_fids[i];
+                    if (fid == UINT32_MAX) continue;
+                    const size_t cid = static_cast<size_t>(fid / CHUNK_FRAGS);
+                    auto& fc = frag_mem[cid];
+                    const size_t before_b = fc.bytes();
+                    fc.hdrs.push_back(b_surv[i].hdr);
+                    fc.hashes.insert(fc.hashes.end(), b_surv[i].hashes.begin(), b_surv[i].hashes.end());
+                    fc.pos_flags.insert(fc.pos_flags.end(), b_surv[i].pos_flags.begin(), b_surv[i].pos_flags.end());
+                    f_ram_bytes += (fc.bytes() - before_b);
+                }
+                if (last_cid > 0 && (q_spilled || (q_ram_bytes + f_ram_bytes > ram_budget))) {
+                    if (!spill_completed_frags(last_cid)) {
+                        if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                        cleanup_opt();
+                        std::cerr << "error: " << spool_err << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                }
+            }
+
+            if (n_batch_surv > 0) {
+                #ifdef _OPENMP
+                #pragma omp parallel num_threads(nworkers)
+                #endif
+                {
+                    int tid = 0;
+                    #ifdef _OPENMP
+                    tid = omp_get_thread_num();
+                    #endif
+                    auto& my_sq = th_sq[static_cast<size_t>(tid)];
+                    for (uint32_t s = 0; s < n_stripes; ++s) my_sq[s].clear();
+                    #ifdef _OPENMP
+                    #pragma omp for schedule(static)
+                    #endif
+                    for (size_t i = 0; i < got1; ++i) {
+                        if (single_cid_batch && batch_fids[i] != UINT32_MAX) {
+                            auto& rec = b_surv[i];
+                            const size_t dst_off = batch_syn_off[i];
+                            const size_t nsyn = rec.hashes.size();
+                            if (nsyn > 0) {
+                                std::memcpy(frag_mem[first_cid].hashes.data() + dst_off, rec.hashes.data(), nsyn * sizeof(uint64_t));
+                                std::memcpy(frag_mem[first_cid].pos_flags.data() + dst_off, rec.pos_flags.data(), nsyn * sizeof(uint32_t));
+                            }
+                        }
+                        const uint32_t fid = batch_fids[i];
+                        if (fid == UINT32_MAX) continue;
+                        auto& rec = b_surv[i];
+                        const size_t n1 = rec.hdr.n_s1, n2 = rec.hdr.n_s2;
+                        for (size_t u = 0; u < n1; ++u) {
+                            const uint32_t pf = rec.pos_flags[u];
+                            if ((pf >> 31) != 0U) continue;
+                            const uint64_t h = rec.hashes[u];
+                            const uint32_t pre = static_cast<uint32_t>((h >> KEY54_SHIFT) >> 32);
+                            const uint16_t sidx = (u < 65535U) ? static_cast<uint16_t>(u) : UINT16_MAX;
+                            my_sq[pre >> stripe_shift].push_back(pdetail::StripeQuery::pack(
+                                h, fid, 0U, static_cast<uint8_t>((pf >> 30) & 1U), pf & 0x3FFFFFFFU, sidx));
+                        }
+                        for (size_t u = 0; u < n2; ++u) {
+                            const uint32_t pf = rec.pos_flags[n1 + u];
+                            if ((pf >> 31) != 0U) continue;
+                            const uint64_t h = rec.hashes[n1 + u];
+                            const uint32_t pre = static_cast<uint32_t>((h >> KEY54_SHIFT) >> 32);
+                            const uint16_t sidx = (u < 65535U) ? static_cast<uint16_t>(u) : UINT16_MAX;
+                            my_sq[pre >> stripe_shift].push_back(pdetail::StripeQuery::pack(
+                                h, fid, 1U, static_cast<uint8_t>((pf >> 30) & 1U), pf & 0x3FFFFFFFU, sidx));
+                        }
+                        if (rec.hashes.capacity() > 256U) {
+                            std::vector<uint64_t>().swap(rec.hashes);
+                            std::vector<uint32_t>().swap(rec.pos_flags);
+                        }
+                    }
+                }
+
+                int io_fail = 0;
+                int64_t added_q_bytes = 0;
+                uint64_t batch_q_cnt = 0ULL;
+                #ifdef _OPENMP
+                #pragma omp parallel for num_threads(nworkers) schedule(static) reduction(+:added_q_bytes,batch_q_cnt) reduction(|:io_fail)
+                #endif
+                for (uint32_t s = 0; s < n_stripes; ++s) {
+                    auto& dst = stripe_buf[s];
+                    size_t add_n = 0;
+                    for (int t = 0; t < nworkers; ++t) add_n += th_sq[static_cast<size_t>(t)][s].size();
+                    if (add_n == 0) continue;
+                    batch_q_cnt += static_cast<uint64_t>(add_n);
+                    const size_t prev_sz = dst.size();
+                    dst.reserve(prev_sz + add_n);
+                    for (int t = 0; t < nworkers; ++t) {
+                        const auto& src = th_sq[static_cast<size_t>(t)][s];
+                        if (!src.empty()) dst.insert(dst.end(), src.begin(), src.end());
+                    }
+                    if (q_spilled && dst.size() >= stripe_flush_items) {
+                        std::string lerr;
+                        if (!spool.append_stripe(s, dst.data(), dst.size() * sizeof(pdetail::StripeQuery), lerr)) {
+                            io_fail = 1;
+                        } else {
+                            dst.clear();
+                            added_q_bytes -= static_cast<int64_t>(prev_sz * sizeof(pdetail::StripeQuery));
+                        }
+                    } else {
+                        added_q_bytes += static_cast<int64_t>(add_n * sizeof(pdetail::StripeQuery));
+                    }
+                }
+                if (io_fail) {
+                    if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                    cleanup_opt();
+                    std::cerr << "error: spool stripe write failed (disk full or I/O error)\n";
+                    return lit::EXIT_INPUT_ERR;
+                }
+                total_stripe_queries += batch_q_cnt;
+                q_ram_bytes = static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(q_ram_bytes) + added_q_bytes));
+                if (!q_spilled && (q_ram_bytes + f_ram_bytes > ram_budget)) {
+                    if (!flush_all_stripes(false) || !spill_completed_frags(last_cid)) {
+                        if (use_async_io) { async_r1.shutdown(); if (is_pe) async_r2.shutdown(); }
+                        cleanup_opt();
+                        std::cerr << "error: " << spool_err << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                }
+            }
+        }
+        std::vector<BatchSurvRec>().swap(b_surv);
+        std::vector<std::vector<std::vector<pdetail::StripeQuery>>>().swap(th_sq);
+
+        if (use_async_io) {
+            async_r1.shutdown();
+            if (is_pe) async_r2.shutdown();
+        } else {
+            sync_a1.release();
+            sync_a2.release();
+        }
+        sr1.close();
+        if (is_pe) sr2.close();
+        std::vector<pdetail::EmitInfo>().swap(slot_emit);
+        idx.release_host_and_amr();
+
+        if (q_spilled) {
+            if (!flush_all_stripes(true) || !spill_completed_frags(SIZE_MAX)) {
+                cleanup_opt();
+                std::cerr << "error: " << spool_err << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        } else if (f_ram_bytes > ram_budget) {
+            if (!spill_completed_frags(SIZE_MAX)) {
+                cleanup_opt();
+                std::cerr << "error: " << spool_err << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        }
+
+        // Pass 2: Single sequential sweep over main_tbl hash stripes s = 0..P-1 with immediate munmap.
+        const size_t n_chunks = frag_mem.size();
+        std::vector<std::vector<pdetail::ChunkAnchor>> anc_mem(n_chunks);
+        bool anc_spilled = false;
+        size_t anc_ram_bytes = 0;
+        const size_t anc_flush_items = std::max<size_t>(
+            1024U, std::min<size_t>(16384U, (ram_budget / 4U) / (std::max<size_t>(1U, n_chunks) * sizeof(pdetail::ChunkAnchor))));
+
+        auto ensure_anc_spilled = [&]() -> bool {
+            if (anc_spilled) return true;
+            if (!spool.ensure_anc_fd(n_chunks, spool_err)) return false;
+            for (size_t c = 0; c < n_chunks; ++c) {
+                if (!anc_mem[c].empty()) {
+                    if (!spool.append_anc(c, anc_mem[c].data(),
+                                          anc_mem[c].size() * sizeof(pdetail::ChunkAnchor), spool_err)) {
+                        return false;
+                    }
+                    anc_mem[c].clear();
+                }
+            }
+            anc_ram_bytes = 0;
+            anc_spilled = true;
+            return true;
+        };
+
+        if (active_mode == IndexMode::STREAM) {
+            // Pass 2 (C2-stream): Fused single-pass read-once verify-and-lookup over unmodified FORMAT_VERSION = 2.
+            // Every 1 MiB body chunk is read and hashed ONCE with POSIX_FADV_DONTNEED; straddling chunks are
+            // served from ReadOnceAccounting::edges (never a second unhashed pread).
+            std::string serr;
+            stream::RollingRankDirectory rdir;
+            stream::StreamCursor suf_cur, val_cur, ov_cur;
+            if (!rdir.init(stream_sess.archive, stream_sess.acc, 1ULL, serr) ||
+                !suf_cur.init(stream_sess.archive, stream_sess.acc, idx.hdr.off_key_suf, idx.hdr.off_val, stream_wu, serr) ||
+                !val_cur.init(stream_sess.archive, stream_sess.acc, idx.hdr.off_val, idx.hdr.off_overflow, stream_wu, serr) ||
+                !ov_cur.init(stream_sess.archive, stream_sess.acc, idx.hdr.off_overflow, stream_sess.archive.tail_start, stream_wu, serr)) {
+                stream_sess.close();
+                cleanup_opt();
+                std::cerr << "error: " << serr << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+
+            stream::FingerSearch fsearch;
+            fsearch.init(idx.hdr.n_keys, std::max<uint64_t>(1ULL, total_stripe_queries));
+            uint64_t multi_end = 0ULL;
+            const int stripe_bits = static_cast<int>(std::countr_zero(n_stripes));
+
+            std::vector<pdetail::StripeQuery> sq, sq_tmp;
+            struct HitSpan {
+                uint32_t q_lo;
+                uint32_t q_hi;
+                uint32_t p_off;
+                uint32_t p_cnt;
+            };
+            std::vector<HitSpan> spans;
+            std::vector<uint64_t> post_slab;
+            std::vector<std::vector<std::vector<pdetail::ChunkAnchor>>> th_cb(
+                static_cast<size_t>(nworkers), std::vector<std::vector<pdetail::ChunkAnchor>>(n_chunks));
+
+            auto flush_hit_spans = [&](std::string& ferr) -> bool {
+                if (spans.empty() || n_chunks == 0U) {
+                    spans.clear();
+                    post_slab.clear();
+                    return true;
+                }
+                const size_t n_sp = spans.size();
+                #ifdef _OPENMP
+                #pragma omp parallel num_threads(nworkers)
+                #endif
+                {
+                    int tid = 0;
+                    #ifdef _OPENMP
+                    tid = omp_get_thread_num();
+                    #endif
+                    auto& cb = th_cb[static_cast<size_t>(tid)];
+                    for (size_t c = 0; c < n_chunks; ++c) cb[c].clear();
+                    #ifdef _OPENMP
+                    #pragma omp for schedule(dynamic, 64)
+                    #endif
+                    for (size_t si = 0; si < n_sp; ++si) {
+                        const auto& sp = spans[si];
+                        const uint64_t* pptr = post_slab.data() + sp.p_off;
+                        for (uint32_t qi = sp.q_lo; qi < sp.q_hi; ++qi) {
+                            const pdetail::StripeQuery& q = sq[qi];
+                            const uint32_t cid_v = q.frag_id / CHUNK_FRAGS;
+                            const uint32_t lslot = (q.frag_id - cid_v * CHUNK_FRAGS) * 2U + static_cast<uint32_t>(q.mate());
+                            const uint32_t qpos = q.pos();
+                            const uint8_t qrev = q.is_rev();
+                            const uint16_t sidx = q.sync_idx;
+                            auto& dst_c = cb[cid_v];
+                            for (uint32_t c = 0; c < sp.p_cnt; ++c) {
+                                const uint64_t p = pptr[c];
+                                const uint32_t eid = post_entity(p);
+                                const uint32_t is_dec = post_is_decoy(p) ? 1U : 0U;
+                                const uint8_t orient = static_cast<uint8_t>(qrev ^ (post_is_rev(p) ? 1U : 0U));
+                                const uint32_t rpos = post_pos_q(p) << POS_SHIFT;
+                                const uint16_t b = static_cast<uint16_t>(post_bin(p));
+                                dst_c.push_back({lslot, Anchor{(is_dec << 21) | (eid << 1) | orient, rpos, qpos, b, sidx}});
+                            }
+                        }
+                    }
+                }
+                spans.clear();
+                post_slab.clear();
+
+                int anc_io_fail = 0;
+                int64_t anc_delta = 0;
+                #ifdef _OPENMP
+                #pragma omp parallel for num_threads(nworkers) schedule(static) reduction(+:anc_delta) reduction(|:anc_io_fail)
+                #endif
+                for (size_t c = 0; c < n_chunks; ++c) {
+                    size_t add_n = 0;
+                    for (int t = 0; t < nworkers; ++t) add_n += th_cb[static_cast<size_t>(t)][c].size();
+                    if (add_n == 0) continue;
+                    auto& dst = anc_mem[c];
+                    const size_t prev_sz = dst.size();
+                    dst.reserve(prev_sz + add_n);
+                    for (int t = 0; t < nworkers; ++t) {
+                        const auto& src = th_cb[static_cast<size_t>(t)][c];
+                        if (!src.empty()) dst.insert(dst.end(), src.begin(), src.end());
+                    }
+                    if (anc_spilled && dst.size() >= anc_flush_items) {
+                        std::string lerr;
+                        if (!spool.append_anc(c, dst.data(), dst.size() * sizeof(pdetail::ChunkAnchor), lerr)) {
+                            anc_io_fail = 1;
+                        } else {
+                            dst.clear();
+                            anc_delta -= static_cast<int64_t>(prev_sz * sizeof(pdetail::ChunkAnchor));
+                        }
+                    } else {
+                        anc_delta += static_cast<int64_t>(add_n * sizeof(pdetail::ChunkAnchor));
+                    }
+                }
+                if (anc_io_fail) {
+                    ferr = "spool anchor write failed (disk full or I/O error)";
+                    return false;
+                }
+                anc_ram_bytes = static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(anc_ram_bytes) + anc_delta));
+                if (!anc_spilled && (anc_ram_bytes + f_ram_bytes > ram_budget)) {
+                    if (!ensure_anc_spilled()) {
+                        ferr = spool_err;
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            if (n_surv > 0 && idx.hdr.n_keys > 0ULL) {
+                for (uint32_t s = 0; s < n_stripes; ++s) {
+                    if (q_spilled) {
+                        if (!spool.read_stripe(s, sq, spool_err)) {
+                            stream_sess.close();
+                            cleanup_opt();
+                            std::cerr << "error: " << spool_err << "\n";
+                            return lit::EXIT_INPUT_ERR;
+                        }
+                    } else {
+                        sq.swap(stripe_buf[s]);
+                        std::vector<pdetail::StripeQuery>().swap(stripe_buf[s]);
+                    }
+                    if (sq.empty()) continue;
+
+                    pdetail::sort_stripe_queries_by_key54(sq, sq_tmp, stripe_bits);
+                    const size_t nq_s = sq.size();
+                    uint64_t pending_anc = 0ULL;
+                    size_t i = 0;
+                    while (i < nq_s) {
+                        const uint64_t k54 = sq[i].key54();
+                        size_t j = i + 1;
+                        while (j < nq_s && sq[j].key54() == k54) ++j;
+                        if (k54 >= stream::KEY54_LIMIT) {
+                            stream_sess.close();
+                            cleanup_opt();
+                            std::cerr << "error: query key exceeds 54-bit domain\n";
+                            return lit::EXIT_INPUT_ERR;
+                        }
+                        uint64_t b_lo = 0, b_hi = 0;
+                        if (!rdir.interval(k54 >> 32, b_lo, b_hi, serr)) {
+                            stream_sess.close();
+                            cleanup_opt();
+                            std::cerr << "error: " << serr << "\n";
+                            return lit::EXIT_INPUT_ERR;
+                        }
+                        bool found = false;
+                        if (b_lo < b_hi) {
+                            if (!fsearch.locate(static_cast<uint32_t>(k54 & 0xFFFFFFFFULL), b_lo, b_hi, suf_cur, found, serr)) {
+                                stream_sess.close();
+                                cleanup_opt();
+                                std::cerr << "error: " << serr << "\n";
+                                return lit::EXIT_INPUT_ERR;
+                            }
+                        }
+                        if (found) {
+                            uint64_t word = 0ULL;
+                            if (!val_cur.get<uint64_t>(fsearch.lo++, word, serr)) {
+                                stream_sess.close();
+                                cleanup_opt();
+                                std::cerr << "error: " << serr << "\n";
+                                return lit::EXIT_INPUT_ERR;
+                            }
+                            const uint32_t p_off = static_cast<uint32_t>(post_slab.size());
+                            uint32_t cnt = 1U;
+                            if ((word & MULTI_BIT) == 0ULL) {
+                                post_slab.push_back(word);
+                            } else {
+                                const uint64_t off = word & ((1ULL << 40) - 1ULL);
+                                cnt = static_cast<uint32_t>((word >> 40) & ((1ULL << 23) - 1ULL));
+                                if (cnt < 2U || cnt > MAX_TOTAL_POSTINGS ||
+                                    off < multi_end || off > idx.hdr.n_overflow ||
+                                    static_cast<uint64_t>(cnt) > idx.hdr.n_overflow - off) {
+                                    stream_sess.close();
+                                    cleanup_opt();
+                                    std::cerr << "error: corrupt overflow list offset in streamed index\n";
+                                    return lit::EXIT_INPUT_ERR;
+                                }
+                                post_slab.resize(static_cast<size_t>(p_off) + cnt);
+                                for (uint32_t c = 0; c < cnt; ++c) {
+                                    if (!ov_cur.get<uint64_t>(off + c, post_slab[static_cast<size_t>(p_off) + c], serr)) {
+                                        stream_sess.close();
+                                        cleanup_opt();
+                                        std::cerr << "error: " << serr << "\n";
+                                        return lit::EXIT_INPUT_ERR;
+                                    }
+                                }
+                                multi_end = off + cnt;
+                            }
+                            stat_projected_bytes += 4ULL + static_cast<uint64_t>(cnt) * 8ULL;
+                            spans.push_back({static_cast<uint32_t>(i), static_cast<uint32_t>(j), p_off, cnt});
+                            pending_anc += static_cast<uint64_t>(j - i) * static_cast<uint64_t>(cnt);
+                            if (pending_anc >= 2000000ULL || post_slab.size() >= (8ULL << 20)) {
+                                if (!flush_hit_spans(serr)) {
+                                    stream_sess.close();
+                                    cleanup_opt();
+                                    std::cerr << "error: " << serr << "\n";
+                                    return lit::EXIT_INPUT_ERR;
+                                }
+                                pending_anc = 0ULL;
+                            }
+                        }
+                        i = j;
+                    }
+                    if (!flush_hit_spans(serr)) {
+                        stream_sess.close();
+                        cleanup_opt();
+                        std::cerr << "error: " << serr << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                    std::vector<pdetail::StripeQuery>().swap(sq);
+                }
+            }
+            std::vector<pdetail::StripeQuery>().swap(sq_tmp);
+            std::vector<HitSpan>().swap(spans);
+            std::vector<uint64_t>().swap(post_slab);
+
+            // Drain all remaining archive bytes and verify complete body checksum + FileStamp
+            // BEFORE Pass 3 / Pass 4 / writing any output file!
+            if (!rdir.finish(serr) || !suf_cur.drain(serr) || !val_cur.drain(serr) ||
+                !ov_cur.drain(serr) || !stream_sess.acc.finish(serr)) {
+                stream_sess.close();
+                cleanup_opt();
+                std::cerr << "error: " << serr << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+            stream_sess.close();
+
+            if (anc_spilled) {
+                for (size_t c = 0; c < n_chunks; ++c) {
+                    if (!anc_mem[c].empty()) {
+                        if (!spool.append_anc(c, anc_mem[c].data(),
+                                              anc_mem[c].size() * sizeof(pdetail::ChunkAnchor), spool_err)) {
+                            cleanup_opt();
+                            std::cerr << "error: " << spool_err << "\n";
+                            return lit::EXIT_INPUT_ERR;
+                        }
+                    }
+                    std::vector<pdetail::ChunkAnchor>().swap(anc_mem[c]);
+                }
+                anc_ram_bytes = 0;
+            }
+        }
+        spool.close_stripes();
+        std::vector<std::vector<pdetail::StripeQuery>>().swap(stripe_buf);
+        idx.release_query_tables();
+
+        // Pass 3: Chunk-by-chunk parallel chaining & exact accumulation.
+        std::vector<pdetail::EmitInfo> surv_emit;
+        if (need_emit) surv_emit.resize(n_surv);
+
+        for (size_t c = 0; c < n_chunks; ++c) {
+            pdetail::FragChunkMem fc;
+            if (spool.is_frag_spilled(c)) {
+                if (!spool.read_frag_chunk(c, fc, spool_err)) {
+                    cleanup_opt();
+                    std::cerr << "error: " << spool_err << "\n";
+                    return lit::EXIT_INPUT_ERR;
+                }
+            } else {
+                fc = std::move(frag_mem[c]);
+                frag_mem[c].clear_and_free();
+            }
+            const size_t nf = fc.hdrs.size();
+            if (nf == 0) continue;
+
+            std::vector<pdetail::ChunkAnchor> cancs;
+            if (anc_spilled) {
+                if (!spool.read_anc(c, cancs, spool_err)) {
+                    cleanup_opt();
+                    std::cerr << "error: " << spool_err << "\n";
+                    return lit::EXIT_INPUT_ERR;
+                }
+            } else {
+                cancs.swap(anc_mem[c]);
+                std::vector<pdetail::ChunkAnchor>().swap(anc_mem[c]);
+            }
+
+            std::vector<size_t> syn_off(nf + 1, 0);
+            for (size_t f = 0; f < nf; ++f) syn_off[f + 1] = syn_off[f] + fc.hdrs[f].n_s1 + fc.hdrs[f].n_s2;
+
+            const size_t n_slots_c = nf * 2;
+            std::vector<uint32_t> slot_off(n_slots_c + 1, 0U);
+            std::vector<Anchor> chunk_anc(cancs.size());
+            if (!cancs.empty()) {
+                const size_t P_BINS = static_cast<size_t>(nworkers);
+                const size_t slots_per_bin = (n_slots_c + P_BINS - 1U) / P_BINS;
+                if (nworkers >= 2 && cancs.size() >= 65536U) {
+                    std::vector<std::vector<std::vector<pdetail::ChunkAnchor>>> th_pa(
+                        P_BINS, std::vector<std::vector<pdetail::ChunkAnchor>>(P_BINS));
+                    #ifdef _OPENMP
+                    #pragma omp parallel num_threads(nworkers)
+                    #endif
+                    {
+                        int tid = 0;
+                        #ifdef _OPENMP
+                        tid = omp_get_thread_num();
+                        #endif
+                        const size_t lo = (cancs.size() * static_cast<size_t>(tid)) / P_BINS;
+                        const size_t hi = (cancs.size() * static_cast<size_t>(tid + 1)) / P_BINS;
+                        auto& my_pa = th_pa[static_cast<size_t>(tid)];
+                        for (size_t u = lo; u < hi; ++u) {
+                            my_pa[cancs[u].local_slot / slots_per_bin].push_back(cancs[u]);
+                        }
+                    }
+                    std::vector<pdetail::ChunkAnchor>().swap(cancs);
+                    #ifdef _OPENMP
+                    #pragma omp parallel for num_threads(nworkers) schedule(static)
+                    #endif
+                    for (size_t pb = 0; pb < P_BINS; ++pb) {
+                        for (size_t t = 0; t < P_BINS; ++t) {
+                            for (const auto& ca : th_pa[t][pb]) {
+                                slot_off[static_cast<size_t>(ca.local_slot) + 1U] += 1U;
+                            }
+                        }
+                    }
+                    for (size_t sl = 1; sl <= n_slots_c; ++sl) slot_off[sl] += slot_off[sl - 1];
+                    #ifdef _OPENMP
+                    #pragma omp parallel for num_threads(nworkers) schedule(static)
+                    #endif
+                    for (size_t pb = 0; pb < P_BINS; ++pb) {
+                        const size_t sl_lo = pb * slots_per_bin;
+                        if (sl_lo >= n_slots_c) continue;
+                        const size_t sl_hi = std::min(n_slots_c, sl_lo + slots_per_bin);
+                        std::vector<uint32_t> lcur(slot_off.begin() + static_cast<ptrdiff_t>(sl_lo),
+                                                   slot_off.begin() + static_cast<ptrdiff_t>(sl_hi));
+                        for (size_t t = 0; t < P_BINS; ++t) {
+                            for (const auto& ca : th_pa[t][pb]) {
+                                chunk_anc[lcur[ca.local_slot - sl_lo]++] = ca.anc;
+                            }
+                            std::vector<pdetail::ChunkAnchor>().swap(th_pa[t][pb]);
+                        }
+                    }
+                } else {
+                    for (const auto& ca : cancs) slot_off[static_cast<size_t>(ca.local_slot) + 1U] += 1U;
+                    for (size_t sl = 1; sl <= n_slots_c; ++sl) slot_off[sl] += slot_off[sl - 1];
+                    std::vector<uint32_t> slot_cur = slot_off;
+                    for (const auto& ca : cancs) chunk_anc[slot_cur[ca.local_slot]++] = ca.anc;
+                    std::vector<pdetail::ChunkAnchor>().swap(cancs);
+                }
+            }
+
+            const uint32_t chunk_base = static_cast<uint32_t>(c * CHUNK_FRAGS);
+
+            #ifdef _OPENMP
+            #pragma omp parallel num_threads(nworkers)
+            #endif
+            {
+                int tid = 0;
+                #ifdef _OPENMP
+                tid = omp_get_thread_num();
+                #endif
+                auto& ts = tscratch[static_cast<size_t>(tid)];
+                auto& s1v = ts.s1[0];
+                auto& h1v = ts.h1[0];
+                auto& s2v = ts.s2[0];
+                auto& h2v = ts.h2[0];
+
+                #ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 64)
+                #endif
+                for (size_t f = 0; f < nf; ++f) {
+                    const auto& fh = fc.hdrs[f];
+                    const uint32_t o1 = slot_off[f * 2];
+                    const uint32_t l1 = slot_off[f * 2 + 1] - o1;
+                    const uint32_t o2 = slot_off[f * 2 + 1];
+                    const uint32_t l2 = slot_off[f * 2 + 2] - o2;
+
+                    if (l1 > 0 || l2 > 0) {
+                        const size_t sb = syn_off[f];
+                        const uint32_t n1 = fh.n_s1, n2 = fh.n_s2;
+                        s1v.resize(n1);
+                        if (has_host) h1v.resize(n1); else h1v.clear();
+                        for (uint32_t u = 0; u < n1; ++u) {
+                            const uint32_t pf = fc.pos_flags[sb + u];
+                            s1v[u] = {fc.hashes[sb + u], pf & 0x3FFFFFFFU, static_cast<uint8_t>((pf >> 30) & 1U)};
+                            if (has_host) h1v[u] = static_cast<uint8_t>(pf >> 31);
+                        }
+                        s2v.resize(n2);
+                        if (has_host) h2v.resize(n2); else h2v.clear();
+                        for (uint32_t u = 0; u < n2; ++u) {
+                            const uint32_t pf = fc.pos_flags[sb + n1 + u];
+                            s2v[u] = {fc.hashes[sb + n1 + u], pf & 0x3FFFFFFFU, static_cast<uint8_t>((pf >> 30) & 1U)};
+                            if (has_host) h2v[u] = static_cast<uint8_t>(pf >> 31);
+                        }
+                        if (l1 > 0 && fh.rlen1 >= static_cast<uint32_t>(K_MER)) {
+                            const uint32_t mq1 = fh.rlen1 - static_cast<uint32_t>(K_MER);
+                            for (uint32_t u = 0; u < l1; ++u) {
+                                Anchor& a = chunk_anc[o1 + u];
+                                if ((a.key & 1U) != 0U) a.dir_q = mq1 - a.dir_q;
+                            }
+                        }
+                        if (l2 > 0 && fh.rlen2 >= static_cast<uint32_t>(K_MER)) {
+                            const uint32_t mq2 = fh.rlen2 - static_cast<uint32_t>(K_MER);
+                            for (uint32_t u = 0; u < l2; ++u) {
+                                Anchor& a = chunk_anc[o2 + u];
+                                if ((a.key & 1U) != 0U) a.dir_q = mq2 - a.dir_q;
+                            }
+                        }
+                    } else {
+                        s1v.clear(); h1v.clear(); s2v.clear(); h2v.clear();
+                    }
+
+                    accumulate_chained_frag(ts, nw_u, fh.frag_bp, fh.frag_nq, fh.frag_qfp,
+                                            fh.hh, fh.he, fh.elig_all, fh.elig_base, fh.rlen1, fh.rlen2,
+                                            (l1 > 0) ? (chunk_anc.data() + o1) : nullptr, l1,
+                                            (l2 > 0) ? (chunk_anc.data() + o2) : nullptr, l2,
+                                            s1v, h1v, s2v, h2v,
+                                            need_emit ? &surv_emit[chunk_base + static_cast<uint32_t>(f)] : nullptr);
+                }
+
+                #ifdef _OPENMP
+                #pragma omp for schedule(static)
+                #endif
+                for (int b = 0; b < nworkers; ++b) drain_thread_bits_bucket(b);
+            }
+            drain_amr_and_flush_scratch();
+        }
+        stat_spill_bytes = spool.total_spill_bytes();
+        spool.close_all();
+
+        // Pass 4: Optional canonical emission pass (opened only after verification & Pass 3 succeed).
+        if (need_emit) {
+            int orc = open_opt_outputs();
+            if (orc != lit::EXIT_OK) return orc;
+            lit::SeqReader er1, er2;
+            std::string eerr;
+            if (!er1.open(cfg.r1_path, eerr) || (is_pe && !er2.open(cfg.r2_path, eerr))) {
+                cleanup_opt();
+                std::cerr << "error reopening input for emission: " << eerr << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+            lit::SeqArena ea1, ea2;
+            size_t in_idx = 0, surv_i = 0;
+            std::string safe_nm;
+            while (true) {
+                if (!er1.fill_arena(ea1, batch_cap, BATCH_MAX_BASES, true, !is_pe, eerr)) {
+                    cleanup_opt();
+                    std::cerr << "error rereading R1 for emission: " << eerr << "\n";
+                    return lit::EXIT_INPUT_ERR;
+                }
+                ea1.is_fastq = er1.is_fastq();
+                if (is_pe) {
+                    if (!er2.fill_arena(ea2, batch_cap, BATCH_MAX_BASES, true, false, eerr)) {
+                        cleanup_opt();
+                        std::cerr << "error rereading R2 for emission: " << eerr << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                    ea2.is_fastq = er2.is_fastq();
+                }
+                const size_t g1 = ea1.recs.size();
+                if (g1 == 0) break;
+                for (size_t i = 0; i < g1; ++i, ++in_idx) {
+                    pdetail::EmitInfo ei{};
+                    const uint8_t tag = (in_idx < pass1_cls.size()) ? pass1_cls[in_idx] : static_cast<uint8_t>(pdetail::FC_UNCLASSIFIED);
+                    if (tag == 4U && surv_i < surv_emit.size()) ei = surv_emit[surv_i++];
+                    else ei = {tag, 0, 0};
+                    if (!emit_one_record(ei, ea1, is_pe ? &ea2 : nullptr, i, safe_nm)) {
+                        cleanup_opt();
+                        std::cerr << "error writing unclassified.fastq.gz\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                }
+            }
+            er1.close();
+            if (is_pe) er2.close();
+            std::vector<uint8_t>().swap(pass1_cls);
+            std::vector<pdetail::EmitInfo>().swap(surv_emit);
+        }
     }
-    sr1.close();
-    if (is_pe) sr2.close();
-    std::vector<pdetail::EmitInfo>().swap(slot_emit);
     idx.release_query_tables();
 
     if (gz_uncls.is_open()) {
@@ -2021,6 +3802,9 @@ inline int profile_reads(const ProfileConfig& cfg) {
             fn(epool + e.off, static_cast<size_t>(e.len), e.count, e.bases);
         }
     };
+    #ifdef _OPENMP
+    omp_set_num_threads(nworkers);
+    #endif
     EmResult em = run_ec_em_stream(for_each_ec, n_ecs, ng, 2000, 1e-8);
     std::vector<uint32_t>().swap(sh_grps.buckets);
 
@@ -2133,7 +3917,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         const double n_eff = (p_obs > 0.0 && p_obs < 1.0 && var_p_raw > 0.0)
             ? std::clamp(p_obs * (1.0 - p_obs) / var_p_raw, 1.0, n_tr)
             : n_tr;
-        const double z_null = ANI_Z_95;
+        const double z_null = z_rank;
         const double z2 = z_null * z_null;
         const double rad = z_null * std::sqrt((p_obs * (1.0 - p_obs) + z2 / (4.0 * n_eff)) / n_eff);
         const double p_obs_lo = (p_obs > 0.0) ? std::max(0.0, (p_obs + z2 / (2.0 * n_eff) - rad) / (1.0 + z2 / n_eff)) : 0.0;
@@ -2141,7 +3925,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         const uint64_t y_eff_i = static_cast<uint64_t>(std::llround(p_obs * n_eff));
         const uint64_t n_eff_i = std::max<uint64_t>(1ULL, static_cast<uint64_t>(std::llround(n_eff)));
         // Exact null rejection directly against host_fpr: OOA survival must strictly exceed Bloom FPR.
-        if (p_obs > host_p0 && p_obs_lo > host_p0 && log_binom_sf(y_eff_i, n_eff_i, host_p0) < std::log(ALPHA_FDR)) {
+        if (p_obs > host_p0 && p_obs_lo > host_p0 && log_binom_sf(y_eff_i, n_eff_i, host_p0) < std::log(alpha_fdr)) {
             const double p_true = std::clamp((p_obs - host_p0) / std::max(1e-9, 1.0 - host_p0), 1e-9, 1.0);
             const double kd = static_cast<double>(K_MER);
             theta_host = std::clamp(-std::log(p_true) / kd, 0.0, MAX_DNA_THETA);
@@ -2252,22 +4036,23 @@ inline int profile_reads(const ProfileConfig& cfg) {
                                             g_ooa_n[g], dup_factor,
                                             static_cast<double>(g_sum_n[g]), static_cast<double>(g_sum_e[g]),
                                             static_cast<double>(g_n_chains[g]),
-                                            K_MER, ANI_Z_95, g_ooa_nd[g]);
+                                            K_MER, z_rank, g_ooa_nd[g]);
         const uint32_t* use_sk_h = nullptr;
         const uint8_t* use_sk_b = nullptr;
         const uint32_t* use_sk_r = nullptr;
         uint32_t use_sk_sz = 0;
         prepare_genome_sketch(g, use_sk_h, use_sk_b, use_sk_r, use_sk_sz);
         g_use_sk_sz[g] = use_sk_sz;
-        g_jack[g] = estimate_ani_jack(use_sk_h, use_sk_b, use_sk_sz, eps_init_jack, K_MER, ALPHA_FDR);
+        g_jack[g] = estimate_ani_jack(use_sk_h, use_sk_b, use_sk_sz, eps_init_jack, K_MER, alpha_fdr);
     }
 
     // (C) Physical survival upper bound across well-supported species (eps <= min_g UB(1 - a_ooa_raw(g)))
     //     and DerSimonian-Laird random-effects microbial containment-vs-OOA estimator.
     auto eval_micro_and_ub = [&](bool& has_m, double& theta_m, double& var_m,
-                                 bool& has_ub, double& theta_ub_min, double& var_ub_min) {
+                                 bool& has_ub, double& theta_ub_min, double& var_ub_min,
+                                 size_t& n_well_ub) {
         has_m = false; theta_m = 0.0; var_m = 1.0;
-        has_ub = false; theta_ub_min = MAX_DNA_THETA; var_ub_min = 1.0;
+        has_ub = false; theta_ub_min = MAX_DNA_THETA; var_ub_min = 1.0; n_well_ub = 0;
         struct MicroObs { double th; double var; uint32_t g; };
         std::vector<MicroObs> obs;
         std::vector<uint32_t> well_g;
@@ -2303,7 +4088,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             // Exact symmetric dual of the host-vs-ub physical consistency test: theta >= 0 requires
             // ani_jack >= ani_raw; skip genomes whose jackknife significantly undercuts ani_raw
             // under A_global = A_local (conserved-core/mosaic divergence or med=1 overdispersion).
-            if (th_g + ANI_Z_95 * std::sqrt(v_jack + v_ooa) < 0.0) continue;
+            if (th_g + z_rank * std::sqrt(v_jack + v_ooa) < 0.0) continue;
             // Exact half-width of the mathematical conserved-region bias interval [0, -log(ani_jack)]:
             // vanishes smoothly as ani_jack -> 1, downweights & widens SE for diverged relatives.
             const double sig_div = (log_aj < 0.0) ? (-0.5 * log_aj) : 0.0;
@@ -2315,6 +4100,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
         // Exact physical upper bound: for every well-supported genome g, A_g <= 1 => theta <= -log(ani_raw_lo(g)).
         // Uses exact ANI_Z_95 lower bound on ani_raw so corrected [ani_ooa_lo, ani_ooa_hi] never clamps to [1,1,1].
+        n_well_ub = well_g.size();
         for (uint32_t g : well_g) {
             const auto& rw = g_ooa_raw[g];
             double th_ub_g = std::clamp(-std::log(std::max(1e-6, rw.ani_raw_lo)), 0.0, MAX_DNA_THETA);
@@ -2357,31 +4143,31 @@ inline int profile_reads(const ProfileConfig& cfg) {
     bool has_eps_micro = false, has_eps_ub = false;
     double theta_micro = 0.0, var_theta_micro = 1.0;
     double theta_ub_min = MAX_DNA_THETA, var_ub_min = 1.0;
-    eval_micro_and_ub(has_eps_micro, theta_micro, var_theta_micro, has_eps_ub, theta_ub_min, var_ub_min);
+    size_t n_well_ub = 0;
+    eval_micro_and_ub(has_eps_micro, theta_micro, var_theta_micro, has_eps_ub, theta_ub_min, var_ub_min, n_well_ub);
 
     // One fixed-point update for error_slot_min_count if initial eps_hat changes any genome's min_c.
     auto combine_eps = [&](bool use_h, double th_h, double v_h,
                            bool use_m, double th_m, double v_m,
-                           bool use_ub, double th_ub, double v_ub,
+                           bool use_ub, double th_ub, double v_ub, size_t n_ub,
                            double& out_theta, double& out_se_lo, double& out_se_hi,
                            const char*& out_src) {
         // Physical consistency test: if host OOA apparent error rate significantly exceeds the
         // physical upper bound proven by well-supported microbial genomes (e.g., yeast/bacterial rRNA
         // cross-mapping to human), those host hits do not share the sample's sequencing error rate.
-        // One-sided 1% test (Z_99 = Phi^{-1}(1 - ALPHA_FDR)) against physical upper bound th_ub.
-        constexpr double Z_99 = 2.3263478740408408;
-        if (use_h && use_ub && (th_h - Z_99 * std::sqrt(v_h + v_ub) > th_ub)) {
+        // Bonferroni-adjusted one-sided test at alpha / max(1, n_ub) over the min-bound genomes.
+        const double z_ub = inv_norm_sf(alpha_fdr / static_cast<double>(std::max<size_t>(1U, n_ub)));
+        if (use_h && use_ub && (th_h - z_ub * std::sqrt(v_h + v_ub) > th_ub)) {
             use_h = false;
         }
         if (use_h && use_m) {
+            // Fixed-effect inverse-variance pooling with Cochran-Birge dispersion scaling:
+            // prevents k=2 DL tau2 from letting a 100x-noisier arm hijack weight or inflate SE.
             double wh = 1.0 / v_h, wm = 1.0 / v_m;
             double sw = wh + wm;
             double Q = (wh * wm / sw) * (th_h - th_m) * (th_h - th_m);
-            double C = sw - (wh * wh + wm * wm) / sw;
-            double tau2 = (C > 0.0 && Q > 1.0) ? ((Q - 1.0) / C) : 0.0;
-            double whs = 1.0 / (v_h + tau2), wms = 1.0 / (v_m + tau2);
-            out_theta = (whs * th_h + wms * th_m) / (whs + wms);
-            double se = std::sqrt(1.0 / (whs + wms));
+            out_theta = (wh * th_h + wm * th_m) / sw;
+            double se = std::sqrt(std::max(1.0, Q) / sw);
             out_se_lo = se; out_se_hi = se;
             out_src = "host+microbial";
         } else if (use_h) {
@@ -2420,7 +4206,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
     const char* eps_source = "quality_unverified";
     combine_eps(has_eps_host, theta_host, var_theta_host,
                 has_eps_micro, theta_micro, var_theta_micro,
-                has_eps_ub, theta_ub_min, var_ub_min,
+                has_eps_ub, theta_ub_min, var_ub_min, n_well_ub,
                 theta_hat, theta_se_lo, theta_se_hi, eps_source);
     double eps_hat = std::clamp(1.0 - std::exp(-theta_hat), 0.0, MAX_DNA_ERR_RATE);
 
@@ -2428,22 +4214,22 @@ inline int profile_reads(const ProfileConfig& cfg) {
     bool refreshed_jack = false;
     for (uint32_t g = 0; g < ng; ++g) {
         if (!g_jack[g].has_jack || g_use_sk_sz[g] < 16U) continue;
-        uint32_t new_mc = error_slot_min_count(g_jack[g].med_u, g_use_sk_sz[g], eps_hat, ALPHA_FDR);
+        uint32_t new_mc = error_slot_min_count(g_jack[g].med_u, g_use_sk_sz[g], eps_hat, alpha_fdr);
         if (new_mc != g_jack[g].min_c_used) {
             const uint32_t* use_sk_h = nullptr;
             const uint8_t* use_sk_b = nullptr;
             const uint32_t* use_sk_r = nullptr;
             uint32_t use_sk_sz = 0;
             prepare_genome_sketch(g, use_sk_h, use_sk_b, use_sk_r, use_sk_sz);
-            g_jack[g] = estimate_ani_jack(use_sk_h, use_sk_b, use_sk_sz, eps_hat, K_MER, ALPHA_FDR);
+            g_jack[g] = estimate_ani_jack(use_sk_h, use_sk_b, use_sk_sz, eps_hat, K_MER, alpha_fdr);
             refreshed_jack = true;
         }
     }
     if (refreshed_jack) {
-        eval_micro_and_ub(has_eps_micro, theta_micro, var_theta_micro, has_eps_ub, theta_ub_min, var_ub_min);
+        eval_micro_and_ub(has_eps_micro, theta_micro, var_theta_micro, has_eps_ub, theta_ub_min, var_ub_min, n_well_ub);
         combine_eps(has_eps_host, theta_host, var_theta_host,
                     has_eps_micro, theta_micro, var_theta_micro,
-                    has_eps_ub, theta_ub_min, var_ub_min,
+                    has_eps_ub, theta_ub_min, var_ub_min, n_well_ub,
                     theta_hat, theta_se_lo, theta_se_hi, eps_source);
         eps_hat = std::clamp(1.0 - std::exp(-theta_hat), 0.0, MAX_DNA_ERR_RATE);
     }
@@ -2469,7 +4255,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             se_th_hi_g = 0.005;
         }
         g_eps[g] = eps_g;
-        AniDual ad = finalize_ani_dual(g_ooa_raw[g], g_jack[g], eps_g, se_th_lo_g, se_th_hi_g, ANI_Z_95);
+        AniDual ad = finalize_ani_dual(g_ooa_raw[g], g_jack[g], eps_g, se_th_lo_g, se_th_hi_g, z_rank);
         g_ani[g].ani = ad.ani; g_ani[g].se = ad.se;
         g_ani_ooa[g] = ad.ani_ooa; g_ani_ooa_lo[g] = ad.ani_ooa_lo; g_ani_lo_call[g] = ad.ani_lo_call; g_ani_hi_call[g] = ad.ani_hi_call;
         g_ani_jack[g] = ad.ani_jack; g_se_jack[g] = ad.se_jack;
@@ -2479,7 +4265,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             const uint32_t* use_sk_r = nullptr;
             uint32_t use_sk_sz = 0;
             prepare_genome_sketch(g, use_sk_h, use_sk_b, use_sk_r, use_sk_sz);
-            g_bulk_cov[g] = estimate_bulk_cov_sat(use_sk_h, use_sk_r, use_sk_sz, eps_g, ALPHA_FDR);
+            g_bulk_cov[g] = estimate_bulk_cov_sat(use_sk_h, use_sk_r, use_sk_sz, eps_g, alpha_fdr);
         }
     }
     idx.invalidate_main_table();
@@ -2487,7 +4273,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
     std::vector<uint32_t>().swap(raw_sk_hits);
     std::vector<uint8_t>().swap(sketch_blk);
 
-    const double span_alpha = ALPHA_FDR / static_cast<double>(std::max<uint32_t>(1U, ns));
+    const double span_alpha = alpha_fdr / static_cast<double>(std::max<uint32_t>(1U, ns));
     std::vector<double> g_occ_glrt(ng, 0.0);
     auto eval_bin_glrt = [&](const uint64_t* ev_ptr, size_t n_ev, uint32_t tot_b, std::vector<uint32_t>& nz_cnts) -> double {
         nz_cnts.clear();
@@ -2499,7 +4285,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             nz_cnts.push_back(static_cast<uint32_t>(m - k));
             k = m;
         }
-        return dtp_occupancy_log_glrt(nz_cnts, occ_alpha0 * static_cast<double>(tot_b), ALPHA_FDR);
+        return dtp_occupancy_log_glrt(nz_cnts, occ_alpha0 * static_cast<double>(tot_b), alpha_fdr);
     };
     if (!spu_bin_events.empty()) {
         compact_bin();
@@ -2632,15 +4418,13 @@ inline int profile_reads(const ProfileConfig& cfg) {
         double u_g = linear_count_estimate(dg_dedup_sp_uniq[bg].data(), DEDUP_WORDS);
         uint32_t obs_b = popcount_words(dg_bins_sp_uniq[bg].data(), BIN_WORDS);
         uint32_t tot_b = idx.genomes[bg].n_bins_indexable;
-        double eu = 0.0, varu = 0.0, eraw = 0.0, varr = 0.0;
+        double eu = 0.0, varu = 0.0;
         occupancy_moments(u_g, tot_b, eu, varu);
-        occupancy_moments(static_cast<double>(dg_raw_sp_uniq[bg]), tot_b, eraw, varr);
         double unif_u = (eu > 0.0) ? (static_cast<double>(obs_b) / eu) : 0.0;
-        double unif_r = (eraw > 0.0) ? (static_cast<double>(obs_b) / eraw) : 0.0;
         bool d_span_ok = (circular_span_pvalue(dg_bins_sp_uniq[bg].data(), idx.genomes[bg].n_bins_total,
                                                static_cast<double>(tot_b) * MIN_UNIFORMITY_UNIQ) >= span_alpha);
         if (ds_uniq[sp] >= MIN_UNIQUE_READS && obs_b >= MIN_OBS_BINS &&
-            unif_u >= MIN_UNIFORMITY_UNIQ && unif_r >= MIN_UNIFORMITY_RAW && d_span_ok) {
+            unif_u >= MIN_UNIFORMITY_UNIQ && d_span_ok) {
             double mu = r_bg_decoy * static_cast<double>(idx.species[sp].rep_bp) + 1e-4;
             decoy_scores.push_back(poisson_log10_bf(ds_uniq[sp], mu));
         }
@@ -2660,7 +4444,6 @@ inline int profile_reads(const ProfileConfig& cfg) {
         double breadth_obs = 0.0;
         double breadth_exp = 0.0;
         double unif_u = 0.0;
-        double unif_r = 0.0;
         double ani = 0.0;
         double ani_se = 0.05;
         double log10_bf = 0.0;
@@ -2690,17 +4473,14 @@ inline int profile_reads(const ProfileConfig& cfg) {
         uint32_t tot_b = idx.genomes[bg].n_bins_indexable;
         uint32_t obs_b = use_spu ? g_obs_bins_sp[bg] : g_obs_bins_best[bg];
         double u_for_occ = use_spu ? g_uniq_sp[bg] : g_uniq_best[bg];
-        double r_for_occ = static_cast<double>(use_spu ? g_raw_sp_uniq[bg] : g_raw_best[bg]);
 
-        double eu = 0.0, varu = 0.0, eraw = 0.0, varr = 0.0;
+        double eu = 0.0, varu = 0.0;
         occupancy_moments(u_for_occ, tot_b, eu, varu);
-        occupancy_moments(r_for_occ, tot_b, eraw, varr);
         ev.n_bins_obs = obs_b;
         ev.n_bins_tot = tot_b;
         ev.breadth_obs = static_cast<double>(obs_b) / static_cast<double>(tot_b);
         ev.breadth_exp = eu / static_cast<double>(tot_b);
         ev.unif_u = (eu > 0.0) ? (static_cast<double>(obs_b) / eu) : 0.0;
-        ev.unif_r = (eraw > 0.0) ? (static_cast<double>(obs_b) / eraw) : 0.0;
         ev.ani = g_ani[bg].ani;
         ev.ani_se = g_ani[bg].se;
 
@@ -2709,15 +4489,11 @@ inline int profile_reads(const ProfileConfig& cfg) {
         double f_cons = std::pow(std::clamp(g_ani_ooa[bg], 0.5, 1.0), static_cast<double>(K_MER));
         uint32_t eff_b = static_cast<uint32_t>(std::llround(static_cast<double>(tot_b) * f_cons));
         eff_b = std::clamp(eff_b, std::min<uint32_t>(tot_b, 32U), tot_b);
-        double eu_eff = 0.0, eraw_eff = 0.0, eu_all = 0.0, eraw_all = 0.0, dummy = 0.0;
+        double eu_eff = 0.0, eu_all = 0.0, dummy = 0.0;
         occupancy_moments(u_for_occ, eff_b, eu_eff, dummy);
-        occupancy_moments(r_for_occ, eff_b, eraw_eff, dummy);
         occupancy_moments(g_uniq_best[bg], eff_b, eu_all, dummy);
-        occupancy_moments(static_cast<double>(g_raw_best[bg]), eff_b, eraw_all, dummy);
         double unif_u_eff = (eu_eff > 0.0) ? (static_cast<double>(obs_b) / eu_eff) : 0.0;
-        double unif_r_eff = (eraw_eff > 0.0) ? (static_cast<double>(obs_b) / eraw_eff) : 0.0;
         double unif_all_u = (eu_all > 0.0) ? (static_cast<double>(g_obs_bins_best[bg]) / eu_all) : 0.0;
-        double unif_all_r = (eraw_all > 0.0) ? (static_cast<double>(g_obs_bins_best[bg]) / eraw_all) : 0.0;
 
         static constexpr uint64_t ZERO_BINS[BIN_WORDS] = {0ULL};
         const uint64_t* bm_occ = use_spu
@@ -2729,9 +4505,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         ev.occ_ok = (u_test >= static_cast<double>(MIN_UNIQUE_READS))
                  && (obs_b >= MIN_OBS_BINS)
                  && (unif_u_eff >= MIN_UNIFORMITY_UNIQ)
-                 && (unif_r_eff >= MIN_UNIFORMITY_RAW)
                  && (unif_all_u >= MIN_UNIFORMITY_BEST)
-                 && (unif_all_r >= MIN_UNIFORMITY_RAW)
                  && span_ok;
 
         double mu_bg = r_bg_decoy * static_cast<double>(idx.species[sp].rep_bp) + sp_bleed_mu[sp] + 1e-4;
@@ -2756,7 +4530,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             continue;
         }
         ev.q_val = std::clamp(std::max(sp_q_bh[sp], sp_q_td[sp]), 0.0, 1.0);
-        if (ev.q_val <= ALPHA_FDR && ev.log10_bf >= MIN_LOG10_BF) {
+        if (ev.q_val <= alpha_fdr && ev.log10_bf >= MIN_LOG10_BF) {
             ev.present = true;
             // Supported-rank rule (R2a): report the finest rank whose cutoff is cleared by the lower bound,
             // point estimate, and upper bound (so no call ever displays an identity below its rank cutoff).
@@ -2877,16 +4651,14 @@ inline int profile_reads(const ProfileConfig& cfg) {
         double f_st = std::clamp(g_uniq_st[g] / std::max(1.0, g_uniq_best[g]), 0.05, 1.0);
         uint32_t eff_b_st = static_cast<uint32_t>(std::llround(static_cast<double>(tot_b) * f_st));
         eff_b_st = std::clamp(eff_b_st, std::min<uint32_t>(tot_b, 32U), tot_b);
-        double eu = 0.0, eraw = 0.0, dummy = 0.0;
+        double eu = 0.0, dummy = 0.0;
         occupancy_moments(g_uniq_st[g], eff_b_st, eu, dummy);
-        occupancy_moments(static_cast<double>(g_raw_st_uniq[g]), eff_b_st, eraw, dummy);
         double uu = (eu > 0.0) ? (static_cast<double>(g_obs_bins_st[g]) / eu) : 0.0;
-        double ur = (eraw > 0.0) ? (static_cast<double>(g_obs_bins_st[g]) / eraw) : 0.0;
         double u_st_test = std::min(g_uniq_st[g], em.est_reads[g]);
         double mu_g = r_bg_decoy * static_cast<double>(idx.genomes[g].genome_bp) + g_bleed_mu[g] + 1e-4;
         if (u_st_test >= static_cast<double>(MIN_UNIQUE_READS) &&
             g_obs_bins_st[g] >= MIN_OBS_BINS &&
-            uu >= MIN_UNIFORMITY_BEST && ur >= MIN_UNIFORMITY_RAW) {
+            uu >= MIN_UNIFORMITY_BEST) {
             g_pval[g] = poisson_sf(static_cast<uint64_t>(std::llround(u_st_test)), mu_g);
         }
     }
@@ -2897,7 +4669,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         g_qval[g] = g_q_bh[g];
         double u_st_test = std::min(g_uniq_st[g], em.est_reads[g]);
         double mu_g = r_bg_decoy * static_cast<double>(idx.genomes[g].genome_bp) + g_bleed_mu[g] + 1e-4;
-        if (g_qval[g] <= ALPHA_FDR && poisson_log10_bf(u_st_test, mu_g) >= MIN_LOG10_BF) {
+        if (g_qval[g] <= alpha_fdr && poisson_log10_bf(u_st_test, mu_g) >= MIN_LOG10_BF) {
             g_called[g] = 1;
         }
     }
@@ -3119,7 +4891,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
     for (size_t i = 0; i < amr_rows.size(); ++i) {
         if (amr_scores[i] > 0.0) {
             amr_rows[i].q_val = std::clamp(std::max(amr_q_bh[i], amr_q_td[i]), 0.0, 1.0);
-            if (amr_rows[i].q_val <= ALPHA_FDR && amr_scores[i] >= MIN_LOG10_BF) {
+            if (amr_rows[i].q_val <= alpha_fdr && amr_scores[i] >= MIN_LOG10_BF) {
                 amr_rows[i].called = true;
                 ++n_called_amr;
             }
@@ -3296,7 +5068,13 @@ inline int profile_reads(const ProfileConfig& cfg) {
     // summary.json
     double wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     double peak_rss = pdetail::get_peak_rss_mb();
+    double cg_peak = pdetail::get_cgroup_memory_peak_mb();
+    std::string cg_peak_s = (cg_peak >= 0.0) ? pdetail::fmt_f(cg_peak, 2, nan_cnt, inf_cnt) : "null";
     std::string sm_buf = "{\n"
+        "  \"index_mode\": \"" + std::string(index_mode_name(active_mode)) + "\",\n"
+        "  \"cgroup_memory_peak_mb\": " + cg_peak_s + ",\n"
+        "  \"spill_bytes\": " + std::to_string(stat_spill_bytes) + ",\n"
+        "  \"projected_bytes\": " + std::to_string(stat_projected_bytes) + ",\n"
         "  \"index_canonical_contigs\": " + std::string(idx.canonical_contigs ? "true" : "false") + ",\n"
         "  \"n_reads_input\": " + std::to_string(n_reads_input) + ",\n"
         "  \"n_bases_input\": " + std::to_string(n_bases_input) + ",\n"
@@ -3319,6 +5097,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         "  \"em_converged\": " + std::string(em.converged ? "true" : "false") + ",\n"
         "  \"em_delta\": " + pdetail::fmt_sci(em.delta, nan_cnt, inf_cnt) + ",\n"
         "  \"em_kkt_gap\": " + pdetail::fmt_sci(em.kkt_gap, nan_cnt, inf_cnt) + ",\n"
+        "  \"em_nats_gap\": " + pdetail::fmt_sci(em.nats_gap, nan_cnt, inf_cnt) + ",\n"
         "  \"nan_count\": " + std::to_string(nan_cnt) + ",\n"
         "  \"inf_count\": " + std::to_string(inf_cnt) + ",\n"
         "  \"peak_rss_mb\": " + pdetail::fmt_f(peak_rss, 2, nan_cnt, inf_cnt) + ",\n"

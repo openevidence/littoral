@@ -65,6 +65,69 @@ struct ShardRec {
     uint64_t posting;
 };
 
+struct MmapSlice {
+    void* map_ptr = nullptr;
+    size_t map_len = 0;
+    size_t delta = 0;
+    size_t byte_len = 0;
+
+    MmapSlice() = default;
+    ~MmapSlice() { unmap(); }
+    MmapSlice(const MmapSlice&) = delete;
+    MmapSlice& operator=(const MmapSlice&) = delete;
+    MmapSlice(MmapSlice&& o) noexcept
+        : map_ptr(o.map_ptr), map_len(o.map_len), delta(o.delta), byte_len(o.byte_len) {
+        o.map_ptr = nullptr; o.map_len = 0; o.delta = 0; o.byte_len = 0;
+    }
+    MmapSlice& operator=(MmapSlice&& o) noexcept {
+        if (this != &o) {
+            unmap();
+            map_ptr = o.map_ptr; map_len = o.map_len; delta = o.delta; byte_len = o.byte_len;
+            o.map_ptr = nullptr; o.map_len = 0; o.delta = 0; o.byte_len = 0;
+        }
+        return *this;
+    }
+
+    bool map(int fd, uint64_t off, uint64_t bytes, int advice, std::string& err) {
+        unmap();
+        if (bytes == 0) return true;
+        const long psz_l = ::sysconf(_SC_PAGESIZE);
+        const uint64_t psz = (psz_l > 0) ? static_cast<uint64_t>(psz_l) : 4096ULL;
+        const uint64_t a_off = off & ~(psz - 1ULL);
+        const uint64_t d = off - a_off;
+        const uint64_t mlen = bytes + d;
+        void* p = ::mmap(nullptr, static_cast<size_t>(mlen), PROT_READ, MAP_PRIVATE, fd, static_cast<off_t>(a_off));
+        if (p == MAP_FAILED) {
+            err = "mmap slice failed (off=" + std::to_string(off) + ", len=" + std::to_string(bytes) + ")";
+            return false;
+        }
+        if (advice >= 0) (void)::madvise(p, static_cast<size_t>(mlen), advice);
+        map_ptr = p;
+        map_len = static_cast<size_t>(mlen);
+        delta = static_cast<size_t>(d);
+        byte_len = static_cast<size_t>(bytes);
+        return true;
+    }
+
+    void unmap() noexcept {
+        if (map_ptr) {
+            ::munmap(map_ptr, map_len);
+            map_ptr = nullptr;
+            map_len = 0;
+            delta = 0;
+            byte_len = 0;
+        }
+    }
+
+    const unsigned char* data() const noexcept {
+        return map_ptr ? (static_cast<const unsigned char*>(map_ptr) + delta) : nullptr;
+    }
+    bool valid() const noexcept { return map_ptr != nullptr; }
+};
+
+// RAII view of a single hash stripe [k_lo, k_hi) of main_tbl (key_suf, val, and monotonic overflow).
+// Unmaps all three slices immediately on destruction so Peak RSS stays bounded by one stripe.
+
 class MappedIndex {
 public:
     MappedIndex() = default;
@@ -72,7 +135,33 @@ public:
     MappedIndex(const MappedIndex&) = delete;
     MappedIndex& operator=(const MappedIndex&) = delete;
 
-    bool open(const std::string& path, std::string& err) {
+    static bool pread_exact(int fd, void* dst, size_t len, uint64_t off) noexcept {
+        unsigned char* p = static_cast<unsigned char*>(dst);
+        size_t got = 0;
+        while (got < len) {
+            ssize_t r = ::pread(fd, p + got, len - got, static_cast<off_t>(off + got));
+            if (r <= 0) {
+                if (r < 0 && errno == EINTR) continue;
+                return false;
+            }
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    }
+
+    static bool validate_prefix_array(const uint32_t* p, uint64_t n_buckets, uint64_t expected_keys) noexcept {
+        if (!p) return false;
+        if (p[0] != 0U || static_cast<uint64_t>(p[n_buckets]) != expected_keys) return false;
+        uint32_t prev = 0U;
+        for (uint64_t i = 1ULL; i <= n_buckets; ++i) {
+            const uint32_t cur = p[i];
+            if (cur < prev) return false;
+            prev = cur;
+        }
+        return true;
+    }
+
+    bool open(const std::string& path, std::string& err, bool map_main_body = true) {
         close();
         struct stat st {};
         if (stat(path.c_str(), &st) != 0) {
@@ -88,32 +177,33 @@ public:
             return false;
         }
         size_ = static_cast<size_t>(st.st_size);
-        fd_ = ::open(path.c_str(), O_RDONLY);
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) {
             err = "cannot open index: " + path;
             return false;
         }
-        void* p = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-        if (p == MAP_FAILED) {
-            err = "mmap failed on index: " + path;
+
+        // Read header & trailing magic via pread(2) — never mmap the entire multi-GB file at once.
+        char head_buf[sizeof(IDX_MAGIC) + sizeof(uint64_t)];
+        char tail_magic[sizeof(IDX_END_MAGIC)];
+        if (!pread_exact(fd_, head_buf, sizeof(head_buf), 0ULL) ||
+            !pread_exact(fd_, tail_magic, sizeof(tail_magic), static_cast<uint64_t>(size_) - sizeof(IDX_END_MAGIC))) {
+            err = "cannot read index magic: " + path;
             close();
             return false;
         }
-        base_ = static_cast<const unsigned char*>(p);
-        ::madvise(p, size_, MADV_RANDOM);
-
-        if (std::memcmp(base_, IDX_MAGIC, sizeof(IDX_MAGIC)) != 0) {
+        if (std::memcmp(head_buf, IDX_MAGIC, sizeof(IDX_MAGIC)) != 0) {
             err = "invalid index magic: " + path;
             close();
             return false;
         }
-        if (std::memcmp(base_ + size_ - sizeof(IDX_END_MAGIC), IDX_END_MAGIC, sizeof(IDX_END_MAGIC)) != 0) {
+        if (std::memcmp(tail_magic, IDX_END_MAGIC, sizeof(IDX_END_MAGIC)) != 0) {
             err = "truncated index (missing trailing magic): " + path;
             close();
             return false;
         }
         uint64_t meta_len = 0;
-        std::memcpy(&meta_len, base_ + sizeof(IDX_MAGIC), sizeof(meta_len));
+        std::memcpy(&meta_len, head_buf + sizeof(IDX_MAGIC), sizeof(meta_len));
         const uint64_t prefix_bytes = sizeof(IDX_MAGIC) + sizeof(uint64_t);
         const uint64_t tail_bytes = sizeof(IndexHeaderDisk) + sizeof(IDX_END_MAGIC);
         if (static_cast<uint64_t>(size_) < prefix_bytes + tail_bytes ||
@@ -128,7 +218,11 @@ public:
             close();
             return false;
         }
-        std::memcpy(&hdr, base_ + hdr_off, sizeof(IndexHeaderDisk));
+        if (!pread_exact(fd_, &hdr, sizeof(IndexHeaderDisk), hdr_off)) {
+            err = "cannot read index header";
+            close();
+            return false;
+        }
         IndexHeaderDisk chk_hdr = hdr;
         chk_hdr.header_checksum = 0;
         if (fnv1a_64(&chk_hdr, sizeof(chk_hdr)) != hdr.header_checksum) {
@@ -149,14 +243,20 @@ public:
             close();
             return false;
         }
-        {
-            std::string_view msv(reinterpret_cast<const char*>(base_ + prefix_bytes), static_cast<size_t>(meta_len));
-            canonical_contigs = (msv.find("\"canonical_contigs\":true") != std::string_view::npos);
-        }
         if (hdr.total_file_bytes != static_cast<uint64_t>(size_)) {
             err = "index file size mismatch";
             close();
             return false;
+        }
+        {
+            const size_t read_mlen = static_cast<size_t>(std::min<uint64_t>(meta_len, 1ULL << 20));
+            std::string mbuf(read_mlen, '\0');
+            if (read_mlen > 0 && !pread_exact(fd_, mbuf.data(), read_mlen, prefix_bytes)) {
+                err = "cannot read index metadata json";
+                close();
+                return false;
+            }
+            canonical_contigs = (mbuf.find("\"canonical_contigs\":true") != std::string::npos);
         }
         {
             const uint64_t body_start = hdr_off + sizeof(IndexHeaderDisk);
@@ -203,69 +303,132 @@ public:
             return false;
         }
 
-        genomes = reinterpret_cast<const GenomeDisk*>(base_ + hdr.off_genomes);
-        species = reinterpret_cast<const SpeciesDisk*>(base_ + hdr.off_species);
-        taxa = reinterpret_cast<const TaxonDisk*>(base_ + hdr.off_taxa);
-        amr = reinterpret_cast<const AmrDisk*>(base_ + hdr.off_amr);
-        str_pool = reinterpret_cast<const char*>(base_ + hdr.off_str_pool);
-        sketch_hashes = reinterpret_cast<const uint32_t*>(base_ + hdr.off_sketch_hashes);
+        // Map metadata + sketch_hashes slice [0 .. meta_end) (~36-135 MiB).
+        uint64_t meta_end = 0;
+        meta_end = std::max(meta_end, hdr.off_genomes + static_cast<uint64_t>(hdr.n_genomes) * sizeof(GenomeDisk));
+        meta_end = std::max(meta_end, hdr.off_species + static_cast<uint64_t>(hdr.n_species) * sizeof(SpeciesDisk));
+        meta_end = std::max(meta_end, hdr.off_taxa + static_cast<uint64_t>(hdr.n_taxa) * sizeof(TaxonDisk));
+        meta_end = std::max(meta_end, hdr.off_amr + static_cast<uint64_t>(hdr.n_amr) * sizeof(AmrDisk));
+        meta_end = std::max(meta_end, hdr.off_str_pool + hdr.str_pool_bytes);
+        meta_end = std::max(meta_end, hdr.off_sketch_hashes + hdr.total_sketch_hashes * sizeof(uint32_t));
+        if (meta_end > 0) {
+            if (!meta_slice_.map(fd_, 0ULL, meta_end, MADV_RANDOM, err)) { close(); return false; }
+            const unsigned char* mb = meta_slice_.data();
+            genomes = reinterpret_cast<const GenomeDisk*>(mb + hdr.off_genomes);
+            species = reinterpret_cast<const SpeciesDisk*>(mb + hdr.off_species);
+            taxa = reinterpret_cast<const TaxonDisk*>(mb + hdr.off_taxa);
+            amr = reinterpret_cast<const AmrDisk*>(mb + hdr.off_amr);
+            str_pool = reinterpret_cast<const char*>(mb + hdr.off_str_pool);
+            sketch_hashes = reinterpret_cast<const uint32_t*>(mb + hdr.off_sketch_hashes);
+        }
 
+        // Map host Bloom slice (512 MiB, unmapped right after Pass 1).
         if (hdr.has_host && hdr.host_n_blocks > 0) {
-            host_bloom.words = reinterpret_cast<const uint64_t*>(base_ + hdr.off_host_bloom);
+            if (!host_slice_.map(fd_, hdr.off_host_bloom, hdr.host_n_blocks * 64ULL, MADV_RANDOM, err)) {
+                close();
+                return false;
+            }
+            host_bloom.words = reinterpret_cast<const uint64_t*>(host_slice_.data());
             host_bloom.block_mask = hdr.host_n_blocks - 1ULL;
             host_bloom.valid = true;
         }
-        main_tbl.prefix = reinterpret_cast<const uint32_t*>(base_ + hdr.off_prefix);
-        main_tbl.key_suf = reinterpret_cast<const uint32_t*>(base_ + hdr.off_key_suf);
-        main_tbl.val = reinterpret_cast<const uint64_t*>(base_ + hdr.off_val);
-        main_tbl.overflow = reinterpret_cast<const uint64_t*>(base_ + hdr.off_overflow);
+
+        // Map main_tbl prefix table (16 MiB) and verify prefix[0] == 0, monotonicity, prefix[2^22] == n_keys.
+        if (!prefix_slice_.map(fd_, hdr.off_prefix, (PREFIX_SIZE + 1ULL) * sizeof(uint32_t), MADV_RANDOM, err)) {
+            close();
+            return false;
+        }
+        main_tbl.prefix = reinterpret_cast<const uint32_t*>(prefix_slice_.data());
+        if (!validate_prefix_array(main_tbl.prefix, PREFIX_SIZE, hdr.n_keys)) {
+            err = "corrupt index prefix directory (prefix[0] != 0, non-monotone, or prefix[2^22] != n_keys)";
+            close();
+            return false;
+        }
         main_tbl.key_shift = KEY54_SHIFT;
         main_tbl.valid = (hdr.n_keys > 0);
 
+        // Map AMR radix table (~19 MiB, unmapped right after Pass 1).
         if (hdr.has_amr && hdr.n_amr_keys > 0) {
-            amr_tbl.prefix = reinterpret_cast<const uint32_t*>(base_ + hdr.off_amr_prefix);
-            amr_tbl.key_suf = reinterpret_cast<const uint32_t*>(base_ + hdr.off_amr_key_suf);
-            amr_tbl.val = reinterpret_cast<const uint64_t*>(base_ + hdr.off_amr_val);
-            amr_tbl.overflow = reinterpret_cast<const uint64_t*>(base_ + hdr.off_amr_overflow);
+            const uint64_t amr_lo = std::min<uint64_t>({hdr.off_amr_prefix, hdr.off_amr_key_suf, hdr.off_amr_val,
+                                              hdr.n_amr_overflow > 0 ? hdr.off_amr_overflow : hdr.off_amr_val});
+            uint64_t amr_hi = std::max<uint64_t>({hdr.off_amr_prefix + (AMR_PREFIX_SIZE + 1ULL) * sizeof(uint32_t),
+                                        hdr.off_amr_key_suf + hdr.n_amr_keys * sizeof(uint32_t),
+                                        hdr.off_amr_val + hdr.n_amr_keys * sizeof(uint64_t)});
+            if (hdr.n_amr_overflow > 0) {
+                amr_hi = std::max(amr_hi, hdr.off_amr_overflow + hdr.n_amr_overflow * sizeof(uint64_t));
+            }
+            if (!amr_slice_.map(fd_, amr_lo, amr_hi - amr_lo, MADV_RANDOM, err)) { close(); return false; }
+            const unsigned char* ab = amr_slice_.data();
+            amr_tbl.prefix = reinterpret_cast<const uint32_t*>(ab + (hdr.off_amr_prefix - amr_lo));
+            if (!validate_prefix_array(amr_tbl.prefix, AMR_PREFIX_SIZE, hdr.n_amr_keys)) {
+                err = "corrupt AMR prefix directory";
+                close();
+                return false;
+            }
+            amr_tbl.key_suf = reinterpret_cast<const uint32_t*>(ab + (hdr.off_amr_key_suf - amr_lo));
+            amr_tbl.val = reinterpret_cast<const uint64_t*>(ab + (hdr.off_amr_val - amr_lo));
+            amr_tbl.overflow = (hdr.n_amr_overflow > 0)
+                ? reinterpret_cast<const uint64_t*>(ab + (hdr.off_amr_overflow - amr_lo))
+                : nullptr;
             amr_tbl.key_shift = AMR_KEY50_SHIFT;
             amr_tbl.valid = true;
+        }
+
+        if (map_main_body && hdr.n_keys > 0) {
+            if (!ensure_full_main_mapped(err)) { close(); return false; }
         }
         return true;
     }
 
-    // Advise the kernel it may discard read-only mmap pages of query-only lookup tables
-    // (host Bloom, main radix table, AMR radix table) once the read-streaming phase finishes,
-    // without touching metadata or sketch_hashes or any shared boundary page.
-    void release_query_tables() noexcept {
-        #if defined(MADV_DONTNEED)
-        if (!base_ || size_ == 0) return;
-        const long psz_l = ::sysconf(_SC_PAGESIZE);
-        if (psz_l <= 0) return;
-        const size_t psz = static_cast<size_t>(psz_l);
-        auto drop_range = [&](uint64_t off, uint64_t bytes) noexcept {
-            if (bytes == 0 || off >= size_) return;
-            uint64_t end = std::min<uint64_t>(size_, off + bytes);
-            uint64_t a_start = (off + psz - 1ULL) & ~(psz - 1ULL);
-            uint64_t a_end = end & ~(psz - 1ULL);
-            if (a_end > a_start) {
-                (void)::madvise(const_cast<unsigned char*>(base_ + a_start),
-                                static_cast<size_t>(a_end - a_start), MADV_DONTNEED);
-            }
-        };
-        if (hdr.has_host && hdr.host_n_blocks > 0) drop_range(hdr.off_host_bloom, hdr.host_n_blocks * 64ULL);
-        drop_range(hdr.off_prefix, (PREFIX_SIZE + 1ULL) * sizeof(uint32_t));
-        drop_range(hdr.off_key_suf, hdr.n_keys * sizeof(uint32_t));
-        drop_range(hdr.off_val, hdr.n_keys * sizeof(uint64_t));
-        drop_range(hdr.off_overflow, hdr.n_overflow * sizeof(uint64_t));
-        if (hdr.has_amr) {
-            drop_range(hdr.off_amr_prefix, (AMR_PREFIX_SIZE + 1ULL) * sizeof(uint32_t));
-            drop_range(hdr.off_amr_key_suf, hdr.n_amr_keys * sizeof(uint32_t));
-            drop_range(hdr.off_amr_val, hdr.n_amr_keys * sizeof(uint64_t));
-            drop_range(hdr.off_amr_overflow, hdr.n_amr_overflow * sizeof(uint64_t));
+    bool ensure_full_main_mapped(std::string& err) {
+        if (hdr.n_keys == 0) return true;
+        if (main_ks_slice_.valid()) return true;
+        if (!main_ks_slice_.map(fd_, hdr.off_key_suf, hdr.n_keys * sizeof(uint32_t), MADV_RANDOM, err)) return false;
+        if (!main_vl_slice_.map(fd_, hdr.off_val, hdr.n_keys * sizeof(uint64_t), MADV_RANDOM, err)) {
+            main_ks_slice_.unmap();
+            return false;
         }
+        if (hdr.n_overflow > 0) {
+            if (!main_ov_slice_.map(fd_, hdr.off_overflow, hdr.n_overflow * sizeof(uint64_t), MADV_RANDOM, err)) {
+                main_ks_slice_.unmap();
+                main_vl_slice_.unmap();
+                return false;
+            }
+        }
+        main_tbl.key_suf = reinterpret_cast<const uint32_t*>(main_ks_slice_.data());
+        main_tbl.val = reinterpret_cast<const uint64_t*>(main_vl_slice_.data());
+        main_tbl.overflow = (hdr.n_overflow > 0) ? reinterpret_cast<const uint64_t*>(main_ov_slice_.data()) : nullptr;
+        return true;
+    }
+
+
+    bool pread_overflow_fallback(uint64_t off, uint32_t cnt, std::vector<uint64_t>& buf) const noexcept {
+        if (off > hdr.n_overflow || static_cast<uint64_t>(cnt) > hdr.n_overflow - off) return false;
+        buf.resize(cnt);
+        return pread_exact(fd_, buf.data(), static_cast<size_t>(cnt) * sizeof(uint64_t),
+                           hdr.off_overflow + off * sizeof(uint64_t));
+    }
+
+    uint64_t main_table_bytes() const noexcept {
+        return hdr.n_keys * (sizeof(uint32_t) + sizeof(uint64_t))
+             + hdr.n_overflow * sizeof(uint64_t);
+    }
+
+    void release_host_and_amr() noexcept {
+        host_slice_.unmap();
+        amr_slice_.unmap();
+        std::vector<uint8_t>().swap(stream_host_buf_);
+        std::vector<uint8_t>().swap(stream_amr_buf_);
         host_bloom = BloomView{};
         amr_tbl = RadixTableView{};
-        #endif
+    }
+
+    void release_query_tables() noexcept {
+        release_host_and_amr();
+        prefix_slice_.unmap();
+        main_ks_slice_.unmap();
+        main_vl_slice_.unmap();
+        main_ov_slice_.unmap();
     }
 
     void invalidate_main_table() noexcept {
@@ -273,18 +436,22 @@ public:
     }
 
     void close() {
-        if (base_) {
-            ::munmap(const_cast<unsigned char*>(base_), size_);
-            base_ = nullptr;
-        }
+        release_query_tables();
+        invalidate_main_table();
+        meta_slice_.unmap();
+        std::vector<uint8_t>().swap(stream_meta_buf_);
         if (fd_ >= 0) {
             ::close(fd_);
             fd_ = -1;
         }
         size_ = 0;
-        host_bloom = BloomView{};
-        main_tbl = RadixTableView{};
-        amr_tbl = RadixTableView{};
+        canonical_contigs = false;
+        genomes = nullptr;
+        species = nullptr;
+        taxa = nullptr;
+        amr = nullptr;
+        str_pool = nullptr;
+        sketch_hashes = nullptr;
     }
 
     std::string_view get_str(uint32_t off, uint32_t len) const noexcept {
@@ -305,10 +472,21 @@ public:
     RadixTableView main_tbl{};
     RadixTableView amr_tbl{};
 
+    // Owned buffers used by read-once streaming mode (zero mmap).
+    std::vector<uint8_t> stream_meta_buf_;
+    std::vector<uint8_t> stream_host_buf_;
+    std::vector<uint8_t> stream_amr_buf_;
+
 private:
     int fd_ = -1;
-    const unsigned char* base_ = nullptr;
     size_t size_ = 0;
+    MmapSlice meta_slice_;
+    MmapSlice host_slice_;
+    MmapSlice amr_slice_;
+    MmapSlice prefix_slice_;
+    MmapSlice main_ks_slice_;
+    MmapSlice main_vl_slice_;
+    MmapSlice main_ov_slice_;
 };
 
 namespace detail {

@@ -2,6 +2,7 @@
 // Zero user-facing accuracy/threshold tuning knobs.
 // Apache-2.0.
 
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -24,7 +25,7 @@ void print_usage(std::ostream& os) {
        << "  littoral build --manifest <genomes.tsv> --taxonomy <taxonomy.tsv> --out <index_path>\n"
        << "                 [--host <host1.fa.gz,host2.fa.gz>] [--amr <amr.fa>] [--threads N]\n"
        << "  littoral profile --index <index_path> --r1 <reads1.fq[.gz]> [--r2 <reads2.fq[.gz]>]\n"
-       << "                   --out-dir <dir> [--threads N] [--emit-unclassified] [--emit-reads]\n";
+       << "                   --out-dir <dir> [--threads N] [--alpha F] [--alpha-rank F] [--index-mode auto|mmap|stream] [--emit-unclassified] [--emit-reads]\n";
 }
 
 bool parse_pos_int(const char* s, int& out) {
@@ -33,6 +34,15 @@ bool parse_pos_int(const char* s, int& out) {
     long v = std::strtol(s, &end, 10);
     if (*end != '\0' || v < 1 || v > 1024) return false;
     out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_open_prob(const char* s, double& out) {
+    if (!s || *s == '\0') return false;
+    char* end = nullptr;
+    double v = std::strtod(s, &end);
+    if (end == s || *end != '\0' || !std::isfinite(v) || v <= 0.0 || v >= 0.5) return false;
+    out = v;
     return true;
 }
 
@@ -118,6 +128,31 @@ int cmd_profile(int argc, char** argv) {
             std::string v;
             if (!need_val(v) || !parse_pos_int(v.c_str(), cfg.threads)) {
                 std::cerr << "error: invalid --threads value\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        }
+        else if (arg == "--index-mode") {
+            std::string v;
+            if (!need_val(v)) return lit::EXIT_INPUT_ERR;
+            if (v == "auto") cfg.index_mode = litd::IndexMode::AUTO;
+            else if (v == "mmap") cfg.index_mode = litd::IndexMode::MMAP;
+            else if (v == "stream") cfg.index_mode = litd::IndexMode::STREAM;
+            else {
+                std::cerr << "error: invalid --index-mode value (expected auto|mmap|stream): " << v << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        }
+        else if (arg == "--alpha") {
+            std::string v;
+            if (!need_val(v) || !parse_open_prob(v.c_str(), cfg.alpha)) {
+                std::cerr << "error: invalid --alpha value (expected finite float in (0, 0.5))\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        }
+        else if (arg == "--alpha-rank") {
+            std::string v;
+            if (!need_val(v) || !parse_open_prob(v.c_str(), cfg.alpha_rank)) {
+                std::cerr << "error: invalid --alpha-rank value (expected finite float in (0, 0.5))\n";
                 return lit::EXIT_INPUT_ERR;
             }
         }

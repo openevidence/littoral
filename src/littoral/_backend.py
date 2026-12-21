@@ -18,6 +18,7 @@ SOURCE_FILES = (
     "stats.hpp",
     "chainer.hpp",
     "index_io.hpp",
+    "stream_index.hpp",
     "profiler.hpp",
     "main.cpp",
 )
