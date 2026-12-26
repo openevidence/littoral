@@ -1084,6 +1084,8 @@ struct StreamSession {
                 idx.close(); archive.close(); return false;
             }
             if (!tail.drain(err)) { idx.close(); archive.close(); return false; }
+            idx.amr_tail_ptr = idx.stream_amr_buf_.data();
+            idx.amr_tail_len = idx.stream_amr_buf_.size();
 
             if (h.n_amr_keys > 0ULL) {
                 const uint8_t* ab = idx.stream_amr_buf_.data();

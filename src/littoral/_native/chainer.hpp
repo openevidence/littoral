@@ -641,7 +641,7 @@ inline uint64_t execute_batched_radix_gather_impl(std::vector<RadixQueryItem>& i
                                                   const uint8_t* pos_shifts,
                                                   uint32_t n_entities) {
     const size_t n = items.size();
-    constexpr size_t PF = 24;
+    constexpr size_t PF = 32;
     const int kshift = tbl.key_shift;
     const uint32_t* __restrict__ p32 = tbl.prefix32;
     const uint64_t* __restrict__ p64 = tbl.prefix64;
@@ -684,12 +684,20 @@ inline uint64_t execute_batched_radix_gather_impl(std::vector<RadixQueryItem>& i
     hit_idx.clear();
     for (size_t i = 0; i < std::min(n, PF); ++i) {
         const uint64_t lo = items[i].lo, hi = items[i].hi;
-        if (lo < hi) prefetch_r(ksuf + tbl.interp_pos(lo, hi, items[i].suf));
+        if (lo < hi) {
+            const uint64_t ep = tbl.interp_pos(lo, hi, items[i].suf);
+            prefetch_r(ksuf + ep);
+            if (ep + 16ULL < hi) prefetch_r(ksuf + ep + 16ULL);
+        }
     }
     for (size_t i = 0; i < n; ++i) {
         if (i + PF < n) {
             const uint64_t nlo = items[i + PF].lo, nhi = items[i + PF].hi;
-            if (nlo < nhi) prefetch_r(ksuf + tbl.interp_pos(nlo, nhi, items[i + PF].suf));
+            if (nlo < nhi) {
+                const uint64_t ep = tbl.interp_pos(nlo, nhi, items[i + PF].suf);
+                prefetch_r(ksuf + ep);
+                if (ep + 16ULL < nhi) prefetch_r(ksuf + ep + 16ULL);
+            }
         }
         const uint64_t lo = items[i].lo, hi = items[i].hi;
         if (lo == hi) continue;
@@ -741,6 +749,12 @@ inline uint64_t execute_batched_radix_gather_impl(std::vector<RadixQueryItem>& i
     out_pool.resize(total);
     Anchor* __restrict__ dst_base = out_pool.data();
     for (size_t k = 0; k < nh; ++k) {
+        if (k + 16U < nh) {
+            const uint64_t nv = hit_val[k + 16U];
+            if ((nv & MULTI_BIT) != 0ULL) {
+                prefetch_r(tov + (IsV2 ? overflow_off_v2(nv) : overflow_off_v3(nv)));
+            }
+        }
         const RadixQueryItem& it = items[hit_idx[k]];
         const uint64_t v = hit_val[k];
         Anchor* __restrict__ dst = dst_base + cur[it.mate_slot];

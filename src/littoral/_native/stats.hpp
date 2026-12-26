@@ -1516,114 +1516,6 @@ inline double ooa_jensen_dlogp(double p_hat, double rss, double see, double e2nd
     return std::min(0.0, digamma_pos(r) - std::log(r));
 }
 
-// Phred-free, sample-composition-invariant 4,096-bin (1 kb single-gene resolution) Read-Weighted
-// Spatial Random-Effects ANOVA Jensen log-ratio E_bin[log p_b] - log(E_bin[p_b]) <= 0.
-// Resolves single-gene (1 kb) conserved-vs-diverged mosaicism weighted by chained read support N_b
-// while subtracting exact finite-sample within-bin read variance Q_null = D * sum_b (1 - N_b/N_tot) s_{u,b}^2
-// (eliminating arbitrary per-read quality dispersion under Q27+Q12, flattened constant Q=30 SRA-lite,
-// or compressed uniform Q=20 ONT without multi-genus calibration).
-inline double spatial_ooa_jensen_dlogp(const uint64_t* blk_n,
-                                       const uint64_t* blk_su_bp,
-                                       const uint64_t* blk_su2_bp,
-                                       size_t n_slots,
-                                       double dup_factor,
-                                       double z = ANI_Z_95) noexcept {
-    if (!blk_n || !blk_su_bp || !blk_su2_bp || n_slots == 0U) return 0.0;
-    const double dfac = std::max(1.0, dup_factor);
-    size_t cur_slots = std::min<size_t>(static_cast<size_t>(MAX_GENOME_BINS), n_slots);
-    uint64_t cn[MAX_GENOME_BINS];
-    uint64_t csu[MAX_GENOME_BINS];
-    uint64_t csu2[MAX_GENOME_BINS];
-    uint64_t n_all_u = 0ULL;
-    size_t n_occ = 0U;
-    for (size_t b = 0U; b < cur_slots; ++b) {
-        cn[b] = blk_n[b];
-        csu[b] = blk_su_bp[b];
-        csu2[b] = blk_su2_bp[b];
-        n_all_u += cn[b];
-        if (cn[b] > 0ULL) ++n_occ;
-    }
-    if (n_occ == 0U || static_cast<double>(n_all_u) < 2.0 * dfac * static_cast<double>(MIN_OBS_BINS)) return 0.0;
-    // Dyadically merge adjacent contiguous bins (2j, 2j+1) when sparse depth leaves < 2 effective reads
-    // per occupied bin so sparse diverged 1-read regions are retained alongside conserved multi-read operons.
-    while (cur_slots >= static_cast<size_t>(2U * MIN_OBS_BINS) &&
-           static_cast<double>(n_all_u) < 2.0 * dfac * static_cast<double>(n_occ)) {
-        const size_t half = cur_slots >> 1U;
-        const bool has_odd = (cur_slots & 1U) != 0U;
-        size_t next_occ = 0U;
-        for (size_t j = 0U; j < half; ++j) {
-            cn[j] = cn[2U * j] + cn[2U * j + 1U];
-            csu[j] = csu[2U * j] + csu[2U * j + 1U];
-            csu2[j] = csu2[2U * j] + csu2[2U * j + 1U];
-            if (cn[j] > 0ULL) ++next_occ;
-        }
-        if (has_odd) {
-            const size_t last = 2U * half;
-            cn[half] = cn[last];
-            csu[half] = csu[last];
-            csu2[half] = csu2[last];
-            if (cn[half] > 0ULL) ++next_occ;
-        }
-        cur_slots = half + (has_odd ? 1U : 0U);
-        n_occ = next_occ;
-    }
-
-    size_t m_act = 0U;
-    double n_tot = 0.0;
-    double sum_n2 = 0.0;
-    double sum_nu = 0.0;
-    for (size_t b = 0U; b < cur_slots; ++b) {
-        const uint64_t nb = cn[b];
-        if (nb < 2ULL) continue;
-        const double nb_d = static_cast<double>(nb);
-        if (!(nb_d / dfac >= 2.0)) continue;
-        const double ub = std::clamp(static_cast<double>(csu[b]) / (10000.0 * nb_d), 0.0, 1.0);
-        n_tot += nb_d;
-        sum_n2 += nb_d * nb_d;
-        sum_nu += nb_d * ub;
-        ++m_act;
-    }
-    if (m_act < static_cast<size_t>(MIN_OBS_BINS) || !(n_tot > 0.0)) return 0.0;
-    const double n_denom = n_tot - (sum_n2 / n_tot);
-    if (!(n_denom > 1.0)) return 0.0;
-    const double u_mean = sum_nu / n_tot;
-    if (!(u_mean > 1e-6) || !(u_mean < 1.0 - 1e-6)) return 0.0;
-
-    double q_bet = 0.0;
-    double q_null = 0.0;
-    double var_q = 0.0;
-    for (size_t b = 0U; b < cur_slots; ++b) {
-        const uint64_t nb = cn[b];
-        if (nb < 2ULL) continue;
-        const double nb_d = static_cast<double>(nb);
-        const double neff_b = nb_d / dfac;
-        if (!(neff_b >= 2.0)) continue;
-        const double ub = std::clamp(static_cast<double>(csu[b]) / (10000.0 * nb_d), 0.0, 1.0);
-        const double du = ub - u_mean;
-        q_bet += nb_d * du * du;
-        const double ss_b = std::max(0.0, static_cast<double>(csu2[b]) * 1e-8 - nb_d * ub * ub);
-        const double s2_b = ss_b / std::max(1.0, nb_d - dfac);
-        const double w_one_minus = std::max(0.0, 1.0 - nb_d / n_tot);
-        q_null += dfac * w_one_minus * s2_b;
-        var_q += 2.0 * (dfac * dfac) * (s2_b * s2_b) * (neff_b / std::max(1.0, neff_b - 1.0));
-    }
-    const double v_max = u_mean * (1.0 - u_mean);
-    double v_spat = 0.0;
-    if (!(q_null > 0.0)) {
-        v_spat = std::clamp(q_bet / n_denom, 0.0, v_max);
-    } else {
-        const double excess = q_bet - q_null;
-        const double se_thresh = z * std::sqrt(std::max(0.0, var_q));
-        if (!(excess > se_thresh)) return 0.0;
-        const double sr = se_thresh / excess;
-        v_spat = std::clamp((excess * (1.0 - sr * sr)) / n_denom, 0.0, v_max);
-    }
-    if (!(v_spat > 0.0)) return 0.0;
-    const double r = (u_mean * u_mean) / v_spat;
-    if (!(r < 1e9)) return 0.0;
-    return std::min(0.0, digamma_pos(r) - std::log(r));
-}
-
 // Exact Strong-Markov OOA raw read-level identity (eps-independent) with Cochran sandwich + Wilson bounds.
 inline AniOoaRaw estimate_ani_ooa_raw(uint64_t sum_y4, uint64_t sum_e4,
                                       uint64_t sum_yy16, uint64_t sum_ye16, uint64_t sum_ee16,
@@ -1885,8 +1777,7 @@ inline AniDual finalize_ani_dual(const AniOoaRaw& raw, const AniJack& jack,
                                  double eps_eff, double se_theta_lo, double se_theta_hi,
                                  double z = ANI_Z_95,
                                  uint32_t obs_bins_best = 0U,
-                                 uint32_t tot_bins = 0U,
-                                 double d_bio_excess = 0.0) noexcept {
+                                 uint32_t tot_bins = 0U) noexcept {
     AniDual out;
     const double eps = std::clamp(eps_eff, 0.0, MAX_DNA_ERR_RATE);
     const double theta = -std::log1p(-eps);
@@ -1924,19 +1815,6 @@ inline AniDual finalize_ani_dual(const AniOoaRaw& raw, const AniJack& jack,
 
     double jk_lo_u = out.ani_jack_lo;
     double jk_hi_u = out.ani_jack_hi;
-    if (out.has_jack && jack.f_ge2 > 0.0 && d_bio_excess < 0.0 && out.ani_ooa > out.ani_jack) {
-        const double kd = static_cast<double>(std::max(1, jack.k_mer_used));
-        const double f_bin_j = (tot_bins > 0U && obs_bins_best > 0U)
-            ? std::clamp(static_cast<double>(obs_bins_best) / static_cast<double>(tot_bins), 1e-6, 1.0)
-            : 1.0;
-        const double c_tilt = 1.0 + 2.0 * static_cast<double>(MIN_CHAIN_SEEDS);
-        const double net_j = std::max(0.0, (c_tilt * (jack.f_ge2 * jack.f_ge2) * (-d_bio_excess) + std::log(f_bin_j)) / kd);
-        if (net_j > 0.0) {
-            const double mult_j = std::exp(-net_j);
-            jk_lo_u = std::clamp(jk_lo_u * mult_j, 0.5, 1.0);
-            jk_hi_u = std::clamp(jk_hi_u * mult_j, jk_lo_u, 1.0);
-        }
-    }
     if (out.has_jack && raw.p_hat > 0.0 && jack.f_ge2 > 0.0 &&
         tot_bins > 0U && obs_bins_best > 0U) {
         const double kd = static_cast<double>(std::max(1, jack.k_mer_used));

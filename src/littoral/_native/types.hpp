@@ -18,7 +18,7 @@
 
 namespace litd {
 
-static constexpr const char* VERSION_STR = "0.13.0";
+static constexpr const char* VERSION_STR = "0.14.0";
 static constexpr char IDX_MAGIC[16] = {
     'L','I','T','T','O','R','A','L','_','I','D','X','_','0','0','1'
 };
@@ -120,10 +120,6 @@ static constexpr double FAMILY_ANI_CUTOFF = 0.78;
 static constexpr double ALPHA_RANK = 0.05;
 static constexpr double LCA_GENUS_MAJORITY = 0.75;
 
-static constexpr double AMR_MIN_COV_FRAC = 0.70;
-static constexpr double AMR_MIN_DEPTH = 1.0;
-static constexpr double AMR_MIN_ANI = 0.90;
-static constexpr double AMR_MIN_READS = 3.0;
 
 // Linear-counting deduplication bitset size (2^16 bits = 8 KB per entity).
 static constexpr uint32_t DEDUP_BITS = 65536;
@@ -653,7 +649,8 @@ struct AmrDisk {
 static constexpr uint32_t HDR_FLAG_CANONICAL_CONTIGS = 1U << 0;
 static constexpr uint32_t HDR_FLAG_QUERY_SIDE_DECOYS = 1U << 1;
 static constexpr uint32_t HDR_FLAG_HAS_CHUNK_INDEX   = 1U << 2;
-static constexpr uint32_t HDR_FLAGS_KNOWN_V3         = HDR_FLAG_CANONICAL_CONTIGS | HDR_FLAG_QUERY_SIDE_DECOYS | HDR_FLAG_HAS_CHUNK_INDEX;
+static constexpr uint32_t HDR_FLAG_HAS_LITAMR01      = 1U << 3;
+static constexpr uint32_t HDR_FLAGS_KNOWN_V3         = HDR_FLAG_CANONICAL_CONTIGS | HDR_FLAG_QUERY_SIDE_DECOYS | HDR_FLAG_HAS_CHUNK_INDEX | HDR_FLAG_HAS_LITAMR01;
 
 struct ChunkIndexEntryV3 {
     uint64_t key_lo;

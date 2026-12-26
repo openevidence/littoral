@@ -485,17 +485,23 @@ public:
         }
         main_tbl.valid = (hdr.n_keys > 0);
 
-        // Map AMR radix table (~19 MiB, unmapped right after Pass 1).
-        if (hdr.has_amr && hdr.n_amr_keys > 0) {
+        // Map AMR tail through body_end (~19 MiB + optional LITAMR01 payload, unmapped right after load/Pass 1).
+        if (hdr.has_amr) {
             const uint64_t amr_lo = std::min<uint64_t>({hdr.off_amr_prefix, hdr.off_amr_key_suf, hdr.off_amr_val,
                                               hdr.n_amr_overflow > 0 ? hdr.off_amr_overflow : hdr.off_amr_val});
             uint64_t amr_hi = std::max<uint64_t>({hdr.off_amr_prefix + amr_prefix_cnt * prefix_elem_sz,
                                         hdr.off_amr_key_suf + hdr.n_amr_keys * sizeof(uint32_t),
-                                        hdr.off_amr_val + hdr.n_amr_keys * sizeof(uint64_t)});
+                                        hdr.off_amr_val + hdr.n_amr_keys * sizeof(uint64_t),
+                                        parsed.body_end});
             if (hdr.n_amr_overflow > 0) {
                 amr_hi = std::max(amr_hi, hdr.off_amr_overflow + hdr.n_amr_overflow * sizeof(uint64_t));
             }
-            if (!amr_slice_.map(fd_, amr_lo, amr_hi - amr_lo, MADV_RANDOM, err)) { close(); return false; }
+            if (amr_hi > amr_lo) {
+                if (!amr_slice_.map(fd_, amr_lo, amr_hi - amr_lo, MADV_RANDOM, err)) { close(); return false; }
+                amr_tail_ptr = amr_slice_.data();
+                amr_tail_len = static_cast<size_t>(amr_hi - amr_lo);
+            }
+            if (hdr.n_amr_keys > 0 && amr_slice_.valid()) {
             const unsigned char* ab = amr_slice_.data();
             amr_tbl = RadixTableView{};
             amr_tbl.format_version = hdr.format_version;
@@ -522,6 +528,7 @@ public:
                 ? reinterpret_cast<const uint64_t*>(ab + (hdr.off_amr_overflow - amr_lo))
                 : nullptr;
             amr_tbl.valid = true;
+            }
         }
 
         if (map_main_body && hdr.n_keys > 0) {
@@ -582,6 +589,8 @@ public:
         std::vector<uint8_t>().swap(stream_amr_buf_);
         host_bloom = BloomView{};
         amr_tbl = RadixTableView{};
+        amr_tail_ptr = nullptr;
+        amr_tail_len = 0;
     }
 
     void release_query_tables() noexcept {
@@ -635,6 +644,8 @@ public:
     BloomView host_bloom{};
     RadixTableView main_tbl{};
     RadixTableView amr_tbl{};
+    const uint8_t* amr_tail_ptr = nullptr;
+    size_t amr_tail_len = 0;
 
     // Owned buffers used by read-once streaming mode (zero mmap) and v2 compat upconversion.
     std::vector<uint8_t> stream_meta_buf_;
@@ -1536,6 +1547,7 @@ inline int build_index(const BuildConfig& cfg) {
 
     // 6. Build AMR index (in-memory, tiny ~11 Mb).
     std::vector<AmrDisk> amr_genes;
+    std::vector<uint8_t> amr_seq_blob;
     std::vector<uint64_t> amr_prefix;
     std::vector<uint32_t> amr_key_suf;
     std::vector<uint64_t> amr_val;
@@ -1620,6 +1632,35 @@ inline int build_index(const BuildConfig& cfg) {
                     amr_recs.push_back({h >> AMR_KEY50_SHIFT, pack_posting(a, true, is_rev, pq, bid)});
                 });
             amr_genes[a].n_bins_indexable = std::max<uint32_t>(1, popcount_words(bmask, 4));
+        }
+        {
+            const uint32_t n_rec = static_cast<uint32_t>(raw_amr.size());
+            amr_seq_blob.resize(4U);
+            std::memcpy(amr_seq_blob.data(), &n_rec, 4U);
+            for (const auto& ra : raw_amr) {
+                const uint32_t bp = static_cast<uint32_t>(ra.seq.size());
+                const size_t off0 = amr_seq_blob.size();
+                const size_t nb = (static_cast<size_t>(bp) + 3U) / 4U;
+                amr_seq_blob.resize(off0 + 4U + nb, 0U);
+                std::memcpy(amr_seq_blob.data() + off0, &bp, 4U);
+                uint8_t* dst = amr_seq_blob.data() + off0 + 4U;
+                for (uint32_t i = 0; i < bp; ++i) {
+                    uint8_t c2 = 0U;
+                    switch (ra.seq[i]) {
+                        case 'C': case 'c': c2 = 1U; break;
+                        case 'G': case 'g': c2 = 2U; break;
+                        case 'T': case 't': c2 = 3U; break;
+                        default: c2 = 0U; break;
+                    }
+                    dst[i >> 2] |= static_cast<uint8_t>(c2 << ((i & 3U) * 2U));
+                }
+            }
+            const uint64_t payload_len = static_cast<uint64_t>(amr_seq_blob.size());
+            const uint64_t litamr_magic = 0x3130524d4154494cULL; // "LITAMR01"
+            const size_t tr_off = amr_seq_blob.size();
+            amr_seq_blob.resize(tr_off + 16U);
+            std::memcpy(amr_seq_blob.data() + tr_off, &payload_len, 8U);
+            std::memcpy(amr_seq_blob.data() + tr_off + 8U, &litamr_magic, 8U);
         }
         std::vector<RawAmr>().swap(raw_amr);
 
@@ -2072,11 +2113,18 @@ inline int build_index(const BuildConfig& cfg) {
     hdr.off_val = place(n_keys * sizeof(uint64_t), 8);
     hdr.off_overflow = place(n_overflow * sizeof(uint64_t), 8);
     const uint64_t off_rm_file = qside_decoy ? place(rm_words_written * sizeof(uint64_t), 8) : 0ULL;
+    uint64_t off_amr_seq_blob = 0ULL;
     if (hdr.has_amr) {
+        hdr.flags |= HDR_FLAG_HAS_LITAMR01;
         hdr.off_amr_prefix = place(amr_prefix.size() * sizeof(uint64_t), 8);
         hdr.off_amr_key_suf = place(amr_key_suf.size() * sizeof(uint32_t), 8);
         hdr.off_amr_val = place(amr_val.size() * sizeof(uint64_t), 8);
         hdr.off_amr_overflow = place(amr_overflow.size() * sizeof(uint64_t), 8);
+        cur = align_up(cur, 8ULL);
+        const uint64_t rem8 = amr_seq_blob.size() & 7ULL;
+        if (rem8 != 0ULL) cur += (8ULL - rem8);
+        off_amr_seq_blob = cur;
+        cur += amr_seq_blob.size();
     }
     cur = align_up(cur, 8ULL);
     uint64_t end_off = cur;
@@ -2137,7 +2185,8 @@ inline int build_index(const BuildConfig& cfg) {
         ok = ok && pad_to(hdr.off_amr_prefix) && emit(amr_prefix.data(), amr_prefix.size() * sizeof(uint64_t))
                 && pad_to(hdr.off_amr_key_suf) && emit(amr_key_suf.data(), amr_key_suf.size() * sizeof(uint32_t))
                 && pad_to(hdr.off_amr_val) && emit(amr_val.data(), amr_val.size() * sizeof(uint64_t))
-                && pad_to(hdr.off_amr_overflow) && emit(amr_overflow.data(), amr_overflow.size() * sizeof(uint64_t));
+                && pad_to(hdr.off_amr_overflow) && emit(amr_overflow.data(), amr_overflow.size() * sizeof(uint64_t))
+                && pad_to(off_amr_seq_blob) && emit(amr_seq_blob.data(), amr_seq_blob.size());
     }
     ok = ok && pad_to(end_off) && emit(IDX_END_MAGIC, sizeof(IDX_END_MAGIC));
     ok = ok && (std::fflush(fout) == 0);

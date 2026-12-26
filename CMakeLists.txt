@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(littoral VERSION 0.13.0 LANGUAGES C CXX)
+project(littoral VERSION 0.14.0 LANGUAGES C CXX ASM)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -218,7 +218,16 @@ if(NOT USE_ZLIB_NG)
     find_package(ZLIB REQUIRED)
 endif()
 
-add_executable(littoral src/littoral/_native/main.cpp)
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(_AMR_REF_Z "${CMAKE_CURRENT_SOURCE_DIR}/src/littoral/_native/amr_ref.z")
+set(_AMR_REF_S "${CMAKE_CURRENT_BINARY_DIR}/amr_ref_embed.S")
+add_custom_command(
+    OUTPUT "${_AMR_REF_S}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/src/littoral/_native/embed_amr.py" "${_AMR_REF_Z}" "${_AMR_REF_S}"
+    DEPENDS "${_AMR_REF_Z}" "${CMAKE_CURRENT_SOURCE_DIR}/src/littoral/_native/embed_amr.py"
+    VERBATIM
+)
+add_executable(littoral src/littoral/_native/main.cpp "${_AMR_REF_S}")
 target_include_directories(littoral PRIVATE src/littoral/_native)
 target_compile_options(littoral PRIVATE -O3 -ffp-contract=off -Wall -Wextra -Werror)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

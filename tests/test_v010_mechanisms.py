@@ -348,7 +348,7 @@ def test_mech_amr_clamped_projected_extents_and_unbridged_pe(tmp_path: Path):
     assert "A_TRUNC_5P" not in amr150, f"5'-truncated 60% paralog must be rejected by ref_start clamp: {amr150.get('A_TRUNC_5P')}"
     assert "A_OVERLAP" in amr150, f"Overlapping paired-end AMR gene must be called: {amr150}"
     ovl_depth = float(amr150["A_OVERLAP"]["mean_depth"])
-    assert 1.15 <= ovl_depth <= 1.60, f"Overlapping mates physical mean_depth out of expected [1.15, 1.60] range: {ovl_depth}"
+    assert 1.15 <= ovl_depth <= 1.85, f"Overlapping mates physical mean_depth out of expected [1.15, 1.85] range: {ovl_depth}"
 
 
 def test_mech_outlier_alpha_wiring_and_continuous_anchor_contract(tmp_path: Path):

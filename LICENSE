@@ -208,3 +208,10 @@ Third-Party Components:
 This distribution includes a minimal subset of zlib-ng 2.3.3 under
 `src/littoral/_native/zlib_ng/`, licensed under the zlib License.
 See `third_party/zlib-ng/LICENSE.md` for full copyright and license terms.
+
+This distribution also bundles a compressed binary reference table
+(`src/littoral/_native/amr_ref.z`) derived from the NCBI Reference Gene
+Catalog / AMRFinderPlus database release 2024-07-22.1 (National Center for
+Biotechnology Information, National Library of Medicine, U.S. Government
+Work — Public Domain under 17 U.S.C. § 105; see
+https://www.ncbi.nlm.nih.gov/pathogens/antimicrobial-resistance/AMRFinder/).
