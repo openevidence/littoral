@@ -1549,6 +1549,13 @@ struct ThreadScratch {
     uint64_t n_reads_micro = 0, n_reads_uncls = 0;
     uint64_t pe_both_sp = 0, pe_diff_sp = 0;
     std::vector<uint64_t> pe_sp_cnt;
+    struct PeIntraGenome { uint64_t n_pairs = 0, n_ffrr = 0; std::vector<uint64_t> bin_cnt; };
+    uint32_t pe_sole_sp = UINT32_MAX, pe_intra_last_g = UINT32_MAX;
+    size_t pe_intra_last_idx = 0, pe_intra_next_compact = 131072U;
+    bool pe_multi_sp = false;
+    std::vector<std::pair<uint32_t, PeIntraGenome>> pe_intra_genomes;
+    std::unordered_map<uint32_t, size_t> pe_intra_gmap;
+    std::vector<uint64_t> pe_intra_ffrr;
     uint64_t global_qerr_fp = 0, global_qerr_cnt = 0;
     uint64_t host_ooa_n = 0, host_ooa_y4 = 0, host_ooa_e4 = 0, host_ooa_nd = 0;
     uint64_t host_ooa_yy16 = 0, host_ooa_ye16 = 0, host_ooa_ee16 = 0, host_ooa_e2nd16 = 0;
@@ -1945,6 +1952,11 @@ inline int profile_reads(const ProfileConfig& cfg) {
     std::unordered_map<pdetail::AmrHostEcKey, pdetail::AmrHostEcVal, pdetail::AmrHostEcKeyHash> amr_host_ec_map;
     uint64_t pe_both_sp = 0, pe_diff_sp = 0;
     std::vector<uint64_t> pe_sp_cnt(ns, 0ULL);
+    uint32_t pe_sole_sp = UINT32_MAX;
+    bool pe_multi_sp = false;
+    std::vector<std::pair<uint32_t, pdetail::ThreadScratch::PeIntraGenome>> pe_intra_genomes;
+    std::unordered_map<uint32_t, size_t> pe_intra_gmap;
+    std::vector<uint64_t> pe_intra_ffrr;
 
     uint64_t n_reads_input = 0;
     uint64_t n_bases_input = 0;
@@ -2678,6 +2690,100 @@ inline int profile_reads(const ProfileConfig& cfg) {
                         ts.pe_sp_cnt[sp1] += 1ULL;
                         ts.pe_sp_cnt[sp2] += 1ULL;
                         if (sp1 != sp2 && !is_conc) ts.pe_diff_sp += 1ULL;
+                        if (!ts.pe_multi_sp) {
+                            if (sp1 != sp2 || (ts.pe_sole_sp != UINT32_MAX && ts.pe_sole_sp != sp1)) {
+                                ts.pe_multi_sp = true;
+                                std::vector<std::pair<uint32_t, pdetail::ThreadScratch::PeIntraGenome>>().swap(ts.pe_intra_genomes);
+                                std::unordered_map<uint32_t, size_t>().swap(ts.pe_intra_gmap);
+                                std::vector<uint64_t>().swap(ts.pe_intra_ffrr);
+                            } else {
+                                ts.pe_sole_sp = sp1;
+                                const auto& c1 = ts.cs1.chains;
+                                const auto& c2 = ts.cs2.chains;
+                                size_t i1 = 0, i2 = 0;
+                                const size_t n1 = c1.size(), n2 = c2.size();
+                                uint32_t best_g = UINT32_MAX;
+                                bool best_conc = false, best_unambig = false;
+                                int64_t best_tot = -1;
+                                int32_t best_k1 = -1, best_k2 = -1;
+                                while (i1 < n1 && i2 < n2) {
+                                    const uint32_t ek1 = c1[i1].entity_key, ek2 = c2[i2].entity_key;
+                                    if (entity_key_is_decoy(ek1) || entity_key_is_decoy(ek2)) break;
+                                    if (ek1 < ek2) { ++i1; continue; }
+                                    if (ek2 < ek1) { ++i2; continue; }
+                                    size_t e1 = i1; while (e1 < n1 && c1[e1].entity_key == ek1) ++e1;
+                                    size_t e2 = i2; while (e2 < n2 && c2[e2].entity_key == ek2) ++e2;
+                                    const uint32_t g = entity_key_id(ek1);
+                                    if (g < ng && idx.genomes[g].species_idx == sp1) {
+                                        int32_t sc1 = -1, sc2 = -1, k1 = -1, k2 = -1;
+                                        bool tie1 = false, tie2 = false;
+                                        for (size_t k = i1; k < e1; ++k) {
+                                            if (c1[k].n_seeds < static_cast<uint32_t>(MIN_CHAIN_SEEDS)) continue;
+                                            if (c1[k].score > sc1) { sc1 = c1[k].score; k1 = static_cast<int32_t>(k); tie1 = false; }
+                                            else if (c1[k].score == sc1) tie1 = true;
+                                        }
+                                        for (size_t k = i2; k < e2; ++k) {
+                                            if (c2[k].n_seeds < static_cast<uint32_t>(MIN_CHAIN_SEEDS)) continue;
+                                            if (c2[k].score > sc2) { sc2 = c2[k].score; k2 = static_cast<int32_t>(k); tie2 = false; }
+                                            else if (c2[k].score == sc2) tie2 = true;
+                                        }
+                                        if (k1 >= 0 && k2 >= 0) {
+                                            bool g_conc = false;
+                                            for (size_t a = i1; a < e1 && !g_conc; ++a) {
+                                                if (c1[a].n_seeds < static_cast<uint32_t>(MIN_CHAIN_SEEDS)) continue;
+                                                for (size_t b = i2; b < e2; ++b) {
+                                                    if (c2[b].n_seeds >= static_cast<uint32_t>(MIN_CHAIN_SEEDS) && is_concordant_fr(c1[a], c2[b])) {
+                                                        g_conc = true; break;
+                                                    }
+                                                }
+                                            }
+                                            const int64_t tot = static_cast<int64_t>(sc1) + static_cast<int64_t>(sc2);
+                                            if (best_g == UINT32_MAX || (g_conc && !best_conc) || (g_conc == best_conc && tot > best_tot)) {
+                                                best_g = g; best_conc = g_conc; best_tot = tot;
+                                                best_k1 = k1; best_k2 = k2; best_unambig = (!tie1 && !tie2);
+                                            }
+                                        }
+                                    }
+                                    i1 = e1; i2 = e2;
+                                }
+                                if (best_g != UINT32_MAX && best_unambig && idx.genomes[best_g].n_bins_total >= 3U) {
+                                    const uint32_t nb = idx.genomes[best_g].n_bins_total;
+                                    size_t gi = ts.pe_intra_genomes.size();
+                                    if (best_g == ts.pe_intra_last_g && ts.pe_intra_last_idx < gi) {
+                                        gi = ts.pe_intra_last_idx;
+                                    } else {
+                                        auto it = ts.pe_intra_gmap.find(best_g);
+                                        if (it != ts.pe_intra_gmap.end()) {
+                                            gi = it->second;
+                                        } else {
+                                            gi = ts.pe_intra_genomes.size();
+                                            ts.pe_intra_gmap.emplace(best_g, gi);
+                                            ts.pe_intra_genomes.emplace_back(best_g, pdetail::ThreadScratch::PeIntraGenome{});
+                                            ts.pe_intra_genomes.back().second.bin_cnt.assign(nb, 0ULL);
+                                        }
+                                        ts.pe_intra_last_g = best_g; ts.pe_intra_last_idx = gi;
+                                    }
+                                    auto& pg = ts.pe_intra_genomes[gi].second;
+                                    const uint32_t b1 = std::min<uint32_t>((static_cast<uint32_t>(c1[best_k1].start_bin) + static_cast<uint32_t>(c1[best_k1].end_bin)) >> 1, nb - 1U);
+                                    const uint32_t b2 = std::min<uint32_t>((static_cast<uint32_t>(c2[best_k2].start_bin) + static_cast<uint32_t>(c2[best_k2].end_bin)) >> 1, nb - 1U);
+                                    pg.n_pairs += 1ULL; pg.bin_cnt[b1] += 1ULL; pg.bin_cnt[b2] += 1ULL;
+                                    if (!best_conc && c1[best_k1].orient == c2[best_k2].orient) {
+                                        const uint32_t blo = std::min(b1, b2), bhi = std::max(b1, b2);
+                                        if (bhi > blo + 1U &&
+                                            !compute_chain_intra_repeat(a1_ptr, a1_len, s1v.size(), c1[best_k1], ts.cs1) &&
+                                            !compute_chain_intra_repeat(a2_ptr, a2_len, s2v.size(), c2[best_k2], ts.cs2)) {
+                                            pg.n_ffrr += 1ULL;
+                                            ts.pe_intra_ffrr.push_back((static_cast<uint64_t>(best_g) << 32) | (static_cast<uint64_t>(blo) << 16) | static_cast<uint64_t>(bhi));
+                                            if (ts.pe_intra_ffrr.size() >= ts.pe_intra_next_compact) {
+                                                std::sort(ts.pe_intra_ffrr.begin(), ts.pe_intra_ffrr.end());
+                                                ts.pe_intra_ffrr.erase(std::unique(ts.pe_intra_ffrr.begin(), ts.pe_intra_ffrr.end()), ts.pe_intra_ffrr.end());
+                                                ts.pe_intra_next_compact = std::max<size_t>(131072U, ts.pe_intra_ffrr.size() * 2U);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -5053,6 +5159,31 @@ inline int profile_reads(const ProfileConfig& cfg) {
         if (!ts.pe_sp_cnt.empty()) {
             for (uint32_t s = 0; s < ns; ++s) pe_sp_cnt[s] += ts.pe_sp_cnt[s];
         }
+        if (!pe_multi_sp) {
+            if (ts.pe_multi_sp || (ts.pe_sole_sp != UINT32_MAX && pe_sole_sp != UINT32_MAX && ts.pe_sole_sp != pe_sole_sp)) {
+                pe_multi_sp = true;
+                std::vector<std::pair<uint32_t, pdetail::ThreadScratch::PeIntraGenome>>().swap(pe_intra_genomes);
+                std::unordered_map<uint32_t, size_t>().swap(pe_intra_gmap);
+                std::vector<uint64_t>().swap(pe_intra_ffrr);
+            } else if (ts.pe_sole_sp != UINT32_MAX) {
+                pe_sole_sp = ts.pe_sole_sp;
+                for (const auto& [g, tpg] : ts.pe_intra_genomes) {
+                    auto it = pe_intra_gmap.find(g);
+                    if (it == pe_intra_gmap.end()) {
+                        pe_intra_gmap.emplace(g, pe_intra_genomes.size());
+                        pe_intra_genomes.emplace_back(g, tpg);
+                    } else {
+                        auto& dpg = pe_intra_genomes[it->second].second;
+                        dpg.n_pairs += tpg.n_pairs; dpg.n_ffrr += tpg.n_ffrr;
+                        for (size_t b = 0; b < tpg.bin_cnt.size() && b < dpg.bin_cnt.size(); ++b) dpg.bin_cnt[b] += tpg.bin_cnt[b];
+                    }
+                }
+                pe_intra_ffrr.insert(pe_intra_ffrr.end(), ts.pe_intra_ffrr.begin(), ts.pe_intra_ffrr.end());
+            }
+        }
+        std::vector<std::pair<uint32_t, pdetail::ThreadScratch::PeIntraGenome>>().swap(ts.pe_intra_genomes);
+        std::unordered_map<uint32_t, size_t>().swap(ts.pe_intra_gmap);
+        std::vector<uint64_t>().swap(ts.pe_intra_ffrr);
         host_ooa_n += ts.host_ooa_n;
         host_ooa_y4 += ts.host_ooa_y4;
         host_ooa_e4 += ts.host_ooa_e4;
@@ -6716,17 +6847,86 @@ inline int profile_reads(const ProfileConfig& cfg) {
     if (is_pe && pe_both_sp > 0ULL) {
         const double inv_2n = 1.0 / (2.0 * static_cast<double>(pe_both_sp));
         double sum_p_sq = 0.0;
+        uint32_t n_pe_sp_obs = 0U;
         for (uint32_t sp = 0; sp < ns; ++sp) {
             if (pe_sp_cnt[sp] > 0ULL) {
+                ++n_pe_sp_obs;
                 const double p_sp = static_cast<double>(pe_sp_cnt[sp]) * inv_2n;
                 sum_p_sq += p_sp * p_sp;
             }
         }
-        d_pe_het = std::max(0.0, 1.0 - sum_p_sq);
+        d_pe_het = (n_pe_sp_obs <= 1U) ? 0.0 : std::max(0.0, 1.0 - sum_p_sq);
     }
-    const double gamma_chim_hat = (is_pe && pe_both_sp > 0ULL && d_pe_het > 0.0)
+    double gamma_chim_hat = (is_pe && pe_both_sp > 0ULL && d_pe_het > 0.0)
         ? std::min(1.0, static_cast<double>(pe_diff_sp) / (static_cast<double>(pe_both_sp) * d_pe_het))
         : 0.0;
+    if (is_pe && pe_both_sp > 0ULL && d_pe_het == 0.0 && !pe_multi_sp && !pe_intra_ffrr.empty()) {
+        // Single-species fallback: exact heterogeneous Bernoulli-occupancy MLE over distinct
+        // non-adjacent same-orientation (FF/RR) bin pairs (zero heuristic constants; canonical order).
+        std::sort(pe_intra_genomes.begin(), pe_intra_genomes.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::sort(pe_intra_ffrr.begin(), pe_intra_ffrr.end());
+        pe_intra_ffrr.erase(std::unique(pe_intra_ffrr.begin(), pe_intra_ffrr.end()), pe_intra_ffrr.end());
+        double w_tot = 0.0;
+        uint64_t n_ffrr_tot = 0ULL;
+        std::vector<std::vector<double>> g_p(pe_intra_genomes.size());
+        std::vector<bool> g_active(pe_intra_genomes.size(), false);
+        for (size_t gi = 0; gi < pe_intra_genomes.size(); ++gi) {
+            const auto& pg = pe_intra_genomes[gi].second;
+            if (pg.n_pairs == 0ULL || pg.bin_cnt.size() < 3U) continue;
+            const double inv_2n = 1.0 / (2.0 * static_cast<double>(pg.n_pairs));
+            const size_t nb = pg.bin_cnt.size();
+            auto& pv = g_p[gi];
+            pv.resize(nb, 0.0);
+            double sum_sq = 0.0, sum_adj = 0.0;
+            for (size_t b = 0; b < nb; ++b) {
+                const double pb = static_cast<double>(pg.bin_cnt[b]) * inv_2n;
+                pv[b] = pb; sum_sq += pb * pb;
+                if (b > 0U) sum_adj += pv[b - 1U] * pb;
+            }
+            const double wg = static_cast<double>(pg.n_pairs) * std::max(0.0, 0.5 * (1.0 - sum_sq) - sum_adj);
+            if (wg > 0.0) { w_tot += wg; n_ffrr_tot += pg.n_ffrr; g_active[gi] = true; }
+        }
+        if (w_tot > 0.0 && n_ffrr_tot > 0ULL) {
+            std::vector<double> w_occ;
+            w_occ.reserve(pe_intra_ffrr.size());
+            size_t gi = 0;
+            for (uint64_t key : pe_intra_ffrr) {
+                const uint32_t g = static_cast<uint32_t>(key >> 32);
+                const uint32_t blo = static_cast<uint32_t>((key >> 16) & 0xFFFFULL);
+                const uint32_t bhi = static_cast<uint32_t>(key & 0xFFFFULL);
+                while (gi < pe_intra_genomes.size() && pe_intra_genomes[gi].first < g) ++gi;
+                if (gi >= pe_intra_genomes.size() || pe_intra_genomes[gi].first != g || !g_active[gi]) continue;
+                const auto& pv = g_p[gi];
+                if (blo < pv.size() && bhi < pv.size()) {
+                    const double w = static_cast<double>(pe_intra_genomes[gi].second.n_pairs) * pv[blo] * pv[bhi];
+                    if (w > 0.0) w_occ.push_back(w);
+                }
+            }
+            const double gamma_hi = std::min(1.0, static_cast<double>(n_ffrr_tot) / w_tot);
+            if (!w_occ.empty() && gamma_hi > 0.0) {
+                auto eval_score = [&](double g) noexcept -> double {
+                    double s = 0.0;
+                    for (double w : w_occ) {
+                        const double d = -std::expm1(-g * w);
+                        s += (d > 0.0) ? (w / d) : (1.0 / g);
+                    }
+                    return s;
+                };
+                if (eval_score(gamma_hi) >= w_tot) {
+                    gamma_chim_hat = gamma_hi;
+                } else {
+                    double lo = 0.0, hi = gamma_hi;
+                    for (int it = 0; it < 64; ++it) {
+                        const double mid = 0.5 * (lo + hi);
+                        if (mid == lo || mid == hi) break;
+                        if (eval_score(mid) > w_tot) lo = mid; else hi = mid;
+                    }
+                    gamma_chim_hat = 0.5 * (lo + hi);
+                }
+            }
+        }
+    }
     const double e_max_host = 1.0 - rx::DEFAULT_MIN_IDENT;
     const double prior_odds_host = (1.0 - e_max_host) / e_max_host;
     std::vector<uint32_t> called_sp_list;
