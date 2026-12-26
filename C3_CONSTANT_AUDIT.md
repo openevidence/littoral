@@ -1,6 +1,10 @@
-# LITTORAL v0.13.0 — Adversarial Constant-Cliff Audit (`C3`)
+# LITTORAL v0.14.0 — Adversarial Constant-Cliff Audit (`C3`)
 
-In `0.13.0`, **4** open sensitivity constants are genuinely retired (`AMR_BUBBLE_TOL`, `LOF_CAUCHY_DEADZONE`, `LOF_CAND_PRE_LBF`, `SIGMA_HOST_BIO`; `HOST_GUARD_MARGIN` is retained openly after verifying conserved bacterial chrM/rRNA hostless-isolate calibration), and **3** newly introduced named constants (`C_TILT_MULT = 5.0` = `1 + 2 * MIN_CHAIN_SEEDS`, `AMR_XTALK_SHARE = 0.05`, and `AMR_DEDUP_SLOTS = 4096`) are swept at `0.5x / 2.0x` -> **26 open cliffs of 83 audited constants** (`2` open, `1` `HARMLESS_FLAT`, net `-2` vs. `0.12.0`'s `28`). See the `v0.13.0` sweep table at the bottom of this file.
+In `0.14.0`, **5** open sensitivity constants (`C_TILT_MULT`, `AMR_XTALK_SHARE`, `AMR_MIN_COV_FRAC`, `AMR_MIN_ANI`, and the `+-1 K_MER` AMR mate-projection clamp) plus **7** flat legacy AMR constants (`AMR_MIN_DEPTH`, `AMR_MIN_READS`, `AMR_DEDUP_SLOTS`, `AMR_LRT_GRID`, `AMR_BRIDGE_MAX_MISS`, `AMR_BRIDGE_MIN_CHROM_INS`, `AMR_INS_SD_FLOOR`) are genuinely retired with the removal of `spatial_ooa_jensen_dlogp` and the legacy `k=23` AMR pipeline, while all **5** named constants in the new `resist.hpp` consensus-first AMR readout (`WIN`, `MISMATCH`, `MIN_SCORE`, `ALPHA`, `DEFAULT_MIN_IDENT`) are swept at `0.5x / 2.0x` (`0` null AMR false positives across all `11/11` variants; `1` `INFRA/TILE` + `4` tracked openly as `OPEN_CLIFF`) -> **25 open cliffs of 88 audited constants** (net `-1` vs. `0.13.0`'s `26`, net `-3` vs. `0.12.0`'s `28`). See the `v0.14.0` sweep table at the bottom of this file.
+
+### Historical `0.13.0` Summary
+
+In `0.13.0`, **4** open sensitivity constants were retired (`AMR_BUBBLE_TOL`, `LOF_CAUCHY_DEADZONE`, `LOF_CAND_PRE_LBF`, `SIGMA_HOST_BIO`) and **3** named constants (`C_TILT_MULT`, `AMR_XTALK_SHARE`, `AMR_DEDUP_SLOTS`) were audited -> `26` open cliffs of `83` audited.
 
 ### Historical Baseline (`0.9.0`–`0.12.0`)
 
@@ -171,10 +175,26 @@ All 4 genuinely retired cliffs below were removed from `src/littoral/_native/`, 
   2. `LOF_CAUCHY_DEADZONE` (`stats.hpp`) -> derived Wilson-Hilferty chi-square upper quantile (`1 - alpha_fdr`).
   3. `LOF_CAND_PRE_LBF` (`stats.hpp`) -> retired (`> 0.0` sign check).
   4. `SIGMA_HOST_BIO` (`profiler.hpp`) -> retired (pure `O(1/N)` Cochran sandwich + Wilson delta-method variance; inter-arm donor SNPs handled via Cochran-Birge `Q`).
-- **2 New Named Constants Audited Openly (`0.5x / 1.0x / 2.0x` on shipped `0.13.0` binary):**
+- **3 New Named Constants Audited Openly (`0.5x / 1.0x / 2.0x` on shipped `0.13.0` binary; 2 open cliffs + 1 harmless flat):**
 
 | Constant | File | Value | 0.5x | 1.0x (shipped) | 2.0x | Flips (`0.5x / 2.0x`) | Classification |
 |---|---|---:|---:|---:|---:|---:|---|
 | `C_TILT_MULT` | `stats.hpp` | `1 + 2 * MIN_CHAIN_SEEDS` (`5.0`) | `2` LSO sister FPs (`5` calls) | `0` LSO sister FPs (`3` calls) | `0` LSO sister FPs (`3` calls) | `3 / 0` (4 LSO + `strain_sr_s1` + `zymo_d6310_pacbio`) | **OPEN_CLIFF** |
 | `AMR_XTALK_SHARE` | `profiler.hpp` | `0.05` (`0.05 * RHO_XTALK`) | `0.8670 / 0.9034` (`G4: 56`) | `0.8718 / 0.9084` (`G4: 56`) | `0.8718 / 0.9084` (`G4: 56`) | `1 / 0` (4 CDC/FDA + `cami2_strain_lr_s0`) | **OPEN_CLIFF** |
 | `AMR_DEDUP_SLOTS` | `profiler.hpp` | `4096` | `0.8718 / 0.9084` (`G4: 56`) | `0.8718 / 0.9084` (`G4: 56`) | `0.8718 / 0.9084` (`G4: 56`) | `0 / 0` (4 CDC/FDA + `cami2_strain_lr_s0`) | **HARMLESS_FLAT** |
+
+
+## v0.14.0 Unified Single-Binary Constant Sweep (`resist.hpp`, `stats.hpp`, `profiler.hpp`, `types.hpp`)
+
+- **5 Open Cliffs + 7 Flat Legacy Constants Genuinely Retired in `0.14.0` (`26 -> 25` open of `88` audited after tracking 4 `resist.hpp` constants open and `WIN = 256` as `INFRA/TILE`):**
+  - Retired `OPEN_CLIFF` (`5`): `C_TILT_MULT` (`stats.hpp`), `AMR_XTALK_SHARE` (`profiler.hpp`), `AMR_MIN_COV_FRAC` (`types.hpp`), `AMR_MIN_ANI` (`types.hpp`), and `+-1 K_MER` AMR mate-projection clamp (`profiler.hpp`).
+  - Retired `HARMLESS_FLAT` (`7`): `AMR_MIN_DEPTH`, `AMR_MIN_READS`, `AMR_DEDUP_SLOTS`, `AMR_LRT_GRID`, `AMR_BRIDGE_MAX_MISS`, `AMR_BRIDGE_MIN_CHROM_INS`, `AMR_INS_SD_FLOOR`.
+- **5 New Named Constants in `resist.hpp` Audited Openly (`0.5x / 1.0x / 2.0x` on frozen `0.14.0` source across 4 CDC/FDA Open-AMR isolates + `rand_100k_2500` null; `0` null AMR FPs across all `11/11` variants):**
+
+| Constant | File | Value | 0.5x (`Ex / Fam`, flips) | 1.0x (shipped) | 2.0x (`Ex / Fam`, flips) | Null AMR FPs | Classification |
+|---|---|---:|---:|---:|---:|---:|---|
+| `WIN` | `resist.hpp` | `256` | `0.9771 / 0.9771` (`4`) | `0.9969 / 0.9969` | `0.9969 / 0.9969` (`0`) | `0 / 0` | **INFRA/TILE** |
+| `MISMATCH` | `resist.hpp` | `5` | `0.9929 / 0.9929` (`1`) | `0.9969 / 0.9969` | `0.9759 / 0.9911` (`6`) | `0 / 0` | **OPEN_CLIFF** |
+| `MIN_SCORE` | `resist.hpp` | `32` | `0.7798 / 0.7798` (`32`) | `0.9969 / 0.9969` | `0.9805 / 0.9881` (`3`) | `0 / 0` | **OPEN_CLIFF** |
+| `ALPHA` | `resist.hpp` | `0.05` | `0.9969 / 0.9969` (`0`) | `0.9969 / 0.9969` | `0.9939 / 0.9969` (`1`) | `0 / 0` | **OPEN_CLIFF** |
+| `DEFAULT_MIN_IDENT` | `resist.hpp` | `0.90` | `0.9657 / 0.9657` (`6`) | `0.9969 / 0.9969` | `0.9840 / 0.9840` (`3`) | `0 / 0` | **OPEN_CLIFF** |

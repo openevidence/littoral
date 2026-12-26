@@ -4,11 +4,8 @@ Covers:
 1. Projected Active-Set EM (proj_em::solve_component_projected): exact twin-column symmetry,
    Dense SQP parity (TV < 1e-10), row-reversal invariance, unsorted-EC Hessian safety, and
    exact 1t == 4t bit-identical output hash.
-2. spatial_ooa_jensen_dlogp: uniform null == 0, mosaic < -0.01, exact 1x == 5x PCR-dup
-   invariance (nb_d - dfac), trailing odd-slot preservation (n_slots = 51 vs 52), and exact
-   physical-coordinate sparse-vs-dense invariance.
-3. finalize_ani_dual: ani_ooa <= ani_jack survivor-bias guard, absent-sister depression when
-   ani_ooa > ani_jack, and strict ani_lo_call <= ani_hi_call ordering invariant.
+2. finalize_ani_dual: core-ANI shrinkage invariant and strict ani_lo_call <= ani_hi_call
+   ordering invariant across edge cases.
 4. ReadOnceAccounting::merge_slice PageEvictor boundary-page merging with drop_cache = true
    (0 skipped interior pages; exact page-aligned advised byte count).
 5. End-to-end --query-side-decoys Format v3 parallel streaming Pass 2 (n_keys >= 65536):
@@ -103,46 +100,7 @@ int main() {
         assert(0.5 * tv_r / gtot < 1e-10);
     }
 
-    // 2. spatial_ooa_jensen_dlogp: uniform == 0, mosaic < 0, 1x == 5x PCR-dup, odd-slot 51 == 52
-    {
-        const size_t B = 64;
-        uint64_t n1[B]{}, su1[B]{}, su2_1[B]{};
-        uint64_t n5[B]{}, su5[B]{}, su2_5[B]{};
-        for (size_t b = 0; b < B; ++b) {
-            n1[b] = 10;
-            su1[b] = 5 * 8000ULL + 5 * 6000ULL;
-            su2_1[b] = 5 * 64000000ULL + 5 * 36000000ULL;
-        }
-        assert(spatial_ooa_jensen_dlogp(n1, su1, su2_1, B, 1.0, 2.5758) == 0.0);
-
-        for (size_t b = 0; b < B; ++b) {
-            uint64_t u_hi = (b < B / 2) ? 9200ULL : 3200ULL;
-            uint64_t u_lo = (b < B / 2) ? 8800ULL : 2800ULL;
-            n1[b] = 4;
-            su1[b] = 2 * u_hi + 2 * u_lo;
-            su2_1[b] = 2 * u_hi * u_hi + 2 * u_lo * u_lo;
-            n5[b] = 5 * n1[b];
-            su5[b] = 5 * su1[b];
-            su2_5[b] = 5 * su2_1[b];
-        }
-        double d_mos1 = spatial_ooa_jensen_dlogp(n1, su1, su2_1, B, 1.0, 2.5758);
-        double d_mos5 = spatial_ooa_jensen_dlogp(n5, su5, su2_5, B, 5.0, 2.5758);
-        assert(d_mos1 < -0.01);
-        assert(std::abs(d_mos1 - d_mos5) < 1e-12);
-
-        // Odd-slot preservation during dyadic merge (n_slots = 51 vs 52 with trailing zero must agree!)
-        uint64_t on[52]{}, osu[52]{}, osu2[52]{};
-        for (size_t b = 0; b < 50; ++b) {
-            on[b] = 1; osu[b] = 9000ULL; osu2[b] = 9000ULL * 9000ULL;
-        }
-        on[50] = 50; osu[50] = 50 * 1000ULL; osu2[50] = 50 * 1000ULL * 1000ULL;
-        double d51 = spatial_ooa_jensen_dlogp(on, osu, osu2, 51, 1.0, 2.5758);
-        double d52 = spatial_ooa_jensen_dlogp(on, osu, osu2, 52, 1.0, 2.5758);
-        assert(d51 < -0.10);
-        assert(std::abs(d51 - d52) < 1e-12);
-    }
-
-    // 3. finalize_ani_dual: ani_ooa > ani_jack guard + strict ani_lo_call <= ani_hi_call invariant
+    // 2. finalize_ani_dual: core-ANI shrinkage and strict ani_lo_call <= ani_hi_call invariant
     {
         AniOoaRaw raw_clr{};
         raw_clr.p_hat = std::pow(0.92, 23.0);
@@ -160,33 +118,17 @@ int main() {
         jack_clr.se_log_fish = 0.001;
         jack_clr.f_ge2 = 0.90;
         jack_clr.k_mer_used = 23;
-        auto clr_0 = finalize_ani_dual(raw_clr, jack_clr, 0.0002, 0.0, 0.0, 2.5758, 2700, 2944, 0.0);
-        auto clr_d = finalize_ani_dual(raw_clr, jack_clr, 0.0002, 0.0, 0.0, 2.5758, 2700, 2944, -0.05);
-        assert(std::abs(clr_0.ani - clr_d.ani) < 1e-12);
-        assert(clr_d.ani >= 0.95);
-        assert(clr_d.ani_lo_call <= clr_d.ani_hi_call);
+        auto clr_0 = finalize_ani_dual(raw_clr, jack_clr, 0.0002, 0.0, 0.0, 2.5758, 2700, 2944);
+        assert(clr_0.ani >= 0.95);
+        assert(clr_0.ani_lo_call <= clr_0.ani_hi_call);
 
-        AniOoaRaw raw_sis = raw_clr;
-        raw_sis.p_hat = std::pow(0.965, 23.0);
-        raw_sis.ani_raw = 0.965;
-        raw_sis.ani_raw_lo = 0.963;
-        raw_sis.ani_raw_hi = 0.967;
-        AniJack jack_sis = jack_clr;
-        jack_sis.ani_jack = 0.952;
-        jack_sis.ani_jack_lo = 0.950;
-        jack_sis.ani_jack_hi = 0.955;
-        auto sis_0 = finalize_ani_dual(raw_sis, jack_sis, 0.003, 0.0, 0.0, 2.5758, 2700, 3000, 0.0);
-        auto sis_d = finalize_ani_dual(raw_sis, jack_sis, 0.003, 0.0, 0.0, 2.5758, 2700, 3000, -0.08);
-        assert(sis_d.ani < sis_0.ani);
-        assert(sis_d.ani_lo_call <= sis_d.ani_hi_call);
-
-        // Edge case: ani_ooa barely above ani_jack with strong d_bio_excess must NEVER invert ani_lo_call > ani_hi_call
+        // Edge case: ani_ooa barely above ani_jack must NEVER invert ani_lo_call > ani_hi_call
         AniOoaRaw raw_edge = raw_clr;
         raw_edge.p_hat = std::pow(0.95500001, 23.0);
         raw_edge.ani_raw = 0.95500001;
         raw_edge.ani_raw_lo = 0.953;
         raw_edge.ani_raw_hi = 0.957;
-        auto edge_d = finalize_ani_dual(raw_edge, jack_clr, 0.0, 0.0, 0.0, 2.5758, 2700, 2944, -0.08);
+        auto edge_d = finalize_ani_dual(raw_edge, jack_clr, 0.0, 0.0, 0.0, 2.5758, 2700, 2944);
         assert(edge_d.ani_lo_call <= edge_d.ani_hi_call);
     }
 
@@ -394,7 +336,7 @@ def test_v013_bh_occupancy_db_size_invariance_and_amr_xtalk(tmp_path: Path):
     pad_fa = tmp_path / "pads.fa"
     for k in range(1, 121):
         fp = tmp_path / f"pad_{k}.fa"
-        fp.write_text(f">pad_{k}\n{_rand_dna(4000, seed=9300 + k)}\n")
+        fp.write_text(f">pad_{k}\n{_rand_dna(4000, seed=19300 + k)}\n")
         tid = 300 + k
         gid = 30 + k
         man_rows.append(f"pad_{k}\t{fp}\t{tid}\t{tid}\t{gid}\t2\tbacteria\t4000\tPadSp{k}")
@@ -402,12 +344,15 @@ def test_v013_bh_occupancy_db_size_invariance_and_amr_xtalk(tmp_path: Path):
         tax_rows.append(f"{tid}\t{gid}\tspecies\tPadSp{k}")
 
     amr_real = _rand_dna(900, seed=9401)
-    amr_trace = _rand_dna(900, seed=9402)
+    amr_trace = _rand_dna(800, seed=9402)
     amr_fa = tmp_path / "amr.fa"
-    amr_fa.write_text(
-        f">real_gene|real_gene|BETA-LACTAM|real\n{amr_real}\n"
-        f">trace_gene|trace_gene|TETRACYCLINE|trace\n{amr_trace}\n"
-    )
+    amr_lines = [
+        f">real_gene|real_gene|BETA-LACTAM|real\n{amr_real}\n",
+        f">trace_gene|trace_gene|TETRACYCLINE|trace\n{amr_trace}\n",
+    ]
+    for ak in range(1, 21):
+        amr_lines.append(f">pad_amr_{ak}|pad_amr_{ak}|MACROLIDE|pad\n{_rand_dna(900, seed=29400 + ak)}\n")
+    amr_fa.write_text("".join(amr_lines))
 
     man = tmp_path / "man.tsv"
     tax = tmp_path / "tax.tsv"
@@ -416,15 +361,27 @@ def test_v013_bh_occupancy_db_size_invariance_and_amr_xtalk(tmp_path: Path):
     ix = tmp_path / "bh_amr.lit"
     littoral.build_index(man, tax, ix, amr=amr_fa, threads=4)
 
-    # Construct 3 non-overlapping pairs spanning 100% of amr_trace (each 300 bp -> 3x100% cov, 1.0x depth, 3 distinct reads!)
+    # Construct 3 K-bridged overlapping 1x pairs spanning 100% of amr_trace (each 300 bp, overlapping by 50 bp >= K=15
+    # so K-bridging passes and trace_gene IS called alone, proving mu_xtalk_ actively rejects it in the 620k library!)
     trace_pairs = [
         ("tr_0", amr_trace[0:150], _revcomp(amr_trace[150:300])),
-        ("tr_1", amr_trace[300:450], _revcomp(amr_trace[450:600])),
-        ("tr_2", amr_trace[600:750], _revcomp(amr_trace[750:900])),
+        ("tr_1", amr_trace[250:400], _revcomp(amr_trace[400:550])),
+        ("tr_2", amr_trace[500:650], _revcomp(amr_trace[650:800])),
     ]
+    # Positive control: alone (mu_xtalk_ ~ 0), these exact 3 overlapping 1x pairs MUST call trace_gene!
+    tr_r1, tr_r2 = tmp_path / "tr_alone_1.fq", tmp_path / "tr_alone_2.fq"
+    tr_r1.write_text("".join(f"@{nm}/1\n{s1}\n+\n{'I'*150}\n" for nm, s1, _ in trace_pairs))
+    tr_r2.write_text("".join(f"@{nm}/2\n{s2}\n+\n{'I'*150}\n" for nm, _, s2 in trace_pairs))
+    od_tr_alone = tmp_path / "od_tr_alone"
+    littoral.profile(ix, tr_r1, od_tr_alone, r2=tr_r2, threads=2, index_mode="mmap")
+    assert "trace_gene" in _called_amr(od_tr_alone), f"3 overlapping 1x pairs must call trace_gene alone: {_called_amr(od_tr_alone)}"
     real_amr_pairs = _sample_pe(amr_real, 60, seed=9503, prefix="ar")
-    # 11 distinct pairs clustered in 6 kb (6 bins out of 600) of g_isl -> borderline GLRT killed by BH (m_act=2) but missed by Bonferroni (ns=122)!
-    isl_pairs = _sample_pe(g_isl[:6000], 11, seed=9504, prefix="isl")
+    # 16 distinct pairs split across 2 antipodal 4 kb islands of g_isl (clears circular_span_pvalue, unif >= 0.40,
+    # GLRT p strictly inside (alpha/122, alpha/2) -> killed by sp_occ_q_bh (m_act=2), escaped under Bonferroni!)
+    isl_pairs = (
+        _sample_pe(g_isl[0:4000], 8, seed=9504, prefix="islA")
+        + _sample_pe(g_isl[300_000:304_000], 8, seed=9505, prefix="islB")
+    )
 
     # Fast deterministic write of 620,000 distinct pairs from g_real (varying start & insert for distinct HLL signatures!)
     r1_p, r2_p = tmp_path / "lib_1.fq", tmp_path / "lib_2.fq"

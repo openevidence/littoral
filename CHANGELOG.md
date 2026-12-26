@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.14.0] - 2026-12-25
+
+### Added / Changed
+- **Consensus-first nucleotide & protein AMR readout (`src/littoral/_native/resist.hpp`, `index_io.hpp`, `stream_index.hpp`, `profiler.hpp`):**
+  - Replaces the legacy `k=23` seed-survival/EM/decoy-FDR AMR path (`-800` net lines in `profiler.hpp`) with palindromic open-syncmer window recruitment (`K = 15, S = 11, WIN = 256`), within-window and multi-window collinear indel-tolerant linking for noisy long reads (with canonical window-start tie-breaking for 100% `seq <-> RC(seq)` byte-identity), explicit 1-bit `Window::v` valid-base masking (`'N'` bases never bias `'A'`/`'T'` on either strand), canonical `dedup_windows()` deduplication (exact `1x == Nx` PCR-duplication invariance and `O(unique windows)` high-copy plasmid scaling), Gumbel extreme-value consensus readout (`ALPHA = 0.05`) with library-scaled `mu_xtalk`-gated `1x` low-depth presence calling, continuous zero-cliff terminal truncation weighting (`own >= missing + proven_absent_tail`), deterministic majority-vote `shift` selection, strict full-length exact protein matching, and official NCBI AMRFinderPlus `2024-07-22.1` family/allele naming (`src/littoral/_native/amr_ref.z`, U.S. Government Work / Public Domain, embedded cleanly via `.incbin` assembly in `< 0.1 s` even under ASan+UBSan).
+  - Embeds canonical 2-bit `LITAMR01` sections in `littoral build --amr` (parsed directly from in-memory `MappedIndex` / `ReadOnce` stream buffers with zero double-open; preserves custom non-NCBI gene sequences, custom `qnr`/`arsB`/partial-CDS entries, MEGARes v3 6-pipe and trailing-pipe headers, and gracefully skips AMR with a warning on pre-`LITAMR01` non-NCBI legacy `.lit` indexes without aborting species profiling).
+  - Declares `_native/amr_ref.z` and `_native/embed_amr.py` in `pyproject.toml` `[tool.setuptools.package-data]` and `_backend.py::SOURCE_FILES` (verified via real non-editable wheel install into an isolated venv).
+- **Parallel sketch-event / post-EM execution & streaming arena cap (`profiler.hpp`):**
+  - Partitions sketch events (`sk_bits`) by `g % nworkers`, deletes `std::unordered_map sh_raw_sk` (folding `cnt` into run-length `ShSkEv`), parallelizes both post-EM `g_jack` and `g_ani` loops with thread-local `SkMaskScratch`, and bounds glibc arena retention in streaming mode via `mallopt(M_ARENA_MAX, 4)` (respecting any user-set `MALLOC_ARENA_MAX`), cutting 8,522-genome marine streaming peak RSS by `-164 MB` (`1.73 GiB -> 1.57 GiB` paired; `1.58 GiB` under hard `2.0 GiB` cgroup cap) and speeding up 8,522-genome mmap by `1.08x`.
+- **Retires `c_tilt = 5.0` open cliff (`stats.hpp`, `profiler.hpp`):**
+  - Removes `spatial_ooa_jensen_dlogp`, `OoaSpatialMap`, and `c_tilt = 5.0` after diagnosing that the uncalibrated 5x multiplier depressed genuine high-abundance diverged conspecific subspecies on 2,506-genome databases (e.g. *Fusobacterium nucleatum* in CAMI II airways), while keeping `sp_occ_q_bh` DB-size-invariant occupancy FDR intact.
+  - Together with the retired legacy AMR constants (`AMR_XTALK_SHARE`, `AMR_MIN_COV_FRAC`, `AMR_MIN_ANI`, `+-1 K_MER` projection clamp, plus 7 flat legacy constants) and 4 newly audited open constants in `resist.hpp`, total open sensitivity constants drop from `26` to `25` of `88` audited (`C3_CONSTANT_AUDIT.md`).
+
+### Benchmark Results vs. `0.13.0` (Serverless Modal, 16 Threads)
+- **Open-AMR (`n = 4` real CDC/FDA):** Exact F1 `0.8718 -> 0.9969` (`+12.51 pp`, `+13.56 pp` vs. KMA; `1.0000` EC, `0.9877` KP, `1.0000` PA, `1.0000` SA — `0` false negatives!) and Family F1 `0.9084 -> 0.9969` (`+8.85 pp`, `+9.81 pp` vs. KMA).
+- **Independent 48-Isolate 12-Species AMR Validation (`amr_fresh`):** All-classes macro F1 `0.9393` exact / `0.9536` family (`+15.10 pp` / `+10.85 pp` vs. `0.12.0`), short `<= 650 bp` recall `309/335` (`92.24%`), mean wall `11.96 s` (`stream`, 8 threads).
+- **Long-Read & Low-Depth AMR:** `Guard-4` CAMI II `strain_lr_s0` PacBio CLR recovers `121` unique AMR genes (`144` rows; `116/121` = `95.9%` confirmed by paired Illumina short reads on the same community, up from `56`); `20k`-trimmed CDC/FDA isolates (`n = 4`) reach `0.4963` exact / `0.5181` family; `1x == 5x` PCR-dup `SRR6799406` is `100%` identical (`20 == 20`).
+- **Taxonomic Communities & Mocks:** 9 Vetted Zymo/D6331 Mocks `0.9097` (`9/9` call-identical to `0.13.0`, `+5.69 pp` vs. Sylph); Open-8500 `0.7683` (`0.0000` delta vs. `0.13.0`, `+6.52 pp` vs. Sylph, L1 `0.6646`); Open-2500 `0.6179` (`-0.09 pp` vs. `0.13.0`, `+2.23 pp` vs. Sylph, L1 `0.7262`, restoring *F. nucleatum* in `cami2_human_airways_s4`); Clinical spikes `16/16` (`0` non-bg FPs); Guard-1 co-infections `12/12`; 5-class nulls `100%` PASS (`0` species and `0` AMR false calls across all 13 open nulls + 3-size HG001/IID/homopolymer nulls, byte-identical shuffle/ONT-RC/mateswap/1v8t/`mmap == stream`).
+- **5-Run Interleaved Paired Timing & Peak RSS (`16` threads, `0.13.0 -> 0.14.0`):**
+  - `bb8500_marine_sr_s0` (`mmap`): `36.69 -> 34.09 s` (`1.076x` faster), RSS `47777 -> 47598 MB` (`-180 MB`).
+  - `bb8500_marine_sr_s0` (`stream`): `41.39 -> 41.43 s` (median `41.75 -> 41.58 s`), RSS `1774.1 -> 1609.8 MB` (`-164.3 MB`, **`1.57 GiB`**); hard `2.0 GiB` cgroup AB/BA (`92.91 -> 86.10 s`, `1.079x` faster, `1775.0 -> 1618.1 MB` = **`1.58 GiB`**).
+  - `bb8500_strain_lr_s0` (`stream`): `25.87 -> 24.82 s` (`1.042x` faster), RSS `1283.8 -> 1337.0 MB` (`+53.3 MB`, `1.31 GiB`).
+  - `bb8500_ERR11422908` (`stream`): `85.84 -> 84.82 s` (`1.012x` faster), RSS `1384.5 -> 1310.2 MB` (`-74.3 MB`, `1.28 GiB`).
+  - `bb2500_strain_sr_s0` (`mmap`): `24.36 -> 31.32 s` (`+6.96 s` from consensus-first readout across 232 AMR genes in the 408-strain mixture), RSS `15576 -> 15615 MB` (`+38.9 MB`).
+
 ## [0.13.0] - 2026-12-25
 
 ### Added / Changed

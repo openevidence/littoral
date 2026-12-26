@@ -81,7 +81,7 @@ def _build_mini_index_and_reads(tmp_path: Path):
                          host=tmp_path / "host.fa", amr=tmp_path / "amr.fa", threads=2)
 
     r1, r2 = [], []
-    for seq, n_pairs, s0 in [(g1, 3500, 111), (g2, 2000, 222), (host, 1500, 333), (amr, 300, 444)]:
+    for seq, n_pairs, s0 in [(g1, 11000, 111), (g2, 5500, 222), (host, 1500, 333), (amr, 300, 444)]:
         r1.extend(sample_reads(seq, n_pairs, 150, seed=s0))
         r2.extend(sample_reads(seq, n_pairs, 150, seed=s0 + 1000))
     uncls = make_random_genome(100_000, seed=9991)

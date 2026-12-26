@@ -18,6 +18,9 @@ ZLIB_NG_DIR = NATIVE_DIR / "zlib_ng"
 SOURCE_FILES = (
     "io_util.hpp",
     "types.hpp",
+    "resist.hpp",
+    "amr_ref.z",
+    "embed_amr.py",
     "stats.hpp",
     "chainer.hpp",
     "index_io.hpp",
@@ -573,8 +576,13 @@ def build_native(force: bool = False, output_path: Optional[Path] = None) -> Pat
         cmd.append("-DLITTORAL_USE_ZLIB_NG")
     else:
         z_cflags, z_ldflags = _detect_zlib_fallback()
-    cmd += ["-I", str(NATIVE_DIR), *z_cflags, str(NATIVE_DIR / "main.cpp"), *z_ldflags, "-o", str(tmp)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    embed_s = dst.parent / f"amr_ref_embed_{os.getpid()}.S"
+    subprocess.run([sys.executable, str(NATIVE_DIR / "embed_amr.py"), str(NATIVE_DIR / "amr_ref.z"), str(embed_s)], check=True)
+    try:
+        cmd += ["-I", str(NATIVE_DIR), *z_cflags, str(NATIVE_DIR / "main.cpp"), str(embed_s), *z_ldflags, "-o", str(tmp)]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    finally:
+        embed_s.unlink(missing_ok=True)
     if proc.returncode != 0:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"Failed to compile LITTORAL native engine:\n{proc.stderr}")
