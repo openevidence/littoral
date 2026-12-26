@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.13.0] - 2026-12-25
+
+### Added / Changed
+- **Pure-CPU Projected Active-Set EM solver (`stats.hpp::proj_em`):** Solves the exact same convex equivalence-class log-likelihood to the exact same KKT certificate using exact column-orbit reduction, private-credit feasible start, private-majority BFGS carrier, and secant-envelope projected Hessian with built-in left-looking Cholesky (zero BLAS/LAPACK, zero heuristic candidate caps, `TV = 0.0` vs. dense SQP, 100% deterministic across threads).
+- **Parallel ReadOnce-verified Streaming Pass 2 (`stream_index.hpp`, `profiler.hpp`):** Partitions stripes into up to 8 prefix-aligned disjoint groups (`1 MiB` cursor window) sharing pre-fetched straddling integrity chunks (including straddling 64-bit `rev_mask` boundary words for `--query-side-decoys` indexes) and merging thread-local `PageEvictor` boundary spans (`0` skipped complete `.lit` pages, exact ReadOnce body checksum verified, 100% byte-identical `mmap == stream`).
+- **Spatial OOA locus ANOVA with PCR-duplication-invariant denominator & survivor-bias sign guard (`stats.hpp`, `profiler.hpp`):** Uses sparse-to-dense batch-drained 1 kb `OoaSpatialMap` accumulators unpacked to exact physical `0..4095` coordinates (representation-invariant; trailing odd slots preserved during dyadic merge), duplication-corrected within-locus variance (`nb_d - dfac`), `c_tilt = 1 + 2 * MIN_CHAIN_SEEDS = 5.0` (tracked openly), an exact `ani_ooa > ani_jack` survivor-bias guard protecting uncalibrated high-error long reads (`zymo_d6310_pacbio = 0.7500`), and strict `ani_lo_call <= ani_hi_call` ordering.
+- **DB-size-invariant BH occupancy FDR, aligned span consistency, & 4 retired open cliffs (`profiler.hpp`, `stats.hpp`):** Replaces Bonferroni `alpha_fdr / ns` occupancy scaling with Benjamini-Hochberg FDR over active occupancy candidates (`sp_occ_q_bh`), uses `n_bins_indexable` in `finalize_ani_dual`, aligns shared-EC `ma.sk_bases` and mean fragment length (`mfl = ref_bases / g_n_chains[bg]`) to aligned chain span, adds `O(mlen)` `sp_seen_idx` bleed deduplication, and genuinely retires 4 open constants (`AMR_BUBBLE_TOL`, `LOF_CAUCHY_DEADZONE`, `LOF_CAND_PRE_LBF`, `SIGMA_HOST_BIO`), bringing open sensitivity constants from `28` to `26` (`83` audited, net `-2`).
+- **Library-scaled PCR-duplication-invariant AMR cross-talk null (`profiler.hpp`):** Evaluates lazy 4,096-bit deduplicated per-allele molecule counts against `a_mu[a] + (AMR_XTALK_SHARE * RHO_XTALK) * tot_mic_em_xtalk` (`AMR_XTALK_SHARE = 0.05`, tracked openly, `1` flip at `0.5x`, `0` flips at `2.0x`) and adds 64-bit fragment-signature deduplication (`sig_mask`) to `AmrBridgeBin`.
+
+### Benchmark Results vs. `0.12.0` (Serverless Modal, 16 Threads)
+- **9 Vetted Multi-Platform Zymo/D6331 Mocks:** Reconciled mean F1 `0.9097` (100% call-identical to `0.12.0` on all 9/9 mocks; `+5.69 pp` vs. Sylph `0.8528`).
+- **Open-2500 (`n = 16`):** Mean F1 `0.6164 -> 0.6189` (`+0.24 pp`, `+2.32 pp` vs. Sylph; `0/16` regressions; `atcc_msa1003_hifi 0.8000 -> 0.8235 [0 FP]`, `cami2_strain_sr_s1 0.4516 -> 0.4667`, `zymo_d6310_pacbio = 0.7500`); mean abundance L1 `0.7267 -> 0.7248` (`-0.0019`).
+- **Open-8500 (`n = 12`):** Mean F1 `0.7683 -> 0.7683` (`-0.004 pp`, `+6.52 pp` vs. Sylph; `atcc_msa1003_hifi 0.9500 -> 0.9744 == Sylph`, `cami2_marine_sr_s0 0.7242 -> 0.7288`, `cami2_marine_sr_s1 = 0.7316`, `cami2_strain_lr_s0 0.5000 -> 0.4706`); mean abundance L1 `0.6663 -> 0.6646` (`-0.0018`).
+- **Open-AMR (`n = 4` real CDC/FDA):** Exact F1 `0.8576 -> 0.8718` (`+1.42 pp`, `+1.05 pp` vs. KMA) and Family F1 `0.8936 -> 0.9084` (`+1.48 pp`, `+0.96 pp` vs. KMA); `Guard-4 cami2_strain_lr_s0` `56/56` (`0` lost), `20k`-trimmed `SRR6799406` `6/6` (`0` lost).
+- **Open-LSO (`n = 8`) & Guards:** Sister FPs `2/8 -> 0/8` (`8 -> 6` total calls); Guard-2 14-point LSO titration FPs `14/14 -> 8/14`; Guard-1 co-infections `12/12`; Clinical spikes `16/16` (`0` non-background FPs); 5-class nulls `0` algorithmic FPs (`1k/10k/100k/2m` IID, `100k` homopolymer/STR, HG001 `100k..10m`, byte-identical shuffle/RC/mateswap/1v8t/`mmap == stream`).
+- **5-Run Interleaved Paired Timing & Peak RSS (`16` threads, `0.12.0 -> 0.13.0`):**
+  - `bb8500_marine_sr_s0` (`mmap`): `54.55 -> 39.56 s` (`1.379x` faster, `-14.99 s`), RSS `47,579 -> 47,778 MB` (`+0.42%`).
+  - `bb8500_marine_sr_s0` (`stream`): `89.18 -> 55.55 s` (`1.605x` faster, `-33.63 s`), RSS `1,676.9 -> 1,763.6 MB` (`+86.7 MB`, `1.72 GiB`).
+  - `bb8500_strain_lr_s0` (`stream`): `25.83 -> 19.59 s` (`1.319x` faster, `-6.24 s`), RSS `1,279.9 -> 1,282.3 MB` (`+2.4 MB`).
+  - `bb8500_ERR11422908` (`stream`): `89.34 -> 83.77 s` (`1.067x` faster, `-5.57 s`), RSS `1,356.5 -> 1,383.4 MB` (`+26.9 MB`).
+  - `bb2500_strain_sr_s0` (`mmap`): `24.76 -> 27.73 s` (`+2.97 s`, `1.120x`), RSS `15,459 -> 15,576 MB` (`+0.76%`).
+
 ## [0.12.0] - 2026-12-25
 
 ### Added / Changed

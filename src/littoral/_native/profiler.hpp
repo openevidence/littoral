@@ -177,15 +177,106 @@ inline uint64_t ooa_e2nd16_weight(uint64_t e4, uint64_t nd, bool /*is_pe*/) noex
     return std::min<uint64_t>(ee, (ee + nd - 1ULL) / nd);
 }
 
+struct OoaSpatialBlk {
+    uint16_t blk = 0;
+    uint64_t n = 0;
+    uint64_t su = 0;
+    uint64_t su2 = 0;
+};
+
+struct OoaSpatialMap {
+    static constexpr size_t SMALL_CAP = 256U;
+    struct Dense {
+        std::array<uint32_t, MAX_GENOME_BINS> n{};
+        std::array<uint64_t, MAX_GENOME_BINS> su{}, su2{};
+    };
+    std::vector<OoaSpatialBlk> small;
+    std::unique_ptr<Dense> dense;
+
+    OoaSpatialMap() = default;
+    OoaSpatialMap(OoaSpatialMap&&) noexcept = default;
+    OoaSpatialMap& operator=(OoaSpatialMap&&) noexcept = default;
+    OoaSpatialMap(const OoaSpatialMap& o) : small(o.small) {
+        if (o.dense) dense = std::make_unique<Dense>(*o.dense);
+    }
+    OoaSpatialMap& operator=(const OoaSpatialMap& o) {
+        if (this != &o) {
+            small = o.small;
+            dense = o.dense ? std::make_unique<Dense>(*o.dense) : nullptr;
+        }
+        return *this;
+    }
+
+    bool empty() const noexcept { return !dense && small.empty(); }
+    void swap(OoaSpatialMap& o) noexcept { small.swap(o.small); dense.swap(o.dense); }
+
+    void add_one(uint16_t blk, uint64_t dn, uint64_t dsu, uint64_t dsu2) {
+        if (blk >= MAX_GENOME_BINS || dn == 0ULL) return;
+        if (dense) {
+            const uint64_t nv = static_cast<uint64_t>(dense->n[blk]) + dn;
+            dense->n[blk] = (nv >= UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(nv);
+            dense->su[blk] += dsu; dense->su2[blk] += dsu2;
+            return;
+        }
+        auto it = std::lower_bound(small.begin(), small.end(), blk,
+            [](const OoaSpatialBlk& e, uint16_t k) noexcept { return e.blk < k; });
+        if (it != small.end() && it->blk == blk) {
+            it->n += dn; it->su += dsu; it->su2 += dsu2; return;
+        }
+        if (small.size() < SMALL_CAP) {
+            small.insert(it, {blk, dn, dsu, dsu2});
+        } else {
+            dense = std::make_unique<Dense>();
+            for (const auto& e : small) {
+                const uint64_t nv = static_cast<uint64_t>(dense->n[e.blk]) + e.n;
+                dense->n[e.blk] = (nv >= UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(nv);
+                dense->su[e.blk] += e.su; dense->su2[e.blk] += e.su2;
+            }
+            std::vector<OoaSpatialBlk>().swap(small);
+            const uint64_t nv = static_cast<uint64_t>(dense->n[blk]) + dn;
+            dense->n[blk] = (nv >= UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(nv);
+            dense->su[blk] += dsu; dense->su2[blk] += dsu2;
+        }
+    }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        if (dense) {
+            for (uint16_t b = 0U; b < static_cast<uint16_t>(MAX_GENOME_BINS); ++b) {
+                if (dense->n[b] != 0ULL) fn(b, dense->n[b], dense->su[b], dense->su2[b]);
+            }
+        } else {
+            for (const auto& e : small) {
+                if (e.n != 0ULL) fn(e.blk, e.n, e.su, e.su2);
+            }
+        }
+    }
+
+    size_t count_nz() const noexcept {
+        if (!dense) return small.size();
+        size_t c = 0U;
+        for (size_t b = 0U; b < static_cast<size_t>(MAX_GENOME_BINS); ++b) if (dense->n[b] != 0ULL) ++c;
+        return c;
+    }
+
+    void merge_from(const OoaSpatialMap& o) {
+        o.for_each([&](uint16_t b, uint64_t dn, uint64_t dsu, uint64_t dsu2) {
+            add_one(b, dn, dsu, dsu2);
+        });
+    }
+};
+
 struct OoaAcc {
     uint64_t n = 0, y4 = 0, e4 = 0, nd = 0, yy16 = 0, ye16 = 0, ee16 = 0, e2nd16 = 0;
     uint64_t sum_n = 0, sum_e = 0, n_chains = 0;
     uint64_t sum_qerr_fp = 0, n_qbases = 0, sk_bases = 0;
-    void add(const OoaAcc& o) noexcept {
+    OoaSpatialMap sblks;
+    void add(const OoaAcc& o) {
         n += o.n; y4 += o.y4; e4 += o.e4; nd += o.nd;
         yy16 += o.yy16; ye16 += o.ye16; ee16 += o.ee16; e2nd16 += o.e2nd16;
         sum_n += o.sum_n; sum_e += o.sum_e; n_chains += o.n_chains;
         sum_qerr_fp += o.sum_qerr_fp; n_qbases += o.n_qbases; sk_bases += o.sk_bases;
+        sblks.merge_from(o.sblks);
     }
 };
 
@@ -453,6 +544,7 @@ struct GSum {
     uint64_t raw_best = 0, raw_sp = 0, raw_st = 0, sk_bases = 0;
     uint64_t ooa_n = 0, ooa_y4 = 0, ooa_e4 = 0, ooa_nd = 0, ooa_yy16 = 0, ooa_ye16 = 0, ooa_ee16 = 0, ooa_e2nd16 = 0;
     uint64_t sum_n = 0, sum_e = 0, n_chains = 0, sum_qerr_fp = 0, n_qbases = 0;
+    OoaSpatialMap sblks;
     uint64_t dg_raw = 0;
 };
 
@@ -760,7 +852,8 @@ inline std::vector<uint8_t> resolve_amr_alleles(const std::vector<uint32_t>& ord
                     if (has_l && has_r) {
                         const int64_t da = pos_a[e + 1] - pos_a[s - 1];
                         const int64_t db = static_cast<int64_t>(sb[e + 1].pos) - static_cast<int64_t>(sb[s - 1].pos);
-                        bubble = (sense[s - 1] == sense[e + 1] && da != 0 && std::llabs(da - sense[s - 1] * db) <= 1);
+                        const int64_t bubble_q_tol = 1 + static_cast<int64_t>((1.0 - AMR_MIN_ANI) * static_cast<double>(std::llabs(db)));
+                        bubble = (sense[s - 1] == sense[e + 1] && da != 0 && std::llabs(da - sense[s - 1] * db) <= bubble_q_tol);
                         qa_lo = std::min(pos_a[s - 1], pos_a[e + 1]);
                         qa_hi = std::max(pos_a[s - 1], pos_a[e + 1]);
                         room = qa_hi - qa_lo;
@@ -1227,20 +1320,32 @@ struct DeferredPostEmSpool {
 
     bool write_acc(uint32_t mg, uint32_t g, const OoaAcc& a) {
         if (failed) return false;
-        if (acc_buf.size() + 160U > BUF_CAP) {
+        const size_t nz_sblk = a.sblks.count_nz();
+        const size_t need_bytes = 192U + nz_sblk * 36U;
+        if (acc_buf.size() > 0U && acc_buf.size() + need_bytes > BUF_CAP) {
             if (!flush_buf(acc_fd, "shacc", acc_buf, acc_off, acc_w_ev)) return false;
         }
         put_uvarint(acc_buf, mg);
         put_uvarint(acc_buf, g);
-        // Bitmask of non-zero OoaAcc fields for compact lossless encoding.
+        // Bitmask of non-zero OoaAcc fields (bit 14 flags non-empty sparse spatial block list).
         const uint64_t vals[14] = {
             a.n, a.y4, a.e4, a.nd, a.yy16, a.ye16, a.ee16, a.e2nd16,
             a.sum_n, a.sum_e, a.n_chains, a.sum_qerr_fp, a.n_qbases, a.sk_bases
         };
         uint16_t mask = 0;
         for (int i = 0; i < 14; ++i) if (vals[i] != 0ULL) mask |= static_cast<uint16_t>(1U << i);
+        if (nz_sblk > 0U) mask |= static_cast<uint16_t>(1U << 14);
         put_uvarint(acc_buf, mask);
         for (int i = 0; i < 14; ++i) if (vals[i] != 0ULL) put_uvarint(acc_buf, vals[i]);
+        if (nz_sblk > 0U) {
+            put_uvarint(acc_buf, static_cast<uint64_t>(nz_sblk));
+            a.sblks.for_each([&](uint16_t bk, uint64_t bn_v, uint64_t bsu, uint64_t bsu2) {
+                put_uvarint(acc_buf, static_cast<uint64_t>(bk));
+                put_uvarint(acc_buf, bn_v);
+                put_uvarint(acc_buf, bsu);
+                put_uvarint(acc_buf, bsu2);
+            });
+        }
         return true;
     }
 
@@ -1314,7 +1419,7 @@ struct DeferredPostEmSpool {
         buf.reserve(CHUNK + 256U);
         uint64_t fpos = 0ULL;
         while (fpos < acc_off || !buf.empty()) {
-            if (fpos < acc_off && buf.size() < 4096U) {
+            if (fpos < acc_off && buf.size() < 196608U) {
                 const size_t want = static_cast<size_t>(std::min<uint64_t>(CHUNK, acc_off - fpos));
                 const size_t old = buf.size();
                 buf.resize(old + want);
@@ -1326,7 +1431,7 @@ struct DeferredPostEmSpool {
                 fpos += static_cast<uint64_t>(want);
             }
             size_t pos = 0;
-            const size_t lim = (fpos < acc_off) ? (buf.size() > 256U ? buf.size() - 256U : 0U) : buf.size();
+            const size_t lim = (fpos < acc_off) ? (buf.size() > 163840U ? buf.size() - 163840U : 0U) : buf.size();
             while (pos < lim) {
                 uint64_t mg64 = 0, g64 = 0, mask = 0;
                 if (!get_uvarint(buf.data(), buf.size(), pos, mg64) ||
@@ -1347,7 +1452,27 @@ struct DeferredPostEmSpool {
                     }
                 }
                 OoaAcc a{vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7],
-                         vals[8], vals[9], vals[10], vals[11], vals[12], vals[13]};
+                         vals[8], vals[9], vals[10], vals[11], vals[12], vals[13], {}};
+                if ((mask & (1ULL << 14)) != 0ULL) {
+                    uint64_t nb64 = 0;
+                    if (!get_uvarint(buf.data(), buf.size(), pos, nb64) || nb64 > static_cast<uint64_t>(MAX_GENOME_BINS)) {
+                        err = "corrupt deferred sh_acc spatial block count";
+                        failed = true;
+                        return false;
+                    }
+                    for (uint64_t bi = 0ULL; bi < nb64; ++bi) {
+                        uint64_t bk = 0, bn_v = 0, bsu = 0, bsu2 = 0;
+                        if (!get_uvarint(buf.data(), buf.size(), pos, bk) ||
+                            !get_uvarint(buf.data(), buf.size(), pos, bn_v) ||
+                            !get_uvarint(buf.data(), buf.size(), pos, bsu) ||
+                            !get_uvarint(buf.data(), buf.size(), pos, bsu2)) {
+                            err = "corrupt deferred sh_acc spatial block entry";
+                            failed = true;
+                            return false;
+                        }
+                        a.sblks.add_one(static_cast<uint16_t>(bk), bn_v, bsu, bsu2);
+                    }
+                }
                 fn(static_cast<uint32_t>(mg64), static_cast<uint32_t>(g64), a);
             }
             if (pos > 0) {
@@ -1510,13 +1635,15 @@ struct KeySpool {
         return true;
     }
 
-    bool read_stripe_keys(size_t s, std::vector<uint64_t>& out, std::vector<uint8_t>& scratch, std::string& err) {
+    bool read_stripe_keys(size_t s, std::vector<uint64_t>& out, std::vector<uint8_t>& scratch, std::string& err,
+                          stream::PageEvictor* local_ev = nullptr) {
         out.clear();
         if (fd < 0 || s >= ext.size() || ext[s].empty()) return true;
+        stream::PageEvictor& ev_use = local_ev ? *local_ev : r_ev;
         for (const auto& e : ext[s]) {
             scratch.resize(e.bytes);
             if (!lit::pread_exact(fd, scratch.data(), e.bytes, e.off, &err)) return false;
-            (void)r_ev.evict(fd, e.off, e.bytes);
+            (void)ev_use.evict(fd, e.off, e.bytes);
             size_t pos = 0;
             uint64_t cnt = 0;
             if (!get_uvarint(scratch.data(), scratch.size(), pos, cnt)) {
@@ -1993,6 +2120,7 @@ struct ThreadScratch {
 
 struct AmrBridgeBin {
     uint32_t n_span = 0U;
+    uint64_t sig_mask = 0ULL;
     uint64_t sum_i_ext = 0ULL;
     uint64_t sum_d_ov = 0ULL;
     uint64_t sum_bin_bp = 0ULL;
@@ -2273,6 +2401,9 @@ inline int profile_reads(const ProfileConfig& cfg) {
     std::array<uint8_t, pdetail::ThreadScratch::MIC_HLL_M> tot_mic_hll{};
     std::vector<uint64_t> a_sum_n(na, 0), a_sum_e(na, 0), a_n_chains(na, 0);
     std::vector<uint64_t> a_decoy_hits(na, 0);
+    constexpr uint32_t AMR_DEDUP_SLOTS = 4096U;
+    constexpr uint32_t AMR_DEDUP_WORDS = AMR_DEDUP_SLOTS / 64U;
+    std::vector<std::unique_ptr<uint64_t[]>> a_dedup(na);
     std::vector<std::array<uint64_t, 4>> a_decoy_bins(na);
     for (auto& x : a_decoy_bins) x.fill(0ULL);
 
@@ -2486,6 +2617,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
 
 
     std::vector<uint64_t> g_ooa_y4(ng, 0), g_ooa_e4(ng, 0), g_ooa_nd(ng, 0), g_ooa_yy16(ng, 0), g_ooa_ye16(ng, 0), g_ooa_ee16(ng, 0), g_ooa_e2nd16(ng, 0);
+    std::vector<pdetail::OoaSpatialMap> g_ooa_sp4096(ng);
     std::vector<uint64_t> g_ooa_n(ng, 0);
     std::vector<std::pair<uint64_t, uint64_t>> single_ec_cnt(ng, {0ULL, 0ULL});
     pdetail::FlatU64PairMap pair_ec_map;
@@ -2998,6 +3130,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                     }
                     return tied ? UINT32_MAX : best_sp;
                 };
+                const bool is_conc = (!ts.tmp_targets.empty() && ts.tmp_targets[0].concordant);
                 const uint32_t sp1 = sole_top_sp(ts.cs1.chains);
                 if (sp1 != UINT32_MAX) {
                     const uint32_t sp2 = sole_top_sp(ts.cs2.chains);
@@ -3006,7 +3139,6 @@ inline int profile_reads(const ProfileConfig& cfg) {
                         if (ts.pe_sp_cnt.empty()) ts.pe_sp_cnt.assign(ns, 0ULL);
                         ts.pe_sp_cnt[sp1] += 1ULL;
                         ts.pe_sp_cnt[sp2] += 1ULL;
-                        const bool is_conc = (!ts.tmp_targets.empty() && ts.tmp_targets[0].concordant);
                         if (sp1 != sp2 && !is_conc) ts.pe_diff_sp += 1ULL;
                     }
                 }
@@ -3404,10 +3536,13 @@ inline int profile_reads(const ProfileConfig& cfg) {
                         if (h.ani_e4 > 0) {
                             uint64_t y4 = h.ani_y4, e4 = h.ani_e4, ndc = h.ani_nd;
                             pdetail::cap_ooa_evidence(y4, e4, ndc);
+                            const uint16_t sblk = static_cast<uint16_t>(std::min<uint32_t>(MAX_GENOME_BINS - 1U, static_cast<uint32_t>(mb)));
+                            const uint64_t u_bp = (y4 * 10000ULL + e4 / 2ULL) / e4;
                             gs.ooa_n += 1; gs.ooa_nd += ndc;
                             gs.ooa_y4 += y4; gs.ooa_e4 += e4;
                             gs.ooa_yy16 += y4 * y4; gs.ooa_ye16 += y4 * e4; gs.ooa_ee16 += e4 * e4;
                             gs.ooa_e2nd16 += pdetail::ooa_e2nd16_weight(e4, ndc, is_pe);
+                            gs.sblks.add_one(sblk, 1ULL, u_bp, u_bp * u_bp);
                         }
                         gs.sum_n += h.n_seeds;
                         gs.sum_e += h.n_eligible;
@@ -3431,15 +3566,18 @@ inline int profile_reads(const ProfileConfig& cfg) {
                         if (h.ani_e4 > 0) {
                             uint64_t y4 = h.ani_y4, e4 = h.ani_e4, ndc = h.ani_nd;
                             pdetail::cap_ooa_evidence(y4, e4, ndc);
+                            const uint16_t sblk = static_cast<uint16_t>(std::min<uint32_t>(MAX_GENOME_BINS - 1U, static_cast<uint32_t>(mb)));
+                            const uint64_t u_bp = (y4 * 10000ULL + e4 / 2ULL) / e4;
                             ma.n += 1; ma.y4 += y4; ma.e4 += e4; ma.nd += ndc;
                             ma.yy16 += y4 * y4; ma.ye16 += y4 * e4; ma.ee16 += e4 * e4;
                             ma.e2nd16 += pdetail::ooa_e2nd16_weight(e4, ndc, is_pe);
+                            ma.sblks.add_one(sblk, 1ULL, u_bp, u_bp * u_bp);
                         }
                         ma.sum_n += h.n_seeds;
                         ma.sum_e += h.n_eligible;
                         ma.n_chains += 1;
                         ma.sum_qerr_fp += fqfp;
-                        ma.n_qbases += fnq; ma.sk_bases += fb;
+                        ma.n_qbases += fnq; ma.sk_bases += sk_bp;
                         if (__atomic_load_n(&g_bin_full[g], __ATOMIC_RELAXED) == 0U) {
                             ts.bin_events_sh.push_back({{g, static_cast<uint32_t>(fsig64 & 0xFFFFFFFFULL), static_cast<uint16_t>(mb), 0U}, cur_grp_id});
                         }
@@ -3587,6 +3725,12 @@ inline int profile_reads(const ProfileConfig& cfg) {
 
     auto drain_amr_and_flush_scratch = [&]() {
         for (auto& ts : tscratch) {
+            for (auto& [g_sb, gs_sb] : ts.g_sums) {
+                if (!gs_sb.sblks.empty()) {
+                    g_ooa_sp4096[g_sb].merge_from(gs_sb.sblks);
+                    pdetail::OoaSpatialMap().swap(gs_sb.sblks);
+                }
+            }
             if (!ts.amr_t_ops.empty()) {
                 for (const auto& op : ts.amr_t_ops) {
                     const FragHit* ptr = ts.amr_t_hits.data() + op.off;
@@ -3613,6 +3757,10 @@ inline int profile_reads(const ProfileConfig& cfg) {
                             for (uint32_t b = m2_b0; b <= m2_b1; ++b) bm[b >> 6] |= (1ULL << (b & 63));
                         }
                         a_raw_best[a] += 1;
+                        {
+                            const uint32_t aslot = static_cast<uint32_t>(pdetail::sig_hash(h.ref_start_q, h.ref_span_q) & (AMR_DEDUP_SLOTS - 1U));
+                            pdetail::ensure_words(a_dedup[a], AMR_DEDUP_WORDS)[aslot >> 6] |= (1ULL << (aslot & 63U));
+                        }
                         const int32_t raw_sc = h.concordant ? (h.score - static_cast<int32_t>(K_MER)) : h.score;
                         uint64_t approx_bp = std::min<uint64_t>(idx.amr[a].gene_bp,
                             std::max<uint64_t>(static_cast<uint64_t>(h.ref_span_q),
@@ -3644,6 +3792,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                     const uint64_t rem_bp = static_cast<uint64_t>(ge.gap_bp) % n_gb;
                     for (uint32_t b = ge.b_lo; b <= bhi; ++b) {
                         br[b].n_span += 1U;
+                        br[b].sig_mask |= (1ULL << (pdetail::sig_hash(ge.i_ext, ge.d_ov ^ (static_cast<uint32_t>(ge.b_lo) << 16)) & 63ULL));
                         br[b].sum_i_ext += static_cast<uint64_t>(ge.i_ext);
                         br[b].sum_d_ov += static_cast<uint64_t>(ge.d_ov);
                         br[b].sum_bin_bp += base_bp + ((static_cast<uint64_t>(b - ge.b_lo) < rem_bp) ? 1ULL : 0ULL);
@@ -4663,6 +4812,350 @@ inline int profile_reads(const ProfileConfig& cfg) {
         {
             std::string serr;
             const uint64_t ov_end = has_rm_stream ? rev_mask_offset(idx.hdr) : stream_sess.archive.tail_start;
+            const bool use_par_p2 = (nworkers >= 2 && total_key_pushes > 0ULL &&
+                                     idx.hdr.n_keys >= 65536ULL && n_stripes >= 2U &&
+                                     (main_prefix_size % static_cast<uint64_t>(n_stripes)) == 0ULL);
+            if (use_par_p2) {
+                // Parallel ReadOnce Pass 2:
+                // 1) Read prefix directory sequentially once (~32 MB temp RAM, freed before Pass 3).
+                // 2) Partition stripes into P disjoint prefix-aligned groups, pre-fetch straddling 1 MiB edge chunks once,
+                //    and scan key_suf + val + rev_mask in parallel with independent thread-local ReadOnce slices.
+                // 3) Pre-fetch overflow group-boundary 1 MiB edge chunks once and stream overflow slices in parallel.
+                // 4) Concatenate hits in strict order 0..P-1 (100% bit-exact to sequential Pass 2 and mmap).
+                std::vector<uint64_t> tmp_prefix(static_cast<size_t>(main_prefix_size) + 1U, 0ULL);
+                {
+                    stream::RollingRankDirectory rdir;
+                    if (!rdir.init(stream_sess.archive, stream_sess.acc, 4ULL, serr)) {
+                        stream_sess.close(); cleanup_opt();
+                        std::cerr << "error: " << serr << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                    uint64_t lo_p = 0ULL, hi_p = 0ULL;
+                    for (uint64_t pre = 0ULL; pre < main_prefix_size; ++pre) {
+                        if (!rdir.interval(pre, lo_p, hi_p, serr)) {
+                            stream_sess.close(); cleanup_opt();
+                            std::cerr << "error: " << serr << "\n";
+                            return lit::EXIT_INPUT_ERR;
+                        }
+                        tmp_prefix[static_cast<size_t>(pre) + 1U] = hi_p;
+                    }
+                    if (!rdir.finish(serr)) {
+                        stream_sess.close(); cleanup_opt();
+                        std::cerr << "error: " << serr << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                }
+
+                const uint32_t P = std::min<uint32_t>(static_cast<uint32_t>(nworkers), std::min<uint32_t>(8U, n_stripes));
+                const uint64_t pre_per_stripe = main_prefix_size / static_cast<uint64_t>(n_stripes);
+                std::vector<uint32_t> s_lo(P + 1U, 0U);
+                std::vector<uint64_t> k_cut(P + 1U, 0ULL);
+                std::vector<uint64_t> rm_byte_cut(P + 1U, ov_end);
+                for (uint32_t p = 0; p <= P; ++p) {
+                    s_lo[p] = static_cast<uint32_t>((static_cast<uint64_t>(p) * n_stripes) / P);
+                    const uint64_t pre_c = static_cast<uint64_t>(s_lo[p]) * pre_per_stripe;
+                    k_cut[p] = tmp_prefix[static_cast<size_t>(pre_c)];
+                    if (has_rm_stream) {
+                        if (p == P) rm_byte_cut[p] = stream_sess.archive.tail_start;
+                        else rm_byte_cut[p] = std::min<uint64_t>(stream_sess.archive.tail_start, ov_end + 8ULL * (k_cut[p] >> 6));
+                    }
+                }
+
+                std::vector<uint64_t> cuts_a;
+                cuts_a.reserve(static_cast<size_t>(P) * 4U);
+                for (uint32_t p = 1U; p < P; ++p) {
+                    cuts_a.push_back(idx.hdr.off_key_suf + 4ULL * k_cut[p]);
+                    cuts_a.push_back(idx.hdr.off_val + 8ULL * k_cut[p]);
+                    if (has_rm_stream) {
+                        cuts_a.push_back(rm_byte_cut[p]);
+                        if ((k_cut[p] & 63ULL) != 0ULL && rm_byte_cut[p] + 8ULL <= stream_sess.archive.tail_start) {
+                            cuts_a.push_back(rm_byte_cut[p] + 4ULL);
+                        }
+                    }
+                }
+                if (!stream_sess.acc.add_edge_cuts(cuts_a, serr)) {
+                    stream_sess.close(); cleanup_opt();
+                    std::cerr << "error: " << serr << "\n";
+                    return lit::EXIT_INPUT_ERR;
+                }
+                std::vector<uint64_t> rm_boundary_word(P, 0ULL);
+                std::vector<uint8_t> rm_has_boundary(P, 0U);
+                if (has_rm_stream) {
+                    const auto& el = stream_sess.acc.edge_list();
+                    for (uint32_t p = 1U; p < P; ++p) {
+                        if ((k_cut[p] & 63ULL) != 0ULL && rm_byte_cut[p] + 8ULL <= stream_sess.archive.tail_start) {
+                            const uint64_t boff = rm_byte_cut[p];
+                            auto it = std::upper_bound(el.begin(), el.end(), boff,
+                                [](uint64_t off, const stream::ReadOnceAccounting::SharedEdge& e) noexcept { return off < e.offset; });
+                            if (it == el.begin()) {
+                                stream_sess.close(); cleanup_opt();
+                                std::cerr << "error: missing rev_mask boundary edge chunk\n";
+                                return lit::EXIT_INPUT_ERR;
+                            }
+                            --it;
+                            const uint64_t rel = boff - it->offset;
+                            if (rel + 8ULL > it->data.size()) {
+                                stream_sess.close(); cleanup_opt();
+                                std::cerr << "error: truncated rev_mask boundary edge chunk\n";
+                                return lit::EXIT_INPUT_ERR;
+                            }
+                            uint64_t bw = 0ULL;
+                            std::memcpy(&bw, it->data.data() + rel, 8U);
+                            rm_boundary_word[p - 1U] = bw;
+                            rm_has_boundary[p - 1U] = 1U;
+                        }
+                    }
+                }
+
+                proj_prefix.assign(main_prefix_size + 1ULL, 0ULL);
+                struct OvReq {
+                    size_t loc_val_idx = 0;
+                    uint64_t orig_off = 0;
+                    uint32_t cnt = 0;
+                };
+                struct GroupOut {
+                    std::vector<uint32_t> suf;
+                    std::vector<uint64_t> val;
+                    std::vector<uint8_t> rm_bits;
+                    std::vector<OvReq> ov_reqs;
+                    std::vector<uint64_t> ov_data;
+                    uint64_t ov_first = UINT64_MAX;
+                    uint64_t ov_last = 0ULL;
+                    uint64_t proj_bytes = 0ULL;
+                    stream::ReadOnceAccounting acc_a;
+                    stream::ReadOnceAccounting acc_b;
+                    std::string err;
+                    bool ok = true;
+                };
+                std::vector<GroupOut> grp(P);
+                const uint64_t wu_par = 1ULL;
+                const uint64_t stripe_n_est = std::max<uint64_t>(1ULL, idx.hdr.n_keys / std::max<uint32_t>(1U, n_stripes));
+
+                #ifdef _OPENMP
+                #pragma omp parallel num_threads(P)
+                #endif
+                {
+                    #ifdef _OPENMP
+                    #pragma omp for schedule(static)
+                    #endif
+                    for (uint32_t p = 0; p < P; ++p) {
+                        auto& g = grp[p];
+                        g.acc_a.init_slice(stream_sess.acc);
+                        stream::StreamCursor suf_cur, val_cur, rm_cur;
+                        const uint64_t kb = k_cut[p], ke = k_cut[p + 1U];
+                        if (!suf_cur.init(stream_sess.archive, g.acc_a,
+                                          idx.hdr.off_key_suf + 4ULL * kb, idx.hdr.off_key_suf + 4ULL * ke, wu_par, g.err) ||
+                            !val_cur.init(stream_sess.archive, g.acc_a,
+                                          idx.hdr.off_val + 8ULL * kb, idx.hdr.off_val + 8ULL * ke, wu_par, g.err) ||
+                            (has_rm_stream && !rm_cur.init(stream_sess.archive, g.acc_a,
+                                                           rm_byte_cut[p], rm_byte_cut[p + 1U], 1ULL, g.err))) {
+                            g.ok = false;
+                            continue;
+                        }
+                        stream::FingerSearch fsearch;
+                        fsearch.init(ke - kb, std::max<uint64_t>(1ULL, total_key_pushes / P));
+                        std::vector<uint64_t> keys, rtmp;
+                        std::vector<uint8_t> dscr;
+                        stream::PageEvictor loc_sp_ev;
+                        const uint64_t rm_base_word = (rm_byte_cut[p] - ov_end) / 8ULL;
+                        uint64_t multi_end_loc = 0ULL;
+
+                        for (uint32_t s = s_lo[p]; s < s_lo[p + 1U] && g.ok; ++s) {
+                            if (q_spilled) {
+                                if (!key_spool.read_stripe_keys(s, keys, dscr, g.err, &loc_sp_ev)) {
+                                    g.ok = false; break;
+                                }
+                            } else {
+                                keys.swap(stripe_keys[s]);
+                                std::vector<uint64_t>().swap(stripe_keys[s]);
+                            }
+                            if (keys.empty()) continue;
+                            pdetail::radix_sort_u64(keys, rtmp);
+                            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+                            fsearch.set_density(stripe_n_est, static_cast<uint64_t>(keys.size()));
+                            for (uint64_t k54 : keys) {
+                                if (k54 >= main_key_limit) {
+                                    g.err = "query key exceeds main key domain";
+                                    g.ok = false; break;
+                                }
+                                const uint32_t pre = static_cast<uint32_t>(k54 >> 32);
+                                const uint32_t suf = static_cast<uint32_t>(k54 & 0xFFFFFFFFULL);
+                                const uint64_t b_lo = tmp_prefix[pre] - kb;
+                                const uint64_t b_hi = tmp_prefix[static_cast<size_t>(pre) + 1U] - kb;
+                                bool found = false;
+                                if (b_lo < b_hi) {
+                                    if (!fsearch.locate(suf, b_lo, b_hi, suf_cur, found, g.err)) {
+                                        g.ok = false; break;
+                                    }
+                                }
+                                if (found) {
+                                    const uint64_t rel_idx = fsearch.lo++;
+                                    const uint64_t key_idx = kb + rel_idx;
+                                    uint64_t word = 0ULL;
+                                    if (!val_cur.get<uint64_t>(rel_idx, word, g.err)) {
+                                        g.ok = false; break;
+                                    }
+                                    if (has_rm_stream) {
+                                        uint64_t rm_word = 0ULL;
+                                        const uint64_t w_abs = key_idx >> 6;
+                                        const uint64_t rm_end_word = (rm_byte_cut[p + 1U] - ov_end) / 8ULL;
+                                        if (w_abs == rm_end_word && rm_has_boundary[p] != 0U) {
+                                            rm_word = rm_boundary_word[p];
+                                        } else if (!rm_cur.get<uint64_t>(w_abs - rm_base_word, rm_word, g.err)) {
+                                            g.ok = false; break;
+                                        }
+                                        g.rm_bits.push_back(static_cast<uint8_t>((rm_word >> (key_idx & 63ULL)) & 1ULL));
+                                    }
+                                    proj_prefix[static_cast<size_t>(pre) + 1U] += 1ULL;
+                                    g.suf.push_back(suf);
+                                    uint32_t cnt = 1U;
+                                    if ((word & MULTI_BIT) == 0ULL) {
+                                        g.val.push_back(word);
+                                    } else {
+                                        uint64_t off = 0ULL;
+                                        decode_overflow_hdr(idx.hdr.format_version, word, off, cnt);
+                                        if (cnt < 2U || cnt > MAX_TOTAL_POSTINGS ||
+                                            off < multi_end_loc || off > idx.hdr.n_overflow ||
+                                            static_cast<uint64_t>(cnt) > idx.hdr.n_overflow - off) {
+                                            g.err = "corrupt overflow list offset in streamed index";
+                                            g.ok = false; break;
+                                        }
+                                        if (g.ov_first == UINT64_MAX) g.ov_first = off;
+                                        g.ov_last = off + cnt;
+                                        multi_end_loc = off + cnt;
+                                        g.ov_reqs.push_back({g.val.size(), off, cnt});
+                                        g.val.push_back(0ULL);
+                                    }
+                                    g.proj_bytes += 4ULL + static_cast<uint64_t>(cnt) * 8ULL;
+                                }
+                            }
+                            keys.clear();
+                        }
+                        if (g.ok) {
+                            if (!suf_cur.drain(g.err) || !val_cur.drain(g.err) ||
+                                (has_rm_stream && !rm_cur.drain(g.err))) {
+                                g.ok = false;
+                            }
+                        }
+                    }
+                }
+                std::vector<uint64_t>().swap(tmp_prefix);
+
+                for (uint32_t p = 0; p < P; ++p) {
+                    if (!grp[p].ok) {
+                        stream_sess.close(); cleanup_opt();
+                        std::cerr << "error: " << grp[p].err << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                    stream_sess.acc.merge_slice(grp[p].acc_a);
+                }
+
+                // Partition overflow [off_overflow, ov_end) monotonically across the P groups and read in parallel.
+                std::vector<uint64_t> ov_byte_cut(P + 1U, idx.hdr.off_overflow);
+                ov_byte_cut[0] = idx.hdr.off_overflow;
+                ov_byte_cut[P] = ov_end;
+                uint64_t prev_ov_end = 0ULL;
+                for (uint32_t p = 0; p < P; ++p) {
+                    if (grp[p].ov_first != UINT64_MAX) {
+                        if (grp[p].ov_first < prev_ov_end) {
+                            stream_sess.close(); cleanup_opt();
+                            std::cerr << "error: nonmonotone overflow offset across stripes\n";
+                            return lit::EXIT_INPUT_ERR;
+                        }
+                        if (p > 0U) ov_byte_cut[p] = idx.hdr.off_overflow + 8ULL * grp[p].ov_first;
+                        prev_ov_end = grp[p].ov_last;
+                    } else if (p > 0U) {
+                        ov_byte_cut[p] = idx.hdr.off_overflow + 8ULL * prev_ov_end;
+                    }
+                }
+                std::vector<uint64_t> cuts_b;
+                cuts_b.reserve(P);
+                for (uint32_t p = 1U; p < P; ++p) cuts_b.push_back(ov_byte_cut[p]);
+                if (!stream_sess.acc.add_edge_cuts(cuts_b, serr)) {
+                    stream_sess.close(); cleanup_opt();
+                    std::cerr << "error: " << serr << "\n";
+                    return lit::EXIT_INPUT_ERR;
+                }
+
+                #ifdef _OPENMP
+                #pragma omp parallel for num_threads(P) schedule(static)
+                #endif
+                for (uint32_t p = 0; p < P; ++p) {
+                    auto& g = grp[p];
+                    g.acc_b.init_slice(stream_sess.acc);
+                    stream::StreamCursor ov_cur;
+                    if (!ov_cur.init(stream_sess.archive, g.acc_b, ov_byte_cut[p], ov_byte_cut[p + 1U], wu_par, g.err)) {
+                        g.ok = false; continue;
+                    }
+                    const uint64_t ov_base_idx = (ov_byte_cut[p] - idx.hdr.off_overflow) / 8ULL;
+                    size_t tot_ov_p = 0U;
+                    for (const auto& rq : g.ov_reqs) tot_ov_p += rq.cnt;
+                    g.ov_data.resize(tot_ov_p);
+                    size_t wpos = 0U;
+                    for (const auto& rq : g.ov_reqs) {
+                        for (uint32_t c = 0; c < rq.cnt; ++c) {
+                            if (!ov_cur.get<uint64_t>((rq.orig_off - ov_base_idx) + c, g.ov_data[wpos++], g.err)) {
+                                g.ok = false; break;
+                            }
+                        }
+                        if (!g.ok) break;
+                    }
+                    if (g.ok && !ov_cur.drain(g.err)) g.ok = false;
+                }
+
+                size_t tot_suf = 0U, tot_ov = 0U;
+                for (uint32_t p = 0; p < P; ++p) {
+                    if (!grp[p].ok) {
+                        stream_sess.close(); cleanup_opt();
+                        std::cerr << "error: " << grp[p].err << "\n";
+                        return lit::EXIT_INPUT_ERR;
+                    }
+                    stream_sess.acc.merge_slice(grp[p].acc_b);
+                    tot_suf += grp[p].suf.size();
+                    tot_ov += grp[p].ov_data.size();
+                    stat_projected_bytes += grp[p].proj_bytes;
+                }
+
+                proj_key_suf.reserve(tot_suf);
+                proj_val.reserve(tot_suf);
+                proj_ov.reserve(tot_ov);
+                if (has_rm_stream) proj_rev_mask.assign((tot_suf + 63U) >> 6, 0ULL);
+                for (uint32_t p = 0; p < P; ++p) {
+                    auto& g = grp[p];
+                    const uint64_t key_base = static_cast<uint64_t>(proj_key_suf.size());
+                    const uint64_t ov_base = static_cast<uint64_t>(proj_ov.size());
+                    uint64_t loc_ov_cur = ov_base;
+                    for (const auto& rq : g.ov_reqs) {
+                        g.val[rq.loc_val_idx] = (idx.hdr.format_version >= 3U)
+                            ? pack_overflow_v3(loc_ov_cur, rq.cnt)
+                            : pack_overflow_v2(loc_ov_cur, rq.cnt);
+                        loc_ov_cur += rq.cnt;
+                    }
+                    proj_key_suf.insert(proj_key_suf.end(), g.suf.begin(), g.suf.end());
+                    proj_val.insert(proj_val.end(), g.val.begin(), g.val.end());
+                    proj_ov.insert(proj_ov.end(), g.ov_data.begin(), g.ov_data.end());
+                    if (has_rm_stream) {
+                        for (size_t i = 0; i < g.rm_bits.size(); ++i) {
+                            if (g.rm_bits[i]) {
+                                const uint64_t gi = key_base + i;
+                                proj_rev_mask[static_cast<size_t>(gi >> 6)] |= (1ULL << (gi & 63ULL));
+                            }
+                        }
+                    }
+                    std::vector<uint32_t>().swap(g.suf);
+                    std::vector<uint64_t>().swap(g.val);
+                    std::vector<uint8_t>().swap(g.rm_bits);
+                    std::vector<OvReq>().swap(g.ov_reqs);
+                    std::vector<uint64_t>().swap(g.ov_data);
+                }
+
+                if (!stream_sess.acc.finish(serr)) {
+                    stream_sess.close(); cleanup_opt();
+                    std::cerr << "error: " << serr << "\n";
+                    return lit::EXIT_INPUT_ERR;
+                }
+                stream_sess.close();
+            } else {
             stream::RollingRankDirectory rdir;
             stream::StreamCursor suf_cur, val_cur, ov_cur, rm_cur;
             if (!rdir.init(stream_sess.archive, stream_sess.acc, 1ULL, serr) ||
@@ -4854,6 +5347,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 return lit::EXIT_INPUT_ERR;
             }
             stream_sess.close();
+            }
         }
         stat_spill_bytes = key_spool.total_bytes() + fifo_spool.total_bytes();
         stat_projected_bytes += static_cast<uint64_t>(proj_rev_mask.size()) * sizeof(uint64_t);
@@ -5238,6 +5732,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             g_ooa_ye16[g] += gs.ooa_ye16;
             g_ooa_ee16[g] += gs.ooa_ee16;
             g_ooa_e2nd16[g] += gs.ooa_e2nd16;
+            if (!gs.sblks.empty()) g_ooa_sp4096[g].merge_from(gs.sblks);
             g_sum_n[g] += gs.sum_n;
             g_sum_e[g] += gs.sum_e;
             g_n_chains[g] += gs.n_chains;
@@ -5403,6 +5898,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             if (idx.genomes[g].species_idx != win) continue;
             g_ooa_n[g] += ma.n; g_ooa_y4[g] += ma.y4; g_ooa_e4[g] += ma.e4; g_ooa_nd[g] += ma.nd;
             g_ooa_yy16[g] += ma.yy16; g_ooa_ye16[g] += ma.ye16; g_ooa_ee16[g] += ma.ee16; g_ooa_e2nd16[g] += ma.e2nd16;
+            if (!ma.sblks.empty()) g_ooa_sp4096[g].merge_from(ma.sblks);
             g_sum_n[g] += ma.sum_n; g_sum_e[g] += ma.sum_e; g_n_chains[g] += ma.n_chains;
             g_sum_qerr_fp[g] += ma.sum_qerr_fp; g_n_qbases[g] += ma.n_qbases; g_sk_bases[g] += ma.sk_bases;
         }
@@ -5437,6 +5933,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 if (win == UINT32_MAX || idx.genomes[g].species_idx != win) return;
                 g_ooa_n[g] += ma.n; g_ooa_y4[g] += ma.y4; g_ooa_e4[g] += ma.e4; g_ooa_nd[g] += ma.nd;
                 g_ooa_yy16[g] += ma.yy16; g_ooa_ye16[g] += ma.ye16; g_ooa_ee16[g] += ma.ee16; g_ooa_e2nd16[g] += ma.e2nd16;
+                if (!ma.sblks.empty()) g_ooa_sp4096[g].merge_from(ma.sblks);
                 g_sum_n[g] += ma.sum_n; g_sum_e[g] += ma.sum_e; g_n_chains[g] += ma.n_chains;
                 g_sum_qerr_fp[g] += ma.sum_qerr_fp; g_n_qbases[g] += ma.n_qbases; g_sk_bases[g] += ma.sk_bases;
             })) {
@@ -5557,10 +6054,8 @@ inline int profile_reads(const ProfileConfig& cfg) {
             const double se_p_wilson = 0.5 * (p_obs_hi - p_obs_lo) / z_null;
             const double var_p = std::max(var_p_raw, se_p_wilson * se_p_wilson);
             const double dtheta_dp = 1.0 / (kd * std::max(1e-9, 1.0 - host_p0) * p_true);
-            // Include diploid human-vs-reference biological diversity floor (~0.001 per base vs GRCh38+CHM13).
-            // var_p already incorporates O(1/N) Cochran sandwich overdispersion (var_sand) and Wilson width.
-            constexpr double SIGMA_HOST_BIO = 0.001;
-            var_theta_host = dtheta_dp * dtheta_dp * var_p + SIGMA_HOST_BIO * SIGMA_HOST_BIO;
+            // Pure O(1/N) Cochran sandwich + Wilson delta-method variance (combine_eps handles inter-arm donor SNPs via Cochran-Birge Q).
+            var_theta_host = dtheta_dp * dtheta_dp * var_p;
             has_eps_host = std::isfinite(theta_host) && std::isfinite(var_theta_host) && var_theta_host > 0.0;
             if (has_eps_host) host_dlogp = host_dlogp_cand;
         }
@@ -5913,11 +6408,34 @@ inline int profile_reads(const ProfileConfig& cfg) {
             se_th_hi_g = 0.005;
         }
         g_eps[g] = eps_g;
-        const uint32_t n_bins_tot = (idx.genomes[g].n_bins_total > 0U)
-            ? idx.genomes[g].n_bins_total
-            : idx.genomes[g].n_bins_indexable;
+        double d_bio_ex = 0.0;
+        if (g_ooa_raw[g].d_bio < 0.0) {
+            double d_rem = g_ooa_raw[g].d_bio;
+            if (!g_ooa_sp4096[g].empty()) {
+                const double raw_g_d = static_cast<double>(std::max<uint64_t>(1ULL, g_raw_best[g]));
+                const double uniq_g_d = std::max(1.0, g_uniq_best[g]);
+                const double dup_g_d = std::max(1.0, raw_g_d / uniq_g_d);
+                // Unpack sparse or dense bins into exact physical 0..MAX_GENOME_BINS-1 coordinates so
+                // OoaSpatialMap::SMALL_CAP is strictly representation-invariant (pure storage tier).
+                uint64_t dn64[MAX_GENOME_BINS]{};
+                uint64_t dsu64[MAX_GENOME_BINS]{};
+                uint64_t dsu264[MAX_GENOME_BINS]{};
+                g_ooa_sp4096[g].for_each([&](uint16_t bk, uint64_t bn_v, uint64_t bsu, uint64_t bsu2) {
+                    if (bk < MAX_GENOME_BINS) {
+                        dn64[bk] = bn_v;
+                        dsu64[bk] = bsu;
+                        dsu264[bk] = bsu2;
+                    }
+                });
+                const double d_spat = spatial_ooa_jensen_dlogp(dn64, dsu64, dsu264, MAX_GENOME_BINS, dup_g_d, z_jensen);
+                // Law of total variance: spatial between-locus variance cannot exceed residual OOA biological variance.
+                d_rem = std::max(d_rem, d_spat);
+            }
+            d_bio_ex = std::min(0.0, d_rem);
+        }
+        { pdetail::OoaSpatialMap().swap(g_ooa_sp4096[g]); }
         AniDual ad = finalize_ani_dual(g_ooa_raw[g], g_jack[g], eps_g, se_th_lo_g, se_th_hi_g, z_rank,
-                                       g_obs_bins_best[g], n_bins_tot);
+                                       g_obs_bins_best[g], idx.genomes[g].n_bins_indexable, d_bio_ex);
         g_ani[g].ani = ad.ani; g_ani[g].se = ad.se;
         g_ani_ooa[g] = ad.ani_ooa; g_ani_ooa_lo[g] = ad.ani_ooa_lo; g_ani_lo_call[g] = ad.ani_lo_call; g_ani_hi_call[g] = ad.ani_hi_call;
         g_ani_jack[g] = ad.ani_jack; g_se_jack[g] = ad.se_jack;
@@ -5935,7 +6453,6 @@ inline int profile_reads(const ProfileConfig& cfg) {
     std::vector<std::unique_ptr<uint32_t[]>>().swap(g_raw_sk);
     std::vector<std::unique_ptr<uint8_t[]>>().swap(g_sk_blk);
 
-    const double span_alpha = alpha_fdr / static_cast<double>(std::max<uint32_t>(1U, ns));
     std::vector<double> g_occ_glrt(ng, 0.0);
     std::vector<double> g_psi_spu(ng, 0.0);
     std::vector<double> g_psi_best(ng, 0.0);
@@ -6017,7 +6534,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                                           idx.genomes[g].n_bins_indexable, idx.genomes[g].n_bins_total, psi_g);
                 g_psi_spu[g] = psi_g;
                 g_occ_glrt[g] = gl;
-                if (0.5 * std::erfc(std::sqrt(gl)) < span_alpha) { need_em[g] = 1U; any_need_em = true; }
+                if (gl > 0.0) { need_em[g] = 1U; any_need_em = true; }
             } else if (spu_bin_below_unif(g)) {
                 (void)extract_bin_hist(spu_bin_events.data() + i, j - i, nz_bins, nz_cnts);
                 g_psi_spu[g] = circular_half_within_dispersion(nz_bins.data(), nz_cnts.data(),
@@ -6078,7 +6595,8 @@ inline int profile_reads(const ProfileConfig& cfg) {
     // Compute mosaicism-aware cross-mapping bleed rate from more-abundant siblings via ECs.
     // Dominant divergence combines read-level OOA divergence with empirical-Bayes nonnegative garrote
     // shrinkage of whole-genome containment divergence (capturing inter-strain mosaicism
-    // without letting noisy low-depth sketches inflate bleed), weighted by exp(-0.25 * qd_dom).
+    // without letting noisy low-depth sketches inflate bleed), weighted by exp(-0.25 * mid_qd).
+
     std::vector<double> sp_bleed_mu(ns, 0.0);
     std::vector<double> g_bleed_mu(ng, 0.0);
     std::array<double, MAX_QDLL + 1> qd_wt;
@@ -6096,7 +6614,9 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
         return std::max(d_ooa, d_jk);
     };
+    constexpr double HALF_KM1 = 0.5 * static_cast<double>(K_MER - 1);
     std::vector<uint8_t> seen_sp_qd;
+    std::vector<uint32_t> sp_seen_idx(ns, UINT32_MAX);
     for_each_ec([&](const uint32_t* mem, size_t mlen, uint64_t count, uint64_t) {
         if (mlen <= 1) return;
         uint32_t dom_g = mem[0] >> 8;
@@ -6110,7 +6630,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
         if (dom_gr <= 0.0) return;
         uint32_t dom_sp = idx.genomes[dom_g].species_idx;
-        const double eps_bleed_g = g_eps[dom_g] / (1.0 + 0.5 * static_cast<double>(K_MER - 1) * g_eps[dom_g]);
+        const double eps_bleed_g = g_eps[dom_g] / (1.0 + HALF_KM1 * g_eps[dom_g]);
         const double base_rate_g = std::clamp(eps_bleed_g + dom_div(dom_g), 0.0, MAX_DNA_ERR_RATE);
         double cnt = static_cast<double>(count);
         for (size_t u = 0; u < mlen; ++u) {
@@ -6130,17 +6650,16 @@ inline int profile_reads(const ProfileConfig& cfg) {
             uint8_t qd = static_cast<uint8_t>(mem[u] & 0xFFU);
             uint32_t g = mem[u] >> 8;
             uint32_t sp = idx.genomes[g].species_idx;
-            size_t si = seen_sp_buf.size();
-            for (size_t k = 0; k < seen_sp_buf.size(); ++k) {
-                if (seen_sp_buf[k] == sp) { si = k; break; }
-            }
-            if (si == seen_sp_buf.size()) {
+            const uint32_t si = sp_seen_idx[sp];
+            if (si == UINT32_MAX) {
+                sp_seen_idx[sp] = static_cast<uint32_t>(seen_sp_buf.size());
                 seen_sp_buf.push_back(sp);
                 seen_sp_qd.push_back(qd);
             } else if (qd < seen_sp_qd[si]) {
                 seen_sp_qd[si] = qd;
             }
         }
+        for (uint32_t sp_clr : seen_sp_buf) sp_seen_idx[sp_clr] = UINT32_MAX;
         for (size_t k = 0; k < seen_sp_buf.size(); ++k) {
             uint32_t sp = seen_sp_buf[k];
             const double ws = sp_em_reads[sp] * qd_wt[std::min<size_t>(MAX_QDLL, seen_sp_qd[k])];
@@ -6153,13 +6672,13 @@ inline int profile_reads(const ProfileConfig& cfg) {
         uint32_t dbg_id = sp_best_g[best_dom_sp];
         double dom_sp_eps = (dbg_id != UINT32_MAX) ? g_eps[dbg_id] : eps_hat;
         double dom_sp_div = (dbg_id != UINT32_MAX) ? dom_div(dbg_id) : dom_div(dom_g);
-        const double eps_bleed_sp = dom_sp_eps / (1.0 + 0.5 * static_cast<double>(K_MER - 1) * dom_sp_eps);
-        const double base_rate_sp = std::clamp(eps_bleed_sp + dom_sp_div, 0.0, MAX_DNA_ERR_RATE);
+        const double eps_bleed_sp = dom_sp_eps / (1.0 + HALF_KM1 * dom_sp_eps);
+        const double rate_sp_rec = std::clamp(eps_bleed_sp + dom_sp_div, 0.0, MAX_DNA_ERR_RATE);
         for (size_t k = 0; k < seen_sp_buf.size(); ++k) {
             const uint32_t sp = seen_sp_buf[k];
             if (sp != best_dom_sp && sp_em_reads[best_dom_sp] > sp_em_reads[sp]) {
                 const uint32_t mid_sqd = (static_cast<uint32_t>(best_dom_sqd) + static_cast<uint32_t>(seen_sp_qd[k])) / 2U;
-                sp_bleed_mu[sp] += cnt * base_rate_sp * qd_wt[std::min<size_t>(MAX_QDLL, mid_sqd)];
+                sp_bleed_mu[sp] += cnt * rate_sp_rec * qd_wt[std::min<size_t>(MAX_QDLL, mid_sqd)];
             }
         }
     });
@@ -6243,18 +6762,19 @@ inline int profile_reads(const ProfileConfig& cfg) {
     {
         constexpr double HLL_M = static_cast<double>(pdetail::ThreadScratch::MIC_HLL_M);
         constexpr double HLL_ALPHA = 0.7213 / (1.0 + 1.079 / HLL_M);
-        double inv_sum = 0.0;
-        uint32_t zeros = 0U;
-        for (uint8_t r : tot_mic_hll) {
-            inv_sum += std::ldexp(1.0, -static_cast<int>(r));
-            if (r == 0U) ++zeros;
-        }
-        const double e_raw = HLL_ALPHA * HLL_M * HLL_M / inv_sum;
-        if (e_raw <= 2.5 * HLL_M && zeros > 0U) {
-            tot_mic_em_xtalk = HLL_M * std::log(HLL_M / static_cast<double>(zeros));
-        } else {
-            tot_mic_em_xtalk = e_raw;
-        }
+        auto eval_hll14 = [&](const std::array<uint8_t, pdetail::ThreadScratch::MIC_HLL_M>& regs) noexcept -> double {
+            double inv_sum = 0.0;
+            uint32_t zeros = 0U;
+            for (uint8_t r : regs) {
+                inv_sum += std::ldexp(1.0, -static_cast<int>(r));
+                if (r == 0U) ++zeros;
+            }
+            const double e_raw = HLL_ALPHA * HLL_M * HLL_M / inv_sum;
+            return (e_raw <= 2.5 * HLL_M && zeros > 0U)
+                ? (HLL_M * std::log(HLL_M / static_cast<double>(zeros)))
+                : e_raw;
+        };
+        tot_mic_em_xtalk = eval_hll14(tot_mic_hll);
     }
     const double mu_xtalk = RHO_XTALK * tot_mic_em_xtalk;
     for (uint32_t sp = 0; sp < ns; ++sp) {
@@ -6289,6 +6809,17 @@ inline int profile_reads(const ProfileConfig& cfg) {
         double f_cons = std::pow(std::clamp(g_ani_ooa[bg], 0.5, 1.0), static_cast<double>(K_MER));
         uint32_t eff_b = static_cast<uint32_t>(std::llround(static_cast<double>(tot_b) * f_cons));
         eff_b = std::clamp(eff_b, std::min<uint32_t>(tot_b, 32U), tot_b);
+        static constexpr uint64_t ZERO_BINS[BIN_WORDS] = {0ULL};
+        const uint64_t* bm_occ = use_spu
+            ? (g_bins_sp_uniq[bg] ? g_bins_sp_uniq[bg].get() : ZERO_BINS)
+            : (g_bins_best[bg] ? g_bins_best[bg].get() : ZERO_BINS);
+        const uint64_t* bm_nr = g_bins_nonrep[bg] ? g_bins_nonrep[bg].get() : ZERO_BINS;
+        uint32_t obs_b_nr = g_bins_nonrep[bg] ? popcount_words(bm_nr, BIN_WORDS) : 0U;
+        const uint64_t* bm_out = g_bins_out_touch[bg] ? g_bins_out_touch[bg].get() : ZERO_BINS;
+        uint32_t obs_b_clean = 0U;
+        for (size_t w = 0; w < BIN_WORDS; ++w) {
+            obs_b_clean += static_cast<uint32_t>(std::popcount(bm_occ[w] & ~bm_out[w]));
+        }
         double obs_b_occ_d = static_cast<double>(obs_b);
         double u_occ_eff = u_for_occ;
         if (use_spu && g_obs_bins_best[bg] > obs_b && g_raw_best[bg] > 0ULL && eff_b > 0U && g_ani_jack[bg] >= SPECIES_ANI_CUTOFF) {
@@ -6309,17 +6840,6 @@ inline int profile_reads(const ProfileConfig& cfg) {
         nb_occupancy_moments(g_uniq_best[bg], eff_b, g_psi_best[bg], eu_all, dummy);
         double unif_u_eff = (eu_eff > 0.0) ? (obs_b_occ_d / eu_eff) : 0.0;
         double unif_all_u = (eu_all > 0.0) ? (static_cast<double>(g_obs_bins_best[bg]) / eu_all) : 0.0;
-        static constexpr uint64_t ZERO_BINS[BIN_WORDS] = {0ULL};
-        const uint64_t* bm_occ = use_spu
-            ? (g_bins_sp_uniq[bg] ? g_bins_sp_uniq[bg].get() : ZERO_BINS)
-            : (g_bins_best[bg] ? g_bins_best[bg].get() : ZERO_BINS);
-        const uint64_t* bm_nr = g_bins_nonrep[bg] ? g_bins_nonrep[bg].get() : ZERO_BINS;
-        uint32_t obs_b_nr = g_bins_nonrep[bg] ? popcount_words(bm_nr, BIN_WORDS) : 0U;
-        const uint64_t* bm_out = g_bins_out_touch[bg] ? g_bins_out_touch[bg].get() : ZERO_BINS;
-        uint32_t obs_b_clean = 0U;
-        for (size_t w = 0; w < BIN_WORDS; ++w) {
-            obs_b_clean += static_cast<uint32_t>(std::popcount(bm_occ[w] & ~bm_out[w]));
-        }
         const double p_span_u = circular_span_pvalue(bm_occ, idx.genomes[bg].n_bins_total,
                                                      static_cast<double>(eff_b) * MIN_UNIFORMITY_UNIQ);
         const double p_span_nr = circular_span_pvalue(bm_nr, idx.genomes[bg].n_bins_total,
@@ -6382,6 +6902,25 @@ inline int profile_reads(const ProfileConfig& cfg) {
 
     auto sp_q_bh = bh_fdr(sp_pvals, ns);
     auto sp_q_td = target_decoy_fdr(sp_scores, decoy_scores);
+    std::vector<uint32_t> occ_ok_sps;
+    std::vector<double> occ_glrt_pvals;
+    occ_ok_sps.reserve(256U);
+    occ_glrt_pvals.reserve(256U);
+    for (uint32_t sp = 0; sp < ns; ++sp) {
+        const auto& ev = sp_eval[sp];
+        if (ev.occ_ok && ev.best_g < ng) {
+            occ_ok_sps.push_back(sp);
+            const double gl_v = g_occ_glrt[ev.best_g];
+            occ_glrt_pvals.push_back((gl_v > 0.0) ? (0.5 * std::erfc(std::sqrt(gl_v))) : 1.0);
+        }
+    }
+    std::vector<double> sp_occ_q_bh(ns, 1.0);
+    if (!occ_ok_sps.empty()) {
+        const auto occ_q_sub = bh_fdr(occ_glrt_pvals, occ_ok_sps.size());
+        for (size_t oi = 0U; oi < occ_ok_sps.size(); ++oi) {
+            sp_occ_q_bh[occ_ok_sps[oi]] = occ_q_sub[oi];
+        }
+    }
     for (uint32_t sp = 0; sp < ns; ++sp) {
         auto& ev = sp_eval[sp];
         if (!ev.occ_ok) {
@@ -6396,7 +6935,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             const double ani_lo = g_ani_lo_call[ev.best_g];
             const double ani_hi = g_ani_hi_call[ev.best_g];
             if (ani_lo >= SPECIES_ANI_CUTOFF && ev.ani >= SPECIES_ANI_CUTOFF && ani_hi >= SPECIES_ANI_CUTOFF &&
-                0.5 * std::erfc(std::sqrt(g_occ_glrt[ev.best_g])) >= span_alpha) {
+                sp_occ_q_bh[sp] >= alpha_fdr) {
                 ev.called_species = true;
                 ev.ascent_rank = 1;
             } else if (ani_lo >= GENUS_ANI_CUTOFF && ev.ani >= GENUS_ANI_CUTOFF && ani_hi >= GENUS_ANI_CUTOFF) {
@@ -6413,6 +6952,8 @@ inline int profile_reads(const ProfileConfig& cfg) {
     // rejects minority (< 50% read share) species whose paired-end fragment law belongs to
     // a coherent foreign library under continuous Shannon-scaled Cauchy-robust anchor weighting
     // and --alpha-monotone cluster bar ln((M_cand / 0.01) * max(0.1, alpha_fdr / 0.01)).
+    bool has_sample_ins = false;
+    double sample_ins_med = 0.0, sample_ins_sd = 30.0, sample_ins_n = 64.0;
     std::vector<uint64_t> lof_filtered_taxids;
     if (is_pe && !sp_lof_acc.empty()) {
         std::vector<uint64_t> sp_taxids(ns, 0ULL);
@@ -6444,6 +6985,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 }
             }
         }
+        // Chromosomal PE insert-size distribution calibrated from compacted (deduplicated) PE records.
         for (const auto& acc : sp_lof_acc) {
             for (const auto& r : acc.recs) {
                 if (r.ins > 0U && r.ins <= static_cast<uint16_t>(PE_MAX_INSERT)) {
@@ -6451,6 +6993,32 @@ inline int profile_reads(const ProfileConfig& cfg) {
                     ++n_chrom_ins;
                 }
             }
+        }
+        if (n_chrom_ins >= 64ULL) {
+            const uint64_t tot_ins_n = n_chrom_ins;
+            sample_ins_n = static_cast<double>(tot_ins_n);
+            const uint64_t half_n = (tot_ins_n + 1ULL) / 2ULL;
+            uint64_t cum = 0ULL;
+            size_t med_i = 0U;
+            for (size_t iv = 0U; iv <= static_cast<size_t>(PE_MAX_INSERT); ++iv) {
+                cum += chrom_ins_hist[iv];
+                if (cum >= half_n) { med_i = iv; break; }
+            }
+            sample_ins_med = static_cast<double>(med_i);
+            std::array<uint64_t, static_cast<size_t>(PE_MAX_INSERT) + 1U> dev_hist{};
+            for (size_t iv = 0U; iv <= static_cast<size_t>(PE_MAX_INSERT); ++iv) {
+                if (chrom_ins_hist[iv] == 0ULL) continue;
+                const size_t dv = (iv >= med_i) ? (iv - med_i) : (med_i - iv);
+                dev_hist[dv] += chrom_ins_hist[iv];
+            }
+            uint64_t cum_d = 0ULL;
+            size_t mad_i = 0U;
+            for (size_t dv = 0U; dv <= static_cast<size_t>(PE_MAX_INSERT); ++dv) {
+                cum_d += dev_hist[dv];
+                if (cum_d >= half_n) { mad_i = dv; break; }
+            }
+            sample_ins_sd = std::max(20.0, 1.4826 * static_cast<double>(mad_i));
+            has_sample_ins = true;
         }
         std::vector<LofSpeciesAcc>().swap(sp_lof_acc);
     }
@@ -6493,7 +7061,8 @@ inline int profile_reads(const ProfileConfig& cfg) {
         const auto& bc = g_bulk_cov[bg];
         if (bc.cov <= 0.0 || bc.det <= 0.0 || !std::isfinite(bc.se_log) || g_ooa_e4[bg] == 0 || g_sk_bases[bg] == 0 || bc.n_slots == 0U) continue;
         double ref_bases = static_cast<double>(g_sk_bases[bg]);
-        double mfl = sp_em_bases[sp] / sp_em_reads[sp];
+        double n_ch_bg = (g_n_chains[bg] > 0ULL) ? static_cast<double>(g_n_chains[bg]) : sp_em_reads[sp];
+        double mfl = ref_bases / std::max(1.0, n_ch_bg);
         double mate_l = is_pe ? (0.5 * mfl) : mfl;
         if (mate_l <= static_cast<double>(K_MER)) continue;
         double k_frac = (mate_l - static_cast<double>(K_MER - 1)) / mate_l;
@@ -6760,35 +7329,6 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
     }
 
-    bool has_sample_ins = false;
-    double sample_ins_med = 0.0, sample_ins_sd = 30.0, sample_ins_n = 64.0;
-    if (is_pe && n_chrom_ins >= 64ULL) {
-        const uint64_t tot_ins_n = n_chrom_ins;
-        sample_ins_n = static_cast<double>(tot_ins_n);
-        const uint64_t half_n = (tot_ins_n + 1ULL) / 2ULL;
-        uint64_t cum = 0ULL;
-        size_t med_i = 0U;
-        for (size_t iv = 0U; iv <= static_cast<size_t>(PE_MAX_INSERT); ++iv) {
-            cum += chrom_ins_hist[iv];
-            if (cum >= half_n) { med_i = iv; break; }
-        }
-        sample_ins_med = static_cast<double>(med_i);
-        std::array<uint64_t, static_cast<size_t>(PE_MAX_INSERT) + 1U> dev_hist{};
-        for (size_t iv = 0U; iv <= static_cast<size_t>(PE_MAX_INSERT); ++iv) {
-            if (chrom_ins_hist[iv] == 0ULL) continue;
-            const size_t dv = (iv >= med_i) ? (iv - med_i) : (med_i - iv);
-            dev_hist[dv] += chrom_ins_hist[iv];
-        }
-        uint64_t cum_d = 0ULL;
-        size_t mad_i = 0U;
-        for (size_t dv = 0U; dv <= static_cast<size_t>(PE_MAX_INSERT); ++dv) {
-            cum_d += dev_hist[dv];
-            if (cum_d >= half_n) { mad_i = dv; break; }
-        }
-        sample_ins_sd = std::max(20.0, 1.4826 * static_cast<double>(mad_i));
-        has_sample_ins = true;
-    }
-
     // Per-allele evidence that does not depend on the abundance fit.
     std::vector<double> a_cov(na, 0.0), a_depth(na, 0.0), a_ani(na, 0.5), a_flip(na, 1.0 / 3.0), a_mu(na, 1e-4);
     std::vector<uint8_t> a_alive(na, 0);
@@ -6810,10 +7350,12 @@ inline int profile_reads(const ProfileConfig& cfg) {
             for (uint32_t b = 0U; b < nb; ++b) {
                 if ((bm[b >> 6] & (1ULL << (b & 63U))) != 0ULL) continue;
                 const uint32_t n_sp = br[b].n_span;
-                if (n_sp < static_cast<uint32_t>(MIN_CHAIN_SEEDS)) continue;
+                const uint32_t n_sp_u = static_cast<uint32_t>(std::popcount(br[b].sig_mask));
+                if (n_sp < static_cast<uint32_t>(MIN_CHAIN_SEEDS) || n_sp_u < static_cast<uint32_t>(MIN_CHAIN_SEEDS)) continue;
                 const double ns_d = static_cast<double>(n_sp);
+                const double nsu_d = static_cast<double>(n_sp_u);
                 const double mean_i = static_cast<double>(br[b].sum_i_ext) / ns_d;
-                const double i_cap = sample_ins_med + z_rank * sample_ins_sd * std::sqrt(1.0 / ns_d + 1.0 / sample_ins_n);
+                const double i_cap = sample_ins_med + z_rank * sample_ins_sd * std::sqrt(1.0 / nsu_d + 1.0 / sample_ins_n);
                 if (mean_i > i_cap) continue;
                 const double mean_dov = static_cast<double>(br[b].sum_d_ov) / ns_d;
                 const double m_miss = std::max(0.0, mean_dov - 2.0 * ws_d_amr) / ws_d_amr;
@@ -6946,6 +7488,10 @@ inline int profile_reads(const ProfileConfig& cfg) {
         double host_posterior = 0.0;
         const char* linkage_class = "unlinked";
     };
+    // Library-scaled multiplexed index-hopping null for AMR loci (plasmid/cassette share of RHO_XTALK),
+    // evaluated against PCR-duplication-invariant deduplicated molecule counts.
+    static constexpr double AMR_XTALK_SHARE = 0.05;
+    const double mu_xtalk_amr = (AMR_XTALK_SHARE * RHO_XTALK) * tot_mic_em_xtalk;
     std::vector<AmrRow> amr_rows;
     std::vector<double> amr_pvals;
     std::vector<double> amr_scores;
@@ -6957,9 +7503,22 @@ inline int profile_reads(const ProfileConfig& cfg) {
         ar.mean_depth = a_depth[a];
         ar.est_reads = a_est[a];
         ar.est_ani = a_ani[a];
-        if (amr_gates(a)) {
-            amr_pvals.push_back(poisson_sf(static_cast<uint64_t>(std::llround(ar.est_reads)), a_mu[a]));
-            amr_scores.push_back(poisson_log10_bf(ar.est_reads, a_mu[a]));
+        double u_amr = static_cast<double>(a_raw_best[a]);
+        if (a_dedup[a]) {
+            const uint32_t pc = popcount_words(a_dedup[a].get(), AMR_DEDUP_WORDS);
+            if (pc < AMR_DEDUP_SLOTS) {
+                const double lc = -static_cast<double>(AMR_DEDUP_SLOTS)
+                    * std::log1p(-static_cast<double>(pc) / static_cast<double>(AMR_DEDUP_SLOTS));
+                u_amr = std::min(u_amr, lc);
+            }
+        }
+        const double u_eff = (a_raw_best[a] > 0ULL)
+            ? std::min(ar.est_reads, ar.est_reads * (u_amr / static_cast<double>(a_raw_best[a])))
+            : 0.0;
+        const double mu_amr_tot = a_mu[a] + mu_xtalk_amr;
+        if (amr_gates(a) && u_eff >= AMR_MIN_READS) {
+            amr_pvals.push_back(poisson_sf(static_cast<uint64_t>(std::llround(u_eff)), mu_amr_tot));
+            amr_scores.push_back(poisson_log10_bf(u_eff, mu_amr_tot));
         } else {
             amr_pvals.push_back(1.0);
             amr_scores.push_back(0.0);

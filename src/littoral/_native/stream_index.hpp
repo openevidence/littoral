@@ -207,6 +207,7 @@ struct ReadOnceAccounting {
     bool drop_cache = true;
     int nworkers = 1;
     std::vector<SharedEdge> edges;
+    const std::vector<SharedEdge>* shared_edges = nullptr;
     uint64_t digest = 0;
     uint64_t chunks = 0;
     uint64_t bytes = 0;
@@ -221,6 +222,7 @@ struct ReadOnceAccounting {
         drop_cache = release_cache;
         nworkers = std::max(1, threads);
         edges.clear();
+        shared_edges = nullptr;
         digest = 0;
         chunks = 0;
         bytes = 0;
@@ -249,6 +251,60 @@ struct ReadOnceAccounting {
             if (!fetch(lo, edges.back().data.data(), n, err)) return false;
         }
         return true;
+    }
+
+    const std::vector<SharedEdge>& edge_list() const noexcept {
+        return shared_edges ? *shared_edges : edges;
+    }
+
+    bool add_edge_cuts(const std::vector<uint64_t>& cuts, std::string& err) {
+        if (!file) { err = "uninitialized stream accounting"; return false; }
+        std::vector<uint64_t> want;
+        want.reserve(cuts.size());
+        for (uint64_t p : cuts) {
+            if (p < file->begin || p > file->end) { err = "cut out of archive body"; return false; }
+            if (p == file->end || ((p - file->begin) % CHUNK) == 0ULL) continue;
+            want.push_back(p - ((p - file->begin) % CHUNK));
+        }
+        std::sort(want.begin(), want.end());
+        want.erase(std::unique(want.begin(), want.end()), want.end());
+        bool added = false;
+        for (uint64_t lo : want) {
+            auto it = std::lower_bound(edges.begin(), edges.end(), lo,
+                [](const SharedEdge& e, uint64_t off) noexcept { return e.offset < off; });
+            if (it != edges.end() && it->offset == lo) continue;
+            const uint64_t n = std::min(CHUNK, file->end - lo);
+            SharedEdge se{lo, std::vector<uint8_t>(static_cast<size_t>(n))};
+            if (!fetch(lo, se.data.data(), n, err)) return false;
+            edges.insert(it, std::move(se));
+            added = true;
+        }
+        (void)added;
+        return true;
+    }
+
+    void init_slice(const ReadOnceAccounting& parent) noexcept {
+        file = parent.file;
+        drop_cache = parent.drop_cache;
+        nworkers = 1;
+        edges.clear();
+        shared_edges = &parent.edges;
+        digest = 0; chunks = 0; bytes = 0; reads = 0; reused = 0; advised = 0;
+        evictor.clear();
+    }
+
+    void merge_slice(const ReadOnceAccounting& sub) {
+        digest ^= sub.digest;
+        chunks += sub.chunks;
+        bytes += sub.bytes;
+        reads += sub.reads;
+        reused += sub.reused;
+        advised += sub.advised;
+        if (drop_cache && file) {
+            for (const auto& kv : sub.evictor.pending) {
+                advised += evictor.evict(file->fd, kv.first, kv.second - kv.first);
+            }
+        }
     }
 
     bool fetch(uint64_t off, uint8_t* dst, uint64_t n, std::string& err) {
@@ -306,7 +362,7 @@ struct ReadOnceAccounting {
 
     bool fill(uint64_t low, uint64_t high, uint8_t* dst, std::string& err) {
         const uint64_t origin = low;
-        for (const auto& x : edges) {
+        for (const auto& x : edge_list()) {
             if (x.offset < low) continue;
             if (x.offset >= high) break;
             if (low < x.offset) {
@@ -379,7 +435,7 @@ struct ReadOnceAccounting {
             return true;
         };
 
-        for (const auto& x : edges) {
+        for (const auto& x : edge_list()) {
             if (x.offset < low) continue;
             if (x.offset >= high) break;
             if (low < x.offset) {

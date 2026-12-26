@@ -1516,6 +1516,114 @@ inline double ooa_jensen_dlogp(double p_hat, double rss, double see, double e2nd
     return std::min(0.0, digamma_pos(r) - std::log(r));
 }
 
+// Phred-free, sample-composition-invariant 4,096-bin (1 kb single-gene resolution) Read-Weighted
+// Spatial Random-Effects ANOVA Jensen log-ratio E_bin[log p_b] - log(E_bin[p_b]) <= 0.
+// Resolves single-gene (1 kb) conserved-vs-diverged mosaicism weighted by chained read support N_b
+// while subtracting exact finite-sample within-bin read variance Q_null = D * sum_b (1 - N_b/N_tot) s_{u,b}^2
+// (eliminating arbitrary per-read quality dispersion under Q27+Q12, flattened constant Q=30 SRA-lite,
+// or compressed uniform Q=20 ONT without multi-genus calibration).
+inline double spatial_ooa_jensen_dlogp(const uint64_t* blk_n,
+                                       const uint64_t* blk_su_bp,
+                                       const uint64_t* blk_su2_bp,
+                                       size_t n_slots,
+                                       double dup_factor,
+                                       double z = ANI_Z_95) noexcept {
+    if (!blk_n || !blk_su_bp || !blk_su2_bp || n_slots == 0U) return 0.0;
+    const double dfac = std::max(1.0, dup_factor);
+    size_t cur_slots = std::min<size_t>(static_cast<size_t>(MAX_GENOME_BINS), n_slots);
+    uint64_t cn[MAX_GENOME_BINS];
+    uint64_t csu[MAX_GENOME_BINS];
+    uint64_t csu2[MAX_GENOME_BINS];
+    uint64_t n_all_u = 0ULL;
+    size_t n_occ = 0U;
+    for (size_t b = 0U; b < cur_slots; ++b) {
+        cn[b] = blk_n[b];
+        csu[b] = blk_su_bp[b];
+        csu2[b] = blk_su2_bp[b];
+        n_all_u += cn[b];
+        if (cn[b] > 0ULL) ++n_occ;
+    }
+    if (n_occ == 0U || static_cast<double>(n_all_u) < 2.0 * dfac * static_cast<double>(MIN_OBS_BINS)) return 0.0;
+    // Dyadically merge adjacent contiguous bins (2j, 2j+1) when sparse depth leaves < 2 effective reads
+    // per occupied bin so sparse diverged 1-read regions are retained alongside conserved multi-read operons.
+    while (cur_slots >= static_cast<size_t>(2U * MIN_OBS_BINS) &&
+           static_cast<double>(n_all_u) < 2.0 * dfac * static_cast<double>(n_occ)) {
+        const size_t half = cur_slots >> 1U;
+        const bool has_odd = (cur_slots & 1U) != 0U;
+        size_t next_occ = 0U;
+        for (size_t j = 0U; j < half; ++j) {
+            cn[j] = cn[2U * j] + cn[2U * j + 1U];
+            csu[j] = csu[2U * j] + csu[2U * j + 1U];
+            csu2[j] = csu2[2U * j] + csu2[2U * j + 1U];
+            if (cn[j] > 0ULL) ++next_occ;
+        }
+        if (has_odd) {
+            const size_t last = 2U * half;
+            cn[half] = cn[last];
+            csu[half] = csu[last];
+            csu2[half] = csu2[last];
+            if (cn[half] > 0ULL) ++next_occ;
+        }
+        cur_slots = half + (has_odd ? 1U : 0U);
+        n_occ = next_occ;
+    }
+
+    size_t m_act = 0U;
+    double n_tot = 0.0;
+    double sum_n2 = 0.0;
+    double sum_nu = 0.0;
+    for (size_t b = 0U; b < cur_slots; ++b) {
+        const uint64_t nb = cn[b];
+        if (nb < 2ULL) continue;
+        const double nb_d = static_cast<double>(nb);
+        if (!(nb_d / dfac >= 2.0)) continue;
+        const double ub = std::clamp(static_cast<double>(csu[b]) / (10000.0 * nb_d), 0.0, 1.0);
+        n_tot += nb_d;
+        sum_n2 += nb_d * nb_d;
+        sum_nu += nb_d * ub;
+        ++m_act;
+    }
+    if (m_act < static_cast<size_t>(MIN_OBS_BINS) || !(n_tot > 0.0)) return 0.0;
+    const double n_denom = n_tot - (sum_n2 / n_tot);
+    if (!(n_denom > 1.0)) return 0.0;
+    const double u_mean = sum_nu / n_tot;
+    if (!(u_mean > 1e-6) || !(u_mean < 1.0 - 1e-6)) return 0.0;
+
+    double q_bet = 0.0;
+    double q_null = 0.0;
+    double var_q = 0.0;
+    for (size_t b = 0U; b < cur_slots; ++b) {
+        const uint64_t nb = cn[b];
+        if (nb < 2ULL) continue;
+        const double nb_d = static_cast<double>(nb);
+        const double neff_b = nb_d / dfac;
+        if (!(neff_b >= 2.0)) continue;
+        const double ub = std::clamp(static_cast<double>(csu[b]) / (10000.0 * nb_d), 0.0, 1.0);
+        const double du = ub - u_mean;
+        q_bet += nb_d * du * du;
+        const double ss_b = std::max(0.0, static_cast<double>(csu2[b]) * 1e-8 - nb_d * ub * ub);
+        const double s2_b = ss_b / std::max(1.0, nb_d - dfac);
+        const double w_one_minus = std::max(0.0, 1.0 - nb_d / n_tot);
+        q_null += dfac * w_one_minus * s2_b;
+        var_q += 2.0 * (dfac * dfac) * (s2_b * s2_b) * (neff_b / std::max(1.0, neff_b - 1.0));
+    }
+    const double v_max = u_mean * (1.0 - u_mean);
+    double v_spat = 0.0;
+    if (!(q_null > 0.0)) {
+        v_spat = std::clamp(q_bet / n_denom, 0.0, v_max);
+    } else {
+        const double excess = q_bet - q_null;
+        const double se_thresh = z * std::sqrt(std::max(0.0, var_q));
+        if (!(excess > se_thresh)) return 0.0;
+        const double sr = se_thresh / excess;
+        v_spat = std::clamp((excess * (1.0 - sr * sr)) / n_denom, 0.0, v_max);
+    }
+    if (!(v_spat > 0.0)) return 0.0;
+    const double r = (u_mean * u_mean) / v_spat;
+    if (!(r < 1e9)) return 0.0;
+    return std::min(0.0, digamma_pos(r) - std::log(r));
+}
+
 // Exact Strong-Markov OOA raw read-level identity (eps-independent) with Cochran sandwich + Wilson bounds.
 inline AniOoaRaw estimate_ani_ooa_raw(uint64_t sum_y4, uint64_t sum_e4,
                                       uint64_t sum_yy16, uint64_t sum_ye16, uint64_t sum_ee16,
@@ -1777,7 +1885,8 @@ inline AniDual finalize_ani_dual(const AniOoaRaw& raw, const AniJack& jack,
                                  double eps_eff, double se_theta_lo, double se_theta_hi,
                                  double z = ANI_Z_95,
                                  uint32_t obs_bins_best = 0U,
-                                 uint32_t tot_bins = 0U) noexcept {
+                                 uint32_t tot_bins = 0U,
+                                 double d_bio_excess = 0.0) noexcept {
     AniDual out;
     const double eps = std::clamp(eps_eff, 0.0, MAX_DNA_ERR_RATE);
     const double theta = -std::log1p(-eps);
@@ -1815,6 +1924,19 @@ inline AniDual finalize_ani_dual(const AniOoaRaw& raw, const AniJack& jack,
 
     double jk_lo_u = out.ani_jack_lo;
     double jk_hi_u = out.ani_jack_hi;
+    if (out.has_jack && jack.f_ge2 > 0.0 && d_bio_excess < 0.0 && out.ani_ooa > out.ani_jack) {
+        const double kd = static_cast<double>(std::max(1, jack.k_mer_used));
+        const double f_bin_j = (tot_bins > 0U && obs_bins_best > 0U)
+            ? std::clamp(static_cast<double>(obs_bins_best) / static_cast<double>(tot_bins), 1e-6, 1.0)
+            : 1.0;
+        const double c_tilt = 1.0 + 2.0 * static_cast<double>(MIN_CHAIN_SEEDS);
+        const double net_j = std::max(0.0, (c_tilt * (jack.f_ge2 * jack.f_ge2) * (-d_bio_excess) + std::log(f_bin_j)) / kd);
+        if (net_j > 0.0) {
+            const double mult_j = std::exp(-net_j);
+            jk_lo_u = std::clamp(jk_lo_u * mult_j, 0.5, 1.0);
+            jk_hi_u = std::clamp(jk_hi_u * mult_j, jk_lo_u, 1.0);
+        }
+    }
     if (out.has_jack && raw.p_hat > 0.0 && jack.f_ge2 > 0.0 &&
         tot_bins > 0U && obs_bins_best > 0U) {
         const double kd = static_cast<double>(std::max(1, jack.k_mer_used));
@@ -1844,8 +1966,8 @@ inline AniDual finalize_ani_dual(const AniOoaRaw& raw, const AniJack& jack,
         out.ani = std::clamp(out.ani_ooa, jk_lo_u, jk_hi_u);
         out.ani_lo = jk_lo_u;
         out.ani_hi = jk_hi_u;
-        out.ani_lo_call = (jk_lo_u > ooa_hi_c) ? jk_lo_u : out.ani_ooa_lo;
         out.ani_hi_call = jk_hi_u;
+        out.ani_lo_call = std::min((jk_lo_u > ooa_hi_c) ? jk_lo_u : out.ani_ooa_lo, out.ani_hi_call);
         out.se = std::max(1e-4, out.se_jack);
     } else {
         out.ani = out.ani_ooa;
@@ -2247,6 +2369,685 @@ struct CompSolveOut {
     double emd = 0.0;
 };
 
+// Pure-CPU exact Projected Active-Set EM solver (exact column orbits + private-credit feasible start +
+// private-majority BFGS carrier + secant-envelope projected Hessian with automatic matrix-free switch
+// and bit-exact 1t==Nt left-looking Cholesky). Strictly optimizes the same convex log-likelihood to
+// the exact same KKT certificate with zero heuristic truncation.
+namespace proj_em {
+
+struct Point {
+    std::vector<double> x, p, d, diag;
+    double gap = 1.0;
+    double delta = 1.0;
+};
+
+inline double vec_dot(const std::vector<double>& a, const std::vector<double>& b) noexcept {
+    double s = 0.0;
+    const size_t n = a.size();
+    for (size_t i = 0; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+inline bool normalize_mass(std::vector<double>& x, double mass) noexcept {
+    long double s = 0.0L;
+    for (double& v : x) {
+        if (!std::isfinite(v)) return false;
+        if (v < 0.0) v = 0.0;
+        s += static_cast<long double>(v);
+    }
+    if (!(s > 0.0L)) return false;
+    const long double scale = static_cast<long double>(mass) / s;
+    for (double& v : x) v = static_cast<double>(static_cast<long double>(v) * scale);
+    return true;
+}
+
+struct Orbits {
+    std::vector<uint32_t> rep;
+    std::vector<uint32_t> number;
+
+    void init_and_refine(size_t na, const std::vector<uint32_t>& single_a,
+                         const uint32_t* off, size_t nm, const uint32_t* aid_q) {
+        rep.resize(na);
+        number.assign(na, 1U);
+        for (size_t j = 0; j < na; ++j) rep[j] = static_cast<uint32_t>(j);
+        if (na <= 1U) return;
+        const uint32_t n = static_cast<uint32_t>(na);
+        const uint32_t none = 2U * n + 1U;
+        std::vector<uint32_t> color(na, 0U), count(none, 0U), next_c(none, none), unused, changed;
+        unused.reserve(2U * na);
+        for (uint32_t v = 2U * n; v > 0U; --v) unused.push_back(v);
+        count[0] = n;
+        for (uint32_t j : single_a) {
+            if (count[color[j]] == 1U) continue;
+            const uint32_t nc = unused.back();
+            unused.pop_back();
+            --count[color[j]];
+            color[j] = nc;
+            count[nc] = 1U;
+        }
+        if (count[0] <= 1U) return;
+        std::array<std::vector<uint32_t>, 256> groups;
+        std::vector<uint8_t> touched;
+        for (size_t i = 0; i < nm; ++i) {
+            if (unused.size() == static_cast<size_t>(n) + 1U) break;
+            for (uint32_t t = off[i]; t < off[i + 1U]; ++t) {
+                const uint32_t u = aid_q[t];
+                const uint32_t j = u >> 8;
+                if (count[color[j]] == 1U) continue;
+                const uint8_t key = static_cast<uint8_t>(u & 0xFFU);
+                if (groups[key].empty()) touched.push_back(key);
+                groups[key].push_back(j);
+            }
+            for (uint8_t q : touched) {
+                for (uint32_t j : groups[q]) {
+                    const uint32_t old_c = color[j];
+                    if (next_c[old_c] == none) {
+                        if (count[old_c] == 1U) continue;
+                        if (unused.empty()) return;
+                        changed.push_back(old_c);
+                        next_c[old_c] = unused.back();
+                        unused.pop_back();
+                    }
+                    color[j] = next_c[old_c];
+                    --count[old_c];
+                    ++count[color[j]];
+                }
+                for (uint32_t g : changed) {
+                    if (count[g] == 0U) unused.push_back(g);
+                    next_c[g] = none;
+                }
+                changed.clear();
+                groups[q].clear();
+            }
+            touched.clear();
+        }
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t col = color[j];
+            if (next_c[col] == none) next_c[col] = j;
+            rep[j] = next_c[col];
+            number[j] = count[col];
+        }
+    }
+};
+
+struct ProfiledCarrier {
+    struct Pair { std::vector<double> s, y; };
+    size_t capacity = 1U;
+    std::vector<Pair> history;
+
+    void init(size_t na, size_t nnz_c) {
+        capacity = (na > 0U) ? std::min<size_t>(na, 1U + nnz_c / (2U * na)) : 1U;
+        history.clear();
+        history.reserve(std::min<size_t>(capacity, 64U));
+    }
+
+    void add(const Point& x, const Point& z) {
+        const size_t n = x.x.size();
+        Pair p{std::vector<double>(n), std::vector<double>(n)};
+        for (size_t j = 0; j < n; ++j) {
+            p.s[j] = z.x[j] - x.x[j];
+            p.y[j] = x.p[j] - z.p[j];
+        }
+        const double energy = vec_dot(p.s, p.y);
+        if (!(energy > 0.0) || !std::isfinite(energy)) return;
+        const double inv_r = 1.0 / std::sqrt(energy);
+        for (size_t j = 0; j < n; ++j) {
+            p.s[j] *= inv_r;
+            p.y[j] *= inv_r;
+        }
+        if (history.size() >= capacity) history.erase(history.begin());
+        history.push_back(std::move(p));
+    }
+
+    void direction(const Point& x, const std::vector<double>& m,
+                   const std::vector<int>& axis, std::vector<double>& d) const {
+        std::vector<size_t> sel;
+        sel.reserve(axis.size());
+        for (size_t j = 0; j < axis.size(); ++j) {
+            if (axis[j] < 0 && m[j] > 0.0) {
+                sel.push_back(j);
+                d[j] = x.p[j] - 1.0;
+            }
+        }
+        if (sel.empty()) return;
+        const size_t hsz = history.size();
+        std::vector<double> alpha(hsz, 0.0);
+        for (size_t k = hsz; k-- > 0;) {
+            const auto& pr = history[k];
+            double v = 0.0;
+            for (size_t j : sel) v += d[j] * pr.s[j];
+            for (size_t j : sel) d[j] -= v * pr.y[j];
+            alpha[k] = v;
+        }
+        for (size_t j : sel) {
+            d[j] *= (x.diag[j] > 0.0) ? (x.p[j] / x.diag[j]) : 0.0;
+        }
+        for (size_t k = 0; k < hsz; ++k) {
+            const auto& pr = history[k];
+            double v = 0.0;
+            for (size_t j : sel) v += pr.y[j] * d[j];
+            const double diff = alpha[k] - v;
+            for (size_t j : sel) d[j] += diff * pr.s[j];
+        }
+        for (size_t j : sel) {
+            const double low = m[j] - x.x[j];
+            if (d[j] < low) d[j] = low;
+        }
+    }
+};
+
+inline bool solve_spd_chol_internal(const std::vector<double>& H, size_t n_dim,
+                                    const std::vector<size_t>& free_idx,
+                                    const std::vector<double>& r_vec, double ridge,
+                                    std::vector<double>& L, std::vector<double>& rhs_u,
+                                    std::vector<double>& t_out) noexcept {
+    const size_t m = free_idx.size();
+    if (m == 0U) return true;
+    const size_t stride = (m + 3U) & ~size_t(3U);
+    L.assign(m * stride, 0.0);
+    rhs_u.resize(m);
+    for (size_t j = 0; j < m; ++j) {
+        const double* src = H.data() + free_idx[j] * n_dim;
+        double* col = L.data() + j * stride;
+        for (size_t i = j; i < m; ++i) col[i] = src[free_idx[i]];
+        col[j] += ridge;
+        rhs_u[j] = r_vec[free_idx[j]];
+    }
+    for (size_t j = 0; j < m; ++j) {
+        double diag_j = L[j * stride + j];
+        for (size_t t = 0; t < j; ++t) {
+            const double ljt = L[t * stride + j];
+            diag_j -= ljt * ljt;
+        }
+        if (!(diag_j > 0.0) || !std::isfinite(diag_j)) return false;
+        const double lj = std::sqrt(diag_j);
+        L[j * stride + j] = lj;
+        if (j + 1U < m) chol_col_update_colmajor(L.data(), stride, m, j, 1.0 / lj);
+    }
+    // Forward solve L y = rhs_u (column-oriented saxpy, unit stride in i)
+    for (size_t j = 0; j < m; ++j) {
+        const double yj = rhs_u[j] / L[j * stride + j];
+        rhs_u[j] = yj;
+        const double* col = L.data() + j * stride;
+        for (size_t i = j + 1U; i < m; ++i) rhs_u[i] -= col[i] * yj;
+    }
+    // Backward solve L^T x = y (unit stride dot product along column j)
+    for (size_t j = m; j-- > 0;) {
+        const double* col = L.data() + j * stride;
+        double s = rhs_u[j];
+        for (size_t i = j + 1U; i < m; ++i) s -= col[i] * rhs_u[i];
+        const double xj = s / col[j];
+        if (!std::isfinite(xj)) return false;
+        rhs_u[j] = xj;
+    }
+    for (size_t j = 0; j < m; ++j) t_out[free_idx[j]] = rhs_u[j];
+    return true;
+}
+
+inline CompSolveOut solve_component_projected(size_t na,
+                                              const std::vector<uint32_t>& single_a,
+                                              const std::vector<double>& single_c,
+                                              const uint32_t* off, size_t nm,
+                                              const uint32_t* aid_q, size_t nnz_c,
+                                              const double* cnt, const double* w_lut,
+                                              double comp_tot_d, double global_tot_d,
+                                              int max_iter, double tol, double tol_nats) {
+    CompSolveOut out;
+    out.converged = false;
+    if (na == 0U || !(comp_tot_d > 0.0) || nm == 0U) return out;
+
+    const size_t n_sing = single_a.size();
+    const size_t pieces = (nm >= 32768U && na <= 65536U) ? 16U : 1U;
+    std::vector<double> eval_scratch(2U * pieces * na, 0.0);
+
+    auto eval_point = [&](Point& q) -> bool {
+        const double* xv = q.x.data();
+        q.p.assign(na, 0.0);
+        q.diag.assign(na, 0.0);
+        q.d.resize(nm);
+        for (size_t i = 0; i < n_sing; ++i) {
+            const uint32_t j = single_a[i];
+            if (!(xv[j] > 0.0) || !std::isfinite(xv[j])) return false;
+            const double inv_x = 1.0 / xv[j];
+            q.p[j] += single_c[i] * inv_x;
+            q.diag[j] += single_c[i] * inv_x * inv_x;
+        }
+        int bad = 0;
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(|:bad) if(pieces > 1)
+        #endif
+        for (size_t part = 0; part < pieces; ++part) {
+            double* p_reg = eval_scratch.data() + part * 2U * na;
+            double* h_reg = p_reg + na;
+            std::fill_n(p_reg, 2U * na, 0.0);
+            const size_t i_lo = (nm * part) / pieces;
+            const size_t i_hi = (nm * (part + 1U)) / pieces;
+            for (size_t i = i_lo; i < i_hi; ++i) {
+                double di = 0.0;
+                for (uint32_t t = off[i]; t < off[i + 1U]; ++t) {
+                    const uint32_t pk = aid_q[t];
+                    di += xv[pk >> 8] * w_lut[pk & 0xFFU];
+                }
+                if (!(di > 0.0) || !std::isfinite(di)) { bad = 1; break; }
+                q.d[i] = di;
+                const double inv_d = 1.0 / di;
+                const double ci = cnt[i];
+                for (uint32_t t = off[i]; t < off[i + 1U]; ++t) {
+                    const uint32_t pk = aid_q[t];
+                    const uint32_t j = pk >> 8;
+                    const double v = w_lut[pk & 0xFFU] * inv_d;
+                    p_reg[j] += ci * v;
+                    h_reg[j] += ci * v * v;
+                }
+            }
+        }
+        if (bad) return false;
+        for (size_t part = 0; part < pieces; ++part) {
+            const double* p_reg = eval_scratch.data() + part * 2U * na;
+            const double* h_reg = p_reg + na;
+            for (size_t j = 0; j < na; ++j) {
+                q.p[j] += p_reg[j];
+                q.diag[j] += h_reg[j];
+            }
+        }
+        double max_gap = 0.0, max_delta = 0.0;
+        const double inv_tot = 1.0 / comp_tot_d;
+        for (size_t j = 0; j < na; ++j) {
+            if (!std::isfinite(q.p[j]) || !std::isfinite(q.diag[j])) return false;
+            const double g = q.p[j] - 1.0;
+            if (g > max_gap) max_gap = g;
+            const double dd = std::abs(xv[j] * g) * inv_tot;
+            if (dd > max_delta) max_delta = dd;
+        }
+        q.gap = max_gap;
+        q.delta = max_delta;
+        return true;
+    };
+
+    auto improvement = [&](const Point& x, const Point& z) noexcept -> long double {
+        auto log_tail = [](double u) noexcept -> double { return std::log1p(u) - u; };
+        long double ll = 0.0L;
+        for (size_t j = 0; j < na; ++j) {
+            ll += static_cast<long double>(z.x[j] - x.x[j]) * static_cast<long double>(x.p[j] - 1.0);
+        }
+        for (size_t i = 0; i < n_sing; ++i) {
+            const uint32_t j = single_a[i];
+            ll += static_cast<long double>(single_c[i]) * static_cast<long double>(log_tail((z.x[j] - x.x[j]) / x.x[j]));
+        }
+        std::array<long double, 16> sec{};
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(pieces > 1)
+        #endif
+        for (size_t part = 0; part < pieces; ++part) {
+            long double loss = 0.0L;
+            const size_t i_lo = (nm * part) / pieces;
+            const size_t i_hi = (nm * (part + 1U)) / pieces;
+            for (size_t i = i_lo; i < i_hi; ++i) {
+                loss += static_cast<long double>(cnt[i]) * static_cast<long double>(log_tail((z.d[i] - x.d[i]) / x.d[i]));
+            }
+            sec[part] = loss;
+        }
+        for (size_t part = 0; part < pieces; ++part) ll += sec[part];
+        return ll;
+    };
+
+    Orbits orbit;
+    orbit.init_and_refine(na, single_a, off, nm, aid_q);
+
+    std::vector<double> m_priv(na, 0.0);
+    for (size_t i = 0; i < n_sing; ++i) m_priv[single_a[i]] += single_c[i];
+
+    // Feasible private-credit start satisfying (A x)_i >= c_i * max_j A_ij simultaneously for all rows.
+    Point x, z;
+    x.x = m_priv;
+    for (size_t i = 0; i < nm; ++i) {
+        double cut = 0.0, d = 0.0;
+        size_t ties = 0U;
+        for (uint32_t t = off[i]; t < off[i + 1U]; ++t) {
+            const uint32_t pk = aid_q[t];
+            const double w = w_lut[pk & 0xFFU];
+            d += w * m_priv[pk >> 8];
+            if (w > cut) { cut = w; ties = 1U; }
+            else if (w == cut) { ++ties; }
+        }
+        if (!(cut > 0.0) || ties == 0U) continue;
+        const double deficit = std::max(0.0, cnt[i] - d / cut);
+        const double v = deficit / static_cast<double>(ties);
+        const double credit = (deficit > 0.0) ? (1.0 / cut) : ((d > 0.0) ? (cnt[i] / d) : 0.0);
+        for (uint32_t t = off[i]; t < off[i + 1U]; ++t) {
+            const uint32_t pk = aid_q[t];
+            const double w = w_lut[pk & 0xFFU];
+            x.x[pk >> 8] += credit * w * m_priv[pk >> 8] + ((w == cut) ? v : 0.0);
+        }
+    }
+    if (!normalize_mass(x.x, comp_tot_d) || !eval_point(x)) return out;
+
+    ProfiledCarrier carrier;
+    carrier.init(na, nnz_c);
+
+    // Reusable work buffers
+    std::vector<int> axis(na);
+    std::vector<size_t> id;
+    std::vector<double> pred(na), dir(na), b_vec, lo_vec, hi_vec, scale_vec, h_mat, ratio_vec;
+    std::vector<double> ray_scratch, chol_L, chol_u;
+    std::vector<double> step_d(na);
+
+    int iter = 1;
+    while (!kkt_certified(x.gap, global_tot_d, tol, tol_nats) && iter < max_iter) {
+        // 1. Build secant-envelope projected Hessian operator (explicit shared axes + 1 private-majority ray).
+        axis.assign(na, -1);
+        id.clear();
+        dir.assign(na, 0.0);
+        for (size_t j = 0; j < na; ++j) {
+            const double e_j = x.x[j] * x.p[j];
+            const double env_j = (x.diag[j] > 0.0) ? (x.x[j] + x.p[j] * (x.p[j] - 1.0) / x.diag[j]) : e_j;
+            pred[j] = std::max(e_j, env_j);
+            if (orbit.rep[j] != j || !(x.x[j] > 0.0 || x.p[j] > 1.0)) continue;
+            const double wt_j = x.x[j] * x.x[j] * x.diag[j];
+            if (m_priv[j] <= wt_j - m_priv[j]) {
+                axis[j] = static_cast<int>(id.size());
+                id.push_back(j);
+            } else if (x.diag[j] > 0.0) {
+                dir[j] = std::max(m_priv[j] - x.x[j], x.p[j] * (x.p[j] - 1.0) / x.diag[j]);
+            }
+        }
+        carrier.direction(x, m_priv, axis, dir);
+
+        const size_t s = id.size();
+        const size_t k = s + 1U;
+        b_vec.assign(k, 0.0);
+        scale_vec.assign(k, 0.0);
+        lo_vec.assign(k, -std::numeric_limits<double>::infinity());
+        hi_vec.assign(k, std::numeric_limits<double>::infinity());
+
+        const size_t tri = (k * (k + 1U)) / 2U;
+        const bool cache = (k <= (nnz_c + na) / k);
+        size_t r_pieces = pieces;
+        if (cache) {
+            while (r_pieces > 1U && tri * r_pieces > nnz_c + na) r_pieces /= 2U;
+            h_mat.clear();
+        } else {
+            h_mat.clear();
+            ratio_vec.resize(nm);
+        }
+        const size_t width = cache ? tri : k;
+        std::vector<double> temp(width * r_pieces, 0.0);
+        int bad_ray = 0;
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(|:bad_ray) if(r_pieces > 1)
+        #endif
+        for (size_t part = 0; part < r_pieces; ++part) {
+            double* dest = temp.data() + width * part;
+            std::vector<uint32_t> r_idx(k);
+            std::vector<double> r_val(k);
+            const size_t i_lo = (nm * part) / r_pieces;
+            const size_t i_hi = (nm * (part + 1U)) / r_pieces;
+            for (size_t i = i_lo; i < i_hi; ++i) {
+                size_t l = 0U;
+                double fi = 0.0, zi = 0.0;
+                for (uint32_t t = off[i]; t < off[i + 1U]; ++t) {
+                    const uint32_t pk = aid_q[t];
+                    const uint32_t j = pk >> 8;
+                    const double w = w_lut[pk & 0xFFU];
+                    fi += w * pred[j];
+                    const int pos = axis[j];
+                    if (pos >= 0) {
+                        r_idx[l] = static_cast<uint32_t>(pos);
+                        r_val[l++] = w;
+                    } else {
+                        zi += w * dir[j];
+                    }
+                }
+                if (zi != 0.0) {
+                    r_idx[l] = static_cast<uint32_t>(s);
+                    r_val[l++] = zi;
+                }
+                if (!(fi > 0.0) || !std::isfinite(fi)) { bad_ray = 1; break; }
+                const double wt = cnt[i] / (x.d[i] * fi);
+                if (cache) {
+                    for (size_t t = 0; t < l; ++t) {
+                        const size_t rt = r_idx[t];
+                        const double wv = wt * r_val[t];
+                        for (size_t p_i = 0; p_i <= t; ++p_i) {
+                            const size_t rp = r_idx[p_i];
+                            const size_t r_hi = (rt >= rp) ? rt : rp;
+                            const size_t r_lo = (rt >= rp) ? rp : rt;
+                            dest[(r_hi * (r_hi + 1U)) / 2U + r_lo] += wv * r_val[p_i];
+                        }
+                    }
+                } else {
+                    ratio_vec[i] = wt;
+                    for (size_t t = 0; t < l; ++t) dest[r_idx[t]] += wt * r_val[t] * r_val[t];
+                }
+            }
+        }
+        if (bad_ray) break;
+        for (size_t part = 1U; part < r_pieces; ++part) {
+            const double* src = temp.data() + width * part;
+            for (size_t idx_w = 0; idx_w < width; ++idx_w) temp[idx_w] += src[idx_w];
+        }
+        for (size_t i = 0; i < n_sing; ++i) {
+            const uint32_t j = single_a[i];
+            if (!(pred[j] > 0.0) || !(x.x[j] > 0.0)) { bad_ray = 1; break; }
+            const int pos = axis[j];
+            const size_t u = (pos < 0) ? s : static_cast<size_t>(pos);
+            const double w = (pos < 0) ? dir[j] : 1.0;
+            temp[cache ? (u * (u + 3U)) / 2U : u] += single_c[i] * w * w / (x.x[j] * pred[j]);
+        }
+        if (bad_ray) break;
+        for (size_t u = 0; u < k; ++u) {
+            const double du = temp[cache ? (u * (u + 3U)) / 2U : u];
+            if (!std::isfinite(du) || (!(du > 0.0) && u != s)) { bad_ray = 1; break; }
+            scale_vec[u] = (du > 0.0) ? (1.0 / std::sqrt(du)) : 0.0;
+        }
+        if (bad_ray) break;
+
+        for (size_t t = 0; t < s; ++t) {
+            const size_t j = id[t];
+            b_vec[t] = (x.p[j] - 1.0) * scale_vec[t];
+            lo_vec[t] = std::min(0.0, m_priv[j] - x.x[j]) * static_cast<double>(orbit.number[j]) / scale_vec[t];
+        }
+        for (size_t j = 0; j < na; ++j) {
+            dir[j] *= scale_vec[s];
+            b_vec[s] += (x.p[j] - 1.0) * dir[j];
+            if (dir[j] > 0.0) lo_vec[s] = std::max(lo_vec[s], std::min(0.0, m_priv[j] - x.x[j]) / dir[j]);
+            if (dir[j] < 0.0) hi_vec[s] = std::min(hi_vec[s], std::min(0.0, m_priv[j] - x.x[j]) / dir[j]);
+        }
+        if (cache) {
+            h_mat.resize(k * k);
+            for (size_t r_i = 0; r_i < k; ++r_i) {
+                for (size_t c_i = 0; c_i <= r_i; ++c_i) {
+                    const double val = temp[(r_i * (r_i + 1U)) / 2U + c_i] * scale_vec[r_i] * scale_vec[c_i];
+                    h_mat[r_i * k + c_i] = val;
+                    h_mat[c_i * k + r_i] = val;
+                }
+            }
+        } else {
+            ray_scratch.resize(r_pieces * k);
+        }
+
+        auto apply_ray = [&](const std::vector<double>& v_in, std::vector<double>& v_out) {
+            v_out.assign(k, 0.0);
+            if (!h_mat.empty()) {
+                for (size_t i = 0; i < k; ++i) {
+                    const double* row = h_mat.data() + i * k;
+                    double acc = 0.0;
+                    for (size_t j = 0; j < k; ++j) acc += row[j] * v_in[j];
+                    v_out[i] = acc;
+                }
+                return;
+            }
+            std::vector<double> zv(na);
+            for (size_t j = 0; j < na; ++j) {
+                const int pos = axis[j];
+                zv[j] = (pos < 0) ? (dir[j] * v_in[s]) : (scale_vec[pos] * v_in[pos]);
+            }
+            std::fill(ray_scratch.begin(), ray_scratch.end(), 0.0);
+            #ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(r_pieces > 1)
+            #endif
+            for (size_t part = 0; part < r_pieces; ++part) {
+                double* row = ray_scratch.data() + part * k;
+                const size_t i_lo = (nm * part) / r_pieces;
+                const size_t i_hi = (nm * (part + 1U)) / r_pieces;
+                for (size_t i = i_lo; i < i_hi; ++i) {
+                    double di = 0.0;
+                    for (uint32_t t = off[i]; t < off[i + 1U]; ++t) {
+                        const uint32_t pk = aid_q[t];
+                        di += w_lut[pk & 0xFFU] * zv[pk >> 8];
+                    }
+                    di *= ratio_vec[i];
+                    for (uint32_t t = off[i]; t < off[i + 1U]; ++t) {
+                        const uint32_t pk = aid_q[t];
+                        const uint32_t j = pk >> 8;
+                        const double w = w_lut[pk & 0xFFU] * di;
+                        const int pos = axis[j];
+                        if (pos >= 0) row[pos] += w;
+                        else row[s] += dir[j] * w;
+                    }
+                }
+            }
+            for (size_t part = 0; part < r_pieces; ++part) {
+                const double* row = ray_scratch.data() + part * k;
+                for (size_t i = 0; i < k; ++i) v_out[i] += row[i];
+            }
+            for (size_t i = 0; i < n_sing; ++i) {
+                const uint32_t j = single_a[i];
+                const int pos = axis[j];
+                const double w = zv[j] * single_c[i] / (x.x[j] * pred[j]);
+                if (pos >= 0) v_out[pos] += w;
+                else v_out[s] += dir[j] * w;
+            }
+            for (size_t i = 0; i < s; ++i) v_out[i] *= scale_vec[i];
+        };
+
+        // 2. Solve active-set box-constrained quadratic subproblem over [lo_vec, hi_vec].
+        const double eps_m = std::numeric_limits<double>::epsilon();
+        const double ridge = eps_m * static_cast<double>(k) * static_cast<double>(k);
+        const double b_sq = vec_dot(b_vec, b_vec);
+        const double thresh = eps_m * b_sq;
+        std::vector<int8_t> face(k, 0), saved(k, 0);
+        std::vector<double> cg_p(k), cg_r(k), qv(k), t_vec(k), best_y(k);
+        std::vector<size_t> free_idx;
+        free_idx.reserve(k);
+        for (size_t j = 0; j < k; ++j) {
+            best_y[j] = std::clamp(b_vec[j], lo_vec[j], hi_vec[j]);
+            face[j] = (b_vec[j] < lo_vec[j]) ? -1 : ((b_vec[j] > hi_vec[j]) ? 1 : 0);
+        }
+        apply_ray(best_y, qv);
+        const double curr_b = vec_dot(b_vec, best_y);
+        const double sq_b = vec_dot(best_y, qv);
+        const double rate = (sq_b > curr_b && sq_b > 0.0) ? (curr_b / sq_b) : 1.0;
+        for (double& val : best_y) val *= rate;
+        double best_gain = rate * (curr_b - 0.5 * rate * sq_b);
+        saved = face;
+        size_t power = 1U, dist = 0U;
+        for (;;) {
+            free_idx.clear();
+            for (size_t j = 0; j < k; ++j) {
+                t_vec[j] = (face[j] < 0) ? lo_vec[j] : ((face[j] > 0) ? hi_vec[j] : 0.0);
+                if (face[j] == 0) free_idx.push_back(j);
+            }
+            apply_ray(t_vec, qv);
+            for (size_t j = 0; j < k; ++j) cg_r[j] = (face[j] != 0) ? 0.0 : (b_vec[j] - qv[j]);
+            if (h_mat.empty()) {
+                double rr = vec_dot(cg_r, cg_r);
+                cg_p = cg_r;
+                for (size_t step_i = 0; step_i < free_idx.size() && rr > thresh; ++step_i) {
+                    apply_ray(cg_p, qv);
+                    for (size_t j = 0; j < k; ++j) qv[j] += ridge * cg_p[j];
+                    const double denom = vec_dot(cg_p, qv);
+                    if (!(denom > 0.0)) break;
+                    const double alpha_cg = rr / denom;
+                    for (size_t j : free_idx) {
+                        t_vec[j] += alpha_cg * cg_p[j];
+                        cg_r[j] -= alpha_cg * qv[j];
+                    }
+                    const double next_rr = vec_dot(cg_r, cg_r);
+                    const double beta_cg = next_rr / rr;
+                    rr = next_rr;
+                    for (size_t j = 0; j < k; ++j) cg_p[j] = cg_r[j] + beta_cg * cg_p[j];
+                }
+            } else if (!free_idx.empty()) {
+                if (!solve_spd_chol_internal(h_mat, k, free_idx, cg_r, ridge, chol_L, chol_u, t_vec)) {
+                    break;
+                }
+            }
+            bool changed = false;
+            for (size_t j = 0; j < k; ++j) {
+                if (t_vec[j] < lo_vec[j]) { t_vec[j] = lo_vec[j]; face[j] = -1; changed = true; }
+                if (t_vec[j] > hi_vec[j]) { t_vec[j] = hi_vec[j]; face[j] = 1; changed = true; }
+            }
+            apply_ray(t_vec, qv);
+            const double obj = vec_dot(b_vec, t_vec) - 0.5 * vec_dot(t_vec, qv);
+            if (std::isfinite(obj) && obj > best_gain) {
+                best_y = t_vec;
+                best_gain = obj;
+            }
+            if (!changed) {
+                const double rel_tol = std::sqrt(thresh);
+                for (size_t j = 0; j < k; ++j) {
+                    if ((qv[j] - b_vec[j]) * static_cast<double>(face[j]) > rel_tol) {
+                        face[j] = 0;
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+            if (face == saved) break;
+            if (++dist == power) {
+                saved = face;
+                dist = 0U;
+                power = (power > (std::numeric_limits<size_t>::max() / 2U)) ? std::numeric_limits<size_t>::max() : (power * 2U);
+            }
+        }
+
+        // 3. Expand direction symmetrically across exact orbits & exact monotone line search.
+        for (size_t j = 0; j < na; ++j) {
+            const int pos = axis[j];
+            const double low = std::min(0.0, m_priv[j] - x.x[j]);
+            if (pos >= 0) {
+                step_d[j] = (best_y[pos] == lo_vec[pos])
+                    ? low
+                    : std::max(low, scale_vec[pos] * best_y[pos] / static_cast<double>(orbit.number[j]));
+            } else {
+                step_d[j] = std::max(low, dir[j] * best_y[s]);
+            }
+        }
+        for (size_t j = 0; j < na; ++j) step_d[j] = step_d[orbit.rep[j]];
+
+        double slope = 0.0;
+        for (size_t j = 0; j < na; ++j) slope += step_d[j] * (x.p[j] - 1.0);
+        if (!(slope > 0.0)) break;
+
+        bool moved = false;
+        z.x.resize(na);
+        for (double alpha = 1.0; alpha > eps_m; alpha *= 0.5) {
+            for (size_t j = 0; j < na; ++j) z.x[j] = x.x[j] + alpha * step_d[j];
+            if (!normalize_mass(z.x, comp_tot_d) || !eval_point(z)) continue;
+            if (kkt_certified(z.gap, global_tot_d, tol, tol_nats) || improvement(x, z) > 0.0L) {
+                carrier.add(x, z);
+                std::swap(x, z);
+                moved = true;
+                break;
+            }
+        }
+        ++iter;
+        if (!moved) break;
+    }
+
+    out.iters = iter;
+    out.kkt = x.gap;
+    out.emd = x.delta;
+    out.converged = kkt_certified(x.gap, global_tot_d, tol, tol_nats);
+    out.theta.resize(na);
+    const double inv_tot = 1.0 / comp_tot_d;
+    for (size_t j = 0; j < na; ++j) out.theta[j] = x.x[j] * inv_tot;
+    return out;
+}
+
+} // namespace proj_em
+
 inline CompSolveOut solve_component_sqp(size_t na,
                                         const std::vector<uint32_t>& single_a,
                                         const std::vector<double>& single_c,
@@ -2256,6 +3057,12 @@ inline CompSolveOut solve_component_sqp(size_t na,
                                         double comp_tot_d, double global_tot_d,
                                         int max_iter, double tol, double tol_nats,
                                         SolverMode mode = SolverMode::Auto) {
+    if (mode == SolverMode::Auto && nm > 0U && max_iter >= 10) {
+        CompSolveOut p_out = proj_em::solve_component_projected(
+            na, single_a, single_c, off, nm, aid_q, nnz_c, cnt, w_lut,
+            comp_tot_d, global_tot_d, max_iter, tol, tol_nats);
+        if (p_out.converged) return p_out;
+    }
     CompSolveOut out;
     const size_t n_sing = single_a.size();
     const double inv_tot = 1.0 / comp_tot_d;
@@ -3536,11 +4343,11 @@ inline EmResult run_ec_em(const std::vector<EquivClass>& ecs, uint32_t n_entitie
 //      mid-rank Legendre-(P1, P2) transform (requiring >= 64 records within +/-2 GC bins).
 //   3. Weighted within-species covariance W, leave-self-out weighted reference mean
 //      mu_bar_{-s}, Kish effective anchor count K_eff = 1 / sum(omega_a^2),
-//      between-species covariance S_B shrunk in Zellner's W-metric (B_0 = ETA_0 * W,
+//      between-species covariance S_B shrunk in the W-metric (B_0 = ETA_0 * W,
 //      ETA_0 = 0.03, NU_0 = 4.0), and exact Woodbury marginalization of a shared
-//      foreign-library shift psi ~ N(0, (1 / d_act) * W + B / K_eff) (Zellner unit-info) vs
+//      foreign-library shift psi ~ N(0, (1 / d_act) * W + B / K_eff) (0.167 at d_act = 6) vs
 //      native N(0, B / K_eff) across minority subsets (read share < 0.5, >= 16 scored
-//      fragments, candidate prefilter lbf1 > 0.5, leave-one-out member log-BF >= ln(10),
+//      fragments, positive single-species log-BF (lbf1 > 0), leave-one-out member log-BF >= ln(10),
 //      and --alpha-monotone cluster bar ln((M_cand / ALPHA_FDR) * max(0.1, alpha_fdr / ALPHA_FDR))
 //      matching 1% FWER ln(100 * M_cand) at default --alpha 0.01 while guaranteeing C(a1) <= C(a2)).
 
@@ -3726,7 +4533,6 @@ inline std::vector<uint8_t> compute_coherent_lof_rejections(
     static constexpr double MAX_MINORITY_SHARE = 0.50;
     static constexpr double ETA_0 = 0.03;
     static constexpr double NU_0 = 4.0;
-    static constexpr double MIN_CAND_LBF1 = 0.5;
 
     uint32_t m_cand = 0U;
     double tot_em_all = 0.0;
@@ -3962,7 +4768,11 @@ inline std::vector<uint8_t> compute_coherent_lof_rejections(
                         d2 += dr * W_inv[r_i * 6 + c_i] * (anc_stats[a_i].mu[c_i] - mu_bar[c_i]);
                     }
                 }
-                const double d2_ex = std::max(0.0, d2 - 3.0 * d_act_d * ETA_0);
+                // Exact Wilson-Hilferty chi^2_{d_act}(1 - alpha_fdr) upper quantile under N(0, ETA_0 * W):
+                const double z_lof_q = inv_norm_sf(std::clamp(alpha_fdr, 1e-12, 0.49));
+                const double wh_term = 1.0 - 2.0 / (9.0 * d_act_d) + z_lof_q * std::sqrt(2.0 / (9.0 * d_act_d));
+                const double chi2_deadzone = d_act_d * (wh_term * wh_term * wh_term) * ETA_0;
+                const double d2_ex = std::max(0.0, d2 - chi2_deadzone);
                 const double denom = 1.0 + d2_ex;
                 rob_wt[a_i] = anc_stats[a_i].wt / (denom * denom);
                 rob_sum += rob_wt[a_i];
@@ -4119,10 +4929,10 @@ inline std::vector<uint8_t> compute_coherent_lof_rejections(
     double cur_lbf = 0.0;
     double cur_share = 0.0;
 
-    static constexpr double LOF_LOO_MIN_LBF = 2.302585092994046; // ln(10)
+    static constexpr double LOF_LOO_MIN_LBF = 2.302585092994046; // ln(10): 10:1 member Bayes-factor floor
     const double loo_min_lbf = LOF_LOO_MIN_LBF;
     for (size_t i = 0; i < items.size(); ++i) {
-        if (items[i].lbf1 <= MIN_CAND_LBF1) continue;
+        if (!(items[i].lbf1 > 0.0)) continue;
         if (!(cur_share + items[i].share < MAX_MINORITY_SHARE)) continue;
         const lof_detail::Mat6 J_try = lof_detail::mat6_add(J_cur, items[i].sig_inv);
         lof_detail::Vec6 h_try{};

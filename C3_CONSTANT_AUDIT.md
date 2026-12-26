@@ -1,4 +1,8 @@
-# LITTORAL v0.12.0 — Adversarial Constant-Cliff Audit (`C3`)
+# LITTORAL v0.13.0 — Adversarial Constant-Cliff Audit (`C3`)
+
+In `0.13.0`, **4** open sensitivity constants are genuinely retired (`AMR_BUBBLE_TOL`, `LOF_CAUCHY_DEADZONE`, `LOF_CAND_PRE_LBF`, `SIGMA_HOST_BIO`; `HOST_GUARD_MARGIN` is retained openly after verifying conserved bacterial chrM/rRNA hostless-isolate calibration), and **3** newly introduced named constants (`C_TILT_MULT = 5.0` = `1 + 2 * MIN_CHAIN_SEEDS`, `AMR_XTALK_SHARE = 0.05`, and `AMR_DEDUP_SLOTS = 4096`) are swept at `0.5x / 2.0x` -> **26 open cliffs of 83 audited constants** (`2` open, `1` `HARMLESS_FLAT`, net `-2` vs. `0.12.0`'s `28`). See the `v0.13.0` sweep table at the bottom of this file.
+
+### Historical Baseline (`0.9.0`–`0.12.0`)
 
 The main baseline sweep table below is carried over from the audited `0.9.0` single-binary sweep (`143ab22724db2c125e76dd09f635ef51be40daa8e6ad2482c4d7a595de9bd0f8`, Linux x86_64 GCC vendored `zlib-ng 2.3.3`), paired with the unified `0.12.0` single-binary sweep (exact release binary, unified `0.9005` 3-mock baseline) at the bottom of this file. In `0.12.0`, **4** open sensitivity constants are genuinely retired (`C08_INDEL_PCT`, `MAX_FRAG_CANDS`, `BLEED_QD_CUTOFF`, `DTP_MIN_BULK_BINS`), **2** newly introduced/updated constants (`RENEWAL_THIN_FACTOR`, `HOST_GUARD_MARGIN`) are audited openly as open cliffs, **`TAU2_0`** (`1 / d_act` = `0.167` at `d_act = 6`) remains tracked openly as an open cliff, and **2** previously flat outlier constants (`LOF_CAUCHY_DEADZONE`, `LOF_CAND_PRE_LBF`) are honestly promoted to open after live `2.0x` flips -> **28 open cliffs of 80 audited constants** (`28 OPEN_CLIFF`, `47 HARMLESS_FLAT`, `2 DECLARED_CLI_LEVEL`, `3 RANK_DEFINITION`). `CHAIN_MAX_GAP = 1000`, `C14_HOST_FAST_LOGP = -11.5129`, `LOF_LOO_MIN_LBF = ln(10)`, `TARGET_CAP = MAX_GENOME_BINS (4096)`, `TAU2_0 = 1 / d_act`, and `HOST_GUARD_MARGIN = host_p0 + alpha_fdr` all remain honestly tracked as open cliffs.
 
@@ -158,3 +162,19 @@ All 4 genuinely retired cliffs below were removed from `src/littoral/_native/`, 
 | `AMR_BRIDGE_MAX_MISS` | `profiler.hpp` | `2.0` | `0` flips | `0` flips | `0` flips | `0` flips (4 CDC/FDA AMR isolates) | **HARMLESS_FLAT** |
 | `AMR_BRIDGE_MIN_CHROM_INS` | `profiler.hpp` | `64` | `0` flips | `0` flips | `0` flips | `0` flips (4 CDC/FDA AMR isolates) | **HARMLESS_FLAT** |
 | `AMR_INS_SD_FLOOR` | `profiler.hpp` | `20.0` | `0` flips | `0` flips | `0` flips | `0` flips (4 CDC/FDA AMR isolates) | **HARMLESS_FLAT** |
+
+
+## v0.13.0 Unified Single-Binary Constant Sweep (`stats.hpp`, `profiler.hpp`, `stream_index.hpp`)
+
+- **4 Open Cliffs Genuinely Retired in `0.13.0` (`28 -> 26` open of `83` audited after tracking `C_TILT_MULT` and `AMR_XTALK_SHARE` open and verifying `AMR_DEDUP_SLOTS` flat):**
+  1. `AMR_BUBBLE_TOL` (`profiler.hpp`) -> derived `1 + floor((1 - AMR_MIN_ANI) * |db|)` from `AMR_MIN_ANI`.
+  2. `LOF_CAUCHY_DEADZONE` (`stats.hpp`) -> derived Wilson-Hilferty chi-square upper quantile (`1 - alpha_fdr`).
+  3. `LOF_CAND_PRE_LBF` (`stats.hpp`) -> retired (`> 0.0` sign check).
+  4. `SIGMA_HOST_BIO` (`profiler.hpp`) -> retired (pure `O(1/N)` Cochran sandwich + Wilson delta-method variance; inter-arm donor SNPs handled via Cochran-Birge `Q`).
+- **2 New Named Constants Audited Openly (`0.5x / 1.0x / 2.0x` on shipped `0.13.0` binary):**
+
+| Constant | File | Value | 0.5x | 1.0x (shipped) | 2.0x | Flips (`0.5x / 2.0x`) | Classification |
+|---|---|---:|---:|---:|---:|---:|---|
+| `C_TILT_MULT` | `stats.hpp` | `1 + 2 * MIN_CHAIN_SEEDS` (`5.0`) | `2` LSO sister FPs (`5` calls) | `0` LSO sister FPs (`3` calls) | `0` LSO sister FPs (`3` calls) | `3 / 0` (4 LSO + `strain_sr_s1` + `zymo_d6310_pacbio`) | **OPEN_CLIFF** |
+| `AMR_XTALK_SHARE` | `profiler.hpp` | `0.05` (`0.05 * RHO_XTALK`) | `0.8670 / 0.9034` (`G4: 56`) | `0.8718 / 0.9084` (`G4: 56`) | `0.8718 / 0.9084` (`G4: 56`) | `1 / 0` (4 CDC/FDA + `cami2_strain_lr_s0`) | **OPEN_CLIFF** |
+| `AMR_DEDUP_SLOTS` | `profiler.hpp` | `4096` | `0.8718 / 0.9084` (`G4: 56`) | `0.8718 / 0.9084` (`G4: 56`) | `0.8718 / 0.9084` (`G4: 56`) | `0 / 0` (4 CDC/FDA + `cami2_strain_lr_s0`) | **HARMLESS_FLAT** |

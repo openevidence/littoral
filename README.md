@@ -4,6 +4,34 @@
 
 LITTORAL profiles paired-end, single-end, PacBio HiFi, and Oxford Nanopore reads in one unified C++20/Python core. It pairs canonical open-syncmer indexing and built-in human host depletion with collinear chaining, certified active-set/matrix-free EM, 1:1 decoy FDR, and dual ANI estimation.
 
+## What's new in 0.13.0 (vs. 0.12.0)
+
+- **Pure-CPU Projected Active-Set EM and parallel read-once streaming:** Solves equivalence-class abundance via exact column orbits, active-set BFGS, and secant-envelope Cholesky with zero external linear-algebra dependencies, paired with prefix-partitioned parallel streaming Pass 2 (supporting both stored-decoy and query-side-decoy indexes). On the 48.8 GB 8,522-genome marine short-read benchmark (16 threads), wall time drops 1.38x in mmap mode (54.6 s to 39.6 s) and 1.61x in streaming mode (89.2 s to 55.5 s), with 100% byte-identical outputs across mmap, streaming, and thread counts.
+- **Zero sister false positives on absent-species isolates:** Physical-coordinate 1 kb spatial out-of-anchor locus ANOVA with duplication-invariant variance scaling and a survivor-bias sign guard (c_tilt = 5.0) eliminates all sister-species false positives on Open-LSO (2/8 down to 0/8; total calls 8 to 6; depth titration 14/14 down to 8/14) while preserving PacBio CLR recall on Zymo D6310 (0.7500).
+- **Library-scaled AMR cross-talk rejection and DB-size-invariant occupancy FDR:** Evaluates deduplicated AMR molecule counts against library-scaled index-hopping background (AMR_XTALK_SHARE = 0.05), lifting Open-AMR CDC/FDA F1 to 0.8718 exact and 0.9084 family (+1.05 pp exact and +0.96 pp family ahead of KMA). Replacing Bonferroni occupancy scaling with Benjamini-Hochberg FDR over active candidates restores ATCC MSA-1003 HiFi to 0.9744 (tying Sylph) and lifts Open-2500 to 0.6189 (+2.32 pp ahead of Sylph) while retiring 4 open sensitivity constants (26 open of 83 audited, net -2).
+- **Memory and honest tradeoffs:** Storing sparse-to-dense 1 kb spatial OOA summaries and parallel streaming buffers adds +2.97 s and +117 MB (+0.76%) mmap RSS on bb2500 strain_sr_s0, +200 MB (+0.42%) mmap RSS on 8,522-genome marine_sr_s0, and +86.7 MB streaming RSS on 8,522-genome marine_sr_s0 (1.72 GiB peak; ERR11422908 adds +26.9 MB and strain_lr_s0 +2.4 MB while running 1.07x and 1.32x faster). Open-8500 mean F1 is essentially unchanged (-0.004 pp, 0.7683 to 0.7683; +6.52 pp ahead of Sylph) while both Open-2500 and Open-8500 abundance L1 improve.
+
+### Summary of 0.13.0 vs. 0.12.0 improvements
+
+| Benchmark suite | 0.12.0 | 0.13.0 | Delta |
+|---|---:|---:|---:|
+| Real vetted Zymo/D6331 mocks (n = 9, mean F1) | 0.9097 | 0.9097 | 0.00 pp (+5.69 pp vs. Sylph) |
+| Open-2500 community benchmark (n = 16, mean F1) | 0.6164 | 0.6189 | +0.24 pp (+2.32 pp vs. Sylph) |
+| Open-8500 community benchmark (n = 12, mean F1) | 0.7683 | 0.7683 | 0.00 pp (+6.52 pp vs. Sylph) |
+| Open-2500 abundance error (n = 16, mean L1, lower better) | 0.7267 | 0.7248 | -0.0019 |
+| Open-8500 abundance error (n = 12, mean L1, lower better) | 0.6663 | 0.6646 | -0.0018 |
+| Open-AMR CDC/FDA isolates (n = 4, exact F1) | 0.8576 | 0.8718 | +1.42 pp (+1.05 pp vs. KMA) |
+| Open-AMR CDC/FDA isolates (n = 4, family F1) | 0.8936 | 0.9084 | +1.48 pp (+0.96 pp vs. KMA) |
+| Open-LSO sister false positives (total calls) | 2/8 (8) | 0/8 (6) | -2 sister FPs (-2 total calls) |
+| Clinical pathogen spike-ins (1M & 10M host, 10 & 25 pairs) | 16/16 | 16/16 | 0 non-background FPs |
+| Low-abundance co-infection controls (down to 5e-5) | 12/12 | 12/12 | 0 false rejections |
+| 8,522-genome marine short-read runtime (16t, mmap / stream) | 54.6 s / 89.2 s | 39.6 s / 55.5 s | 1.38x / 1.61x faster |
+
+All 63 benchmark tasks pass with 0 failed runs, 0 non-converged EM runs, 0 NaN/Inf values, and 0 low-ANI (< 0.90) calls. All 5 null classes pass with 0 algorithmic false calls and byte-identical shuffle, mate-swap, ONT reverse-complement, thread, and streaming-vs-mmap invariance.
+
+<details>
+<summary>Earlier release notes (0.12.0 vs. 0.11.0)</summary>
+
 ## What's new in 0.12.0 (vs. 0.11.0)
 
 - **Outlier calibration, unpruned equivalence classes & host-Bloom guard:** Rescales outlier TAU2_0 to 1 / d_act (tracked open; lifting ERR11422908 and SRR12829161), retires MAX_FRAG_CANDS + BLEED_QD_CUTOFF (lifting SRR15702472 to 1.0000), and guards host error calibration, reaching 0.9097 on 9-Zymo mocks (+5.69 pp vs. Sylph, 5W/3T/2L).
@@ -27,6 +55,8 @@ LITTORAL profiles paired-end, single-end, PacBio HiFi, and Oxford Nanopore reads
 | Low-abundance co-infection & extreme-GC controls (down to 5e-5) | 20/20 | 20/20 | 0 false rejections |
 
 All 63 benchmark tasks pass with 0 failed runs, 0 non-converged EM runs, 0 NaN/Inf values, and 0 low-ANI (< 0.90) calls.
+
+</details>
 
 <details>
 <summary>Earlier release notes (0.11.0 vs. 0.10.0)</summary>
@@ -175,7 +205,7 @@ print(summary["n_called_species"], summary["estimated_error_rate"], summary["err
 4. **Unified quality-free error rate:** Fast-path host OOA survival (`O(1/N)` sandwich variance) and microbial containment-vs-OOA gaps combine in log-survival space (Bonferroni `inv_norm_sf` host-vs-`theta_ub`, Cochran–Birge SE). Jensen-corrected Phred survival runs only when neither is identifiable (`quality_unverified`).
 5. **Dual ANI and supported-rank calling:** Combines exact 50/50 Strong–Markov OOA survival (projected onto `[ani_jack_lo, ani_jack_hi]` when jackknife disagrees) with fixed 4,096-hash 16-block DTP jackknife containment. A rank (0.95 species, 0.86 genus, 0.78 family) is called only when lower bound, point estimate, and upper bound all clear its cutoff, plus the DTP occupancy GLRT at species rank.
 
-See `METHOD.md` for equations, `CLAIM.md` for contracts and edge regimes, and `C3_CONSTANT_AUDIT.md` for the full 80-constant C3 perturbation audit and 0.5x/2x sweep.
+See `METHOD.md` for equations, `CLAIM.md` for contracts and edge regimes, and `C3_CONSTANT_AUDIT.md` for the full 83-constant C3 perturbation audit and 0.5x/2x sweep.
 
 ## Benchmarks
 
@@ -349,14 +379,14 @@ Interleaved 3-repeat paired warm-cache builds on 16-core, 64 GiB RAM Linux conta
 
 ## Limitations
 
-- **Zero dataset-specific tuning, not zero constants:** 28 open sensitivity targets remain across 80 audited constants (`C3_CONSTANT_AUDIT.md`, 4 genuinely retired in 0.12.0; CHAIN_MAX_GAP, C14_HOST_FAST_LOGP, LOF_LOO_MIN_LBF, TARGET_CAP, TAU2_0, RENEWAL_THIN_FACTOR, HOST_GUARD_MARGIN, LOF_CAUCHY_DEADZONE, and LOF_CAND_PRE_LBF remain tracked openly).
+- **Zero dataset-specific tuning, not zero constants:** 26 open sensitivity targets remain across 83 audited constants (`C3_CONSTANT_AUDIT.md`, 4 genuinely retired in 0.13.0; CHAIN_MAX_GAP, C14_HOST_FAST_LOGP, LOF_LOO_MIN_LBF, TARGET_CAP, TAU2_0, RENEWAL_THIN_FACTOR, HOST_GUARD_MARGIN, C_TILT_MULT, and AMR_XTALK_SHARE remain tracked openly).
 - **Minority short-fragment outlier filtering:** Continuous anchor weighting evaluates all minority species (< 50% assigned reads and < 50% anchor weight) smoothly. Genuine minority species with 20%–30% shorter fragments than dominant anchors (e.g. degraded DNA or cell-free plasma) can be filtered and are always logged in `summary.json` (`lof_filtered_taxids`).
 - **Microbial cross-talk floor (5e-6 * N_mol):** Counts distinct coarse-binned (species, 8 bp start, 16 bp span) signatures, so single-species floors level off (~8 pairs at 200k, ~14 at 1M, ~20 at 4M, ~25 at 10M PE; 50 foreign pairs in 10M still called; 3 reads at N_mol = 40 clinical spikes).
 - **Format v3 & per-genome build RAM:** `FORMAT_VERSION = 3` uses a 64-bit adaptive prefix directory (up to 16.78M genomes, 47-bit overflow, 32-bit read `pos`; v2 indexes remain readable). `build` holds one genome's contigs in RAM at a time to canonicalize and sort (18.9 Mb genome: 122.4 to 125.2 MB).
 - **Mosaic / conserved-block relatives:** A genome sharing 31% of bins at 0.95 local identity (true containment ~0.903) can pass independent breadth and local identity gates at low-to-moderate depth because expected breadth scales by 0.95^23 = 0.307, until depth enables `ani_jack` rejection.
 - **Unverified quality at low depth:** Without host reads or sufficient depth (`>= 1` jackknife genome), error rate falls back to `quality_unverified` and widens the lower bound back to zero error (limiting low-depth ONT sensitivity; see reads-needed table above).
 - **Pre-0.3.2 indexes:** Indexes built before 0.3.2 remain readable (emitting a stderr warning and `index_canonical_contigs: false`) but stay contig-order and strand dependent until rebuilt.
-- **Streaming spill & downstream heap:** `stream` mode uses 0.532–2.552 GB unlinked temp spill on 48.8 GB indexes and 1.26–1.72 GiB peak RSS; Format v3 `stream` supports full 32-bit read positions (past 16.77 Mb) (see Known issues).
+- **Streaming spill & downstream heap:** `stream` mode uses 0.532–2.552 GB unlinked temp spill on 48.8 GB indexes and 1.25–1.72 GiB peak RSS (1.72 GiB on 8,522-genome marine short reads); Format v3 `stream` supports full 32-bit read positions (past 16.77 Mb) (see Known issues).
 - **Cross-species collapse and saturation:** Keys shared by >512 postings collapse to one representative per species. `unique_reads` saturates near 786,432 fragments per genome. Reverse-decoy q-values are not real-world FDRs. No MAG binning.
 
 <details>
