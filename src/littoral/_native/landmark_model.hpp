@@ -146,12 +146,10 @@ inline double spatial_loss(const Observation& x, double f) {
     // (where kuipd -> 0 continuously as d -> n). Molecule-tag dose CDF kuipv^2 compares multinomial dose
     // across loci and uses effective sample size f directly (eliminating the O(n^2) d -> n-1 singularity).
     const auto q_occ = f * quotient(x.n, x.n - f);
-    const auto between = quotient(x.d * x.gd, x.gd - x.d);
     const double peak = std::max({gap,
                                   bridge(q_occ * x.kuipd * x.kuipd),
-                                  bridge(f * x.kuipv * x.kuipv),
-                                  bridge(between * x.diff * x.diff)});
-    return std::max(0., peak - std::log(4.));
+                                  bridge(f * x.kuipv * x.kuipv)});
+    return std::max(0., peak - std::log(3.));
 }
 
 struct Reference {
@@ -235,9 +233,11 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
     for (size_t i = 1; i <= groups; ++i) richness[i] = richness[i - 1] + double(groups) / (groups - i + 1);
     const double cutoff = std::pow(SPECIES_ANI_CUTOFF, K_MER);
     const double extent = std::max(0., quotient(sample.bases, sample.fragments) - sample.mates * (K_MER - 1.));
+    struct ActiveDonor { uint32_t species; double m_eff; double n; };
     double disputed = 0, exposure = 0;
     size_t informative = 0;
     std::vector<double> sp_disputed(species, 0.);
+    std::vector<double> sp_donor_m(species, 0.), sp_donor_n(species, 0.);
     std::vector<InsertSample> inserts(species);
     check(sources.size() == ng && ev.reference.size() == ng && ev.overlap.size() == ng,
           "incomplete source metadata");
@@ -267,6 +267,13 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         const double disp_j = z.disagreement * within;
         disputed += disp_j;
         sp_disputed[source.species] += disp_j;
+        const double m_eff = x.m * within;
+        if (m_eff > sp_donor_m[source.species] ||
+            (m_eff == sp_donor_m[source.species] && m_eff > 0. &&
+             (sp_donor_n[source.species] == 0. || x.n < sp_donor_n[source.species]))) {
+            sp_donor_m[source.species] = m_eff;
+            sp_donor_n[source.species] = x.n;
+        }
         exposure += x.n;
         informative += (x.n > 0) ? 1U : 0U;
         auto& s = inserts[source.species];
@@ -304,12 +311,24 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
     }
     const auto mark = insert_loss(inserts);
     const auto units = quotient(informative, exposure);
+    std::vector<ActiveDonor> donors;
+    for (uint32_t s = 0; s < species; ++s) {
+        if (sp_donor_m[s] > 0.) donors.push_back({s, sp_donor_m[s], sp_donor_n[s]});
+    }
     std::vector<double> combined(ng);
     for (size_t j = 0; j < ng; ++j) {
         const auto& x = ev.values[j];
         auto& z = result.genomes[j];
         const uint32_t sp = sources[j].species;
-        const double rate_j = quotient(std::max(0., disputed - sp_disputed[sp]), exposure);
+        const double rate_disp = quotient(std::max(0., disputed - sp_disputed[sp]), exposure);
+        double rate_xtalk = 0.;
+        for (const auto& dn : donors) {
+            if (dn.species == sp) continue;
+            const double denom = std::max(x.n, dn.n);
+            if (denom > 0.) rate_xtalk += dn.m_eff / denom;
+        }
+        rate_xtalk *= RHO_XTALK;
+        const double rate_j = std::min(rate_disp, rate_xtalk);
         const auto a = x.n * units, b = rate_j ? a / std::expm1(rate_j) : std::numeric_limits<double>::infinity();
         const auto logp = double(census::log_tail(uint64_t(x.n), uint64_t(x.d), a, b));
         check(logp <= 0. && std::isfinite(mark[sp]), "invalid interference evidence");

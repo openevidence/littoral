@@ -7,7 +7,7 @@ authors:
     family-names: Tarashansky
     affiliation: OpenEvidence
 license: Apache-2.0
-version: "1.0.0"
+version: "1.0.1"
 date-released: "2026-12-26"
 repository-code: "https://github.com/openevidence/littoral"
 keywords:

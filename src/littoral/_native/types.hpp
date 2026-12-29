@@ -18,7 +18,7 @@
 
 namespace litd {
 
-static constexpr const char* VERSION_STR = "1.0.0";
+static constexpr const char* VERSION_STR = "1.0.1";
 static constexpr char IDX_MAGIC[16] = {
     'L','I','T','T','O','R','A','L','_','I','D','X','_','0','0','1'
 };
@@ -106,6 +106,7 @@ static constexpr double SPECIES_ANI_CUTOFF = 0.95;
 static constexpr double GENUS_ANI_CUTOFF = 0.86;
 static constexpr double FAMILY_ANI_CUTOFF = 0.78;
 static constexpr double ALPHA_RANK = 0.05;
+static constexpr double RHO_XTALK = 5e-6;
 // Legacy Format v3 LCA/dedup-bitset constants retired in Format v4.
 static constexpr uint32_t BIN_WORDS = MAX_GENOME_BINS / 64;
 

@@ -28,6 +28,7 @@
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2136,7 +2137,6 @@ inline int profile_reads(const ProfileConfig& cfg) {
     }
 
     // Exact HLL-14 microbial library size for AMR mu_xtalk.
-    static constexpr double RHO_XTALK = 5e-6;
     double tot_mic_em_xtalk = 0.0;
     {
         constexpr double HLL_M = static_cast<double>(pdetail::ThreadScratch::MIC_HLL_M);
@@ -2475,14 +2475,31 @@ inline int profile_reads(const ProfileConfig& cfg) {
     std::vector<AmrRow> amr_rows;
     uint32_t n_called_amr = 0;
     if (has_amr) {
-        std::vector<rx::Call> rx_calls = rx_readout.run(nworkers, mu_xtalk, alpha_fdr, cfg.alpha_rank);
-        std::unordered_map<uint32_t, size_t> row_by_a;
+        double tot_called_bp = 0.0, sum_ref_bp = 0.0;
+        for (uint32_t g = 0; g < ng; ++g) {
+            sum_ref_bp += static_cast<double>(idx.genomes[g].genome_bp);
+            if (g_called[g]) tot_called_bp += static_cast<double>(idx.genomes[g].genome_bp);
+        }
+        const double mean_ref_bp = (ng > 0U) ? (sum_ref_bp / static_cast<double>(ng)) : 1000.0;
+        const double mu_xtalk_per_bp = mu_xtalk / std::max(tot_called_bp, std::max(1000.0, mean_ref_bp));
+        std::vector<rx::Call> rx_calls = rx_readout.run(nworkers, mu_xtalk_per_bp, alpha_fdr, cfg.alpha_rank);
+        if (!rx_calls.empty()) {
+            std::vector<double> pvs(rx_calls.size());
+            for (size_t i = 0; i < rx_calls.size(); ++i) pvs[i] = std::clamp(rx_calls[i].q_val, 0.0, 1.0);
+            const auto qvs = bh_fdr(pvs, std::max<size_t>(rx_calls.size(), na));
+            for (size_t i = 0; i < rx_calls.size(); ++i) {
+                rx_calls[i].q_val = qvs[i];
+                if (rx_calls[i].called && qvs[i] > alpha_fdr) rx_calls[i].called = false;
+            }
+        }
+        std::map<std::pair<uint32_t, std::string>, size_t> row_by_a;
         for (auto& c : rx_calls) {
             const uint32_t a = rx_cat.genes[c.gene].orig_idx;
             if (a >= na) continue;
-            auto it = row_by_a.find(a);
+            const std::pair<uint32_t, std::string> rk{a, c.name};
+            auto it = row_by_a.find(rk);
             if (it == row_by_a.end()) {
-                row_by_a[a] = amr_rows.size();
+                row_by_a[rk] = amr_rows.size();
                 AmrRow ar;
                 ar.a = a;
                 ar.sym = std::move(c.name);
@@ -2496,6 +2513,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             } else {
                 auto& ar = amr_rows[it->second];
                 if (c.called && !ar.called) { ar.called = true; ar.sym = std::move(c.name); ar.q_val = c.q_val; }
+                else if (c.called) ar.q_val = std::min(ar.q_val, c.q_val);
                 ar.cov_frac = std::max(ar.cov_frac, std::clamp(c.coverage, 0.0, 1.0));
                 ar.mean_depth += c.depth;
                 ar.est_reads += static_cast<double>(c.reads);
@@ -2611,40 +2629,27 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 }
             }
             if (n_called_in == 0U) continue;
-            double z_sum = 0.0;
             uint32_t n_tied = 0U;
             uint32_t sole_tied_sp = UINT32_MAX;
             for (const auto& [sp, qd] : ent.sp_m) {
                 if (sp < ns && sp_eval[sp].called_species && sp_eval[sp].seq_abund > 0.0) {
-                    const double w = sp_eval[sp].seq_abund * std::exp(-0.25 * static_cast<double>(qd - q_min));
-                    z_sum += w;
                     if (static_cast<uint32_t>(qd - q_min) <= 4U) {
                         ++n_tied;
                         sole_tied_sp = sp;
                     }
                 }
             }
-            if (z_sum <= 0.0) continue;
+            if (n_tied == 0U) continue;
             n_link += ent.val.count;
             if (n_tied == 1U && sole_tied_sp < ns) {
                 if (sp_w_buf[sole_tied_sp] == 0.0 && sp_u_buf[sole_tied_sp] == 0ULL) sp_touched.push_back(sole_tied_sp);
                 sp_u_buf[sole_tied_sp] += ent.val.count;
+                sp_w_buf[sole_tied_sp] += static_cast<double>(ent.val.count);
             } else if (n_tied >= 2U) {
                 n_shared_tied += ent.val.count;
             }
-            for (const auto& [sp, qd] : ent.sp_m) {
-                if (sp < ns && sp_eval[sp].called_species && sp_eval[sp].seq_abund > 0.0) {
-                    const double w = sp_eval[sp].seq_abund * std::exp(-0.25 * static_cast<double>(qd - q_min));
-                    const double contrib = static_cast<double>(ent.val.count) * (w / z_sum);
-                    if (sp_w_buf[sp] == 0.0 && sp_u_buf[sp] == 0ULL) sp_touched.push_back(sp);
-                    sp_w_buf[sp] += contrib;
-                }
-            }
         }
-        if (n_link == 0ULL || sp_touched.empty()) {
-            for (uint32_t sp : sp_touched) { sp_w_buf[sp] = 0.0; sp_u_buf[sp] = 0ULL; }
-            continue;
-        }
+        if (n_link == 0ULL) continue;
         const double frag_frac = static_cast<double>(a_raw_best[ar.a]) / static_cast<double>(std::max<uint64_t>(1ULL, n_reads_input));
         const double chim_base = 2.0 * gamma_chim_hat * static_cast<double>(a_raw_best[ar.a]);
         auto mu_bg_sp = [&](uint32_t sp) noexcept -> double {
@@ -2653,6 +2658,24 @@ inline int profile_reads(const ProfileConfig& cfg) {
             const double chim_mu = chim_base * pi_s;
             return decoy_mu + chim_mu + 1e-4;
         };
+        auto mark_shared_ambiguous = [&]() {
+            double mu_shared_bg = 0.0;
+            for (uint32_t sp = 0; sp < ns; ++sp) {
+                if (sp_eval[sp].called_species && sp_eval[sp].seq_abund > 0.0) mu_shared_bg += mu_bg_sp(sp);
+            }
+            if (n_shared_tied >= litd::MIN_UNIQUE_READS &&
+                litd::poisson_log10_bf(static_cast<double>(n_shared_tied), std::max(1e-4, mu_shared_bg)) >= litd::MIN_LOG10_BF) {
+                ar.host_link_reads = n_link;
+                ar.host_posterior = 0.0;
+                ar.host_taxid = 0;
+                ar.host_name = "-";
+                ar.linkage_class = "ambiguous_host";
+            }
+        };
+        if (sp_touched.empty()) {
+            mark_shared_ambiguous();
+            continue;
+        }
 
         uint32_t best_sp = sp_touched[0];
         double best_ex = sp_w_buf[best_sp] - mu_bg_sp(best_sp);
@@ -2673,7 +2696,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             }
         }
         const double w_best = sp_w_buf[best_sp];
-        const double w_other = std::max(0.0, static_cast<double>(n_link) - w_best);
+        const double w_other = std::max(0.0, static_cast<double>(n_link - n_shared_tied) - w_best);
         const uint64_t u_best = sp_u_buf[best_sp];
         const double mu_best = mu_bg_sp(best_sp);
         const double bf_best = poisson_log10_bf(w_best, mu_best);
@@ -2683,7 +2706,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
         for (uint32_t sp : sp_touched) { sp_w_buf[sp] = 0.0; sp_u_buf[sp] = 0ULL; }
 
-        if (!(bf_best >= MIN_LOG10_BF)) continue; // unlinked (consistent with decoy + library-chimera background)
+        if (!(bf_best >= MIN_LOG10_BF)) { mark_shared_ambiguous(); continue; } // shared mobile plasmid or unlinked background
 
         const double e_best = std::max(0.0, w_best - mu_best);
         const double e_other = std::max(0.0, w_other - mu_other_sum);
@@ -2718,8 +2741,10 @@ inline int profile_reads(const ProfileConfig& cfg) {
         if (x.called != y.called) return x.called > y.called;
         if (x.cov_frac != y.cov_frac) return x.cov_frac > y.cov_frac;
         if (x.est_reads != y.est_reads) return x.est_reads > y.est_reads;
-        return idx.get_str(idx.amr[x.a].id_str_off, idx.amr[x.a].id_str_len)
-             < idx.get_str(idx.amr[y.a].id_str_off, idx.amr[y.a].id_str_len);
+        const auto ix_id = idx.get_str(idx.amr[x.a].id_str_off, idx.amr[x.a].id_str_len);
+        const auto iy_id = idx.get_str(idx.amr[y.a].id_str_off, idx.amr[y.a].id_str_len);
+        if (ix_id != iy_id) return ix_id < iy_id;
+        return x.sym < y.sym;
     });
 
     // 16. Format & atomically write TSVs and summary.json.

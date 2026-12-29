@@ -227,7 +227,7 @@ struct Observation {
     double n = 0, d = 0, m = 0, M = 0, one = 0, pairs = 0, eq = 0, ne = 0;
     double loc = 0, loc_eq = 0, loc_ne = 0, peer_eq = 0, peer_ne = 0;
     double an = 0, ad = 0, am = 0, apairs = 0, negn = 0, negd = 0, neg = 0, div = 0;
-    double bins = 0, bin_d2 = 0, gd = 0, gap = 0, kuipd = 0, kuipv = 0, diff = 0;
+    double bins = 0, bin_d2 = 0, gap = 0, kuipd = 0, kuipv = 0;
 };
 
 struct Composition {
@@ -294,10 +294,9 @@ struct Windows {
         x.negn = dec.exclusive.possible; x.negd = dec.exclusive.observed; x.neg = dec.exclusive.total;
         x.div = r.diversity();
         const auto begin = offset[g], end = offset[g + 1];
-        for (size_t k = begin; k < end; ++k) x.gd += bins[k].all;
         if (!p.observed) return x;
         uint64_t n = 0, d = 0, m = 0, any = 0, first = 0, prev = 0;
-        double dp = 0, dn = 0, mp = 0, mn = 0, bp = 0, bn = 0;
+        double dp = 0, dn = 0, mp = 0, mn = 0;
         for (size_t k = begin; k < end; ++k) {
             const auto& b = bins[k];
             const uint64_t lo = n;
@@ -315,13 +314,11 @@ struct Windows {
                 mp = std::max(mp, m / x.m - n / x.n);
                 prev = n;
             }
-            const double delta = any / x.gd - d / x.d;
-            bp = std::max(bp, delta); bn = std::min(bn, delta);
         }
         check(d == p.observed && m == p.distinct && n == p.possible &&
               p.observed <= any && any <= a.observed, "window totals disagree with marker join");
         x.gap = std::max(x.gap, double(first + n - prev));
-        x.kuipd = dp - dn; x.kuipv = mp - mn; x.diff = bp - bn;
+        x.kuipd = dp - dn; x.kuipv = mp - mn;
         return x;
     }
 };

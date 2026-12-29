@@ -1260,10 +1260,12 @@ private:
     }
 
     struct Bar {
-        double rate = 0.0, scale = 1.0, need = 0.0;
+        double rate = 0.0, scale = 1.0, need = 0.0, rho_pool = 0.0, p_cut = 1e-4;
         const std::vector<uint32_t>* depth = nullptr;
         bool operator()(uint32_t j, uint32_t n) const noexcept {
-            return static_cast<double>(n) * scale >= need * std::max(1.0, rate * static_cast<double>((*depth)[j]));
+            if (static_cast<double>(n) * scale < need * std::max(1.0, rate * static_cast<double>((*depth)[j]))) return false;
+            if (rho_pool > 0.0 && litd::poisson_sf(n, rho_pool * static_cast<double>((*depth)[j])) > p_cut) return false;
+            return true;
         }
         // Unanimous aligned reference-match support at clean low-depth (1x-2x) loci where rate * depth < 1.0:
         // novel SNPs still require the full Gumbel bar operator() (n >= 2), while 1x unanimous reference
@@ -1288,12 +1290,22 @@ private:
         r.need = l3 - std::log(alpha_rank);
         r.depth = &depth;
         r.allow_low_depth = allow_low_depth;
+        double sum_d = 0.0;
+        uint32_t cov_n = 0;
+        for (size_t j = 0; j < all.size(); ++j) if (depth[j]) { sum_d += double(depth[j]); ++cov_n; }
+        const double mean_d = cov_n ? (sum_d / double(cov_n)) : 1.0;
+        r.p_cut = alpha_rank / (3.0 * static_cast<double>(std::max<size_t>(1U, all.size())));
+        double err_sum = 0.0, err_den = 0.0;
         uint32_t m = 0;
         auto bump = [&](uint32_t cnt, uint32_t d) {
+            err_sum += double(cnt);
+            err_den += double(d);
+            const double denom = std::max(double(d), mean_d);
+            const double rr = denom > 0.0 ? (double(cnt) / denom) : 0.0;
             if (d && (d >= static_cast<uint32_t>(MISMATCH) || cnt > 1U) &&
-                (cnt > m || (cnt == m && m && double(cnt) / double(d) > r.rate))) {
+                (cnt > m || (cnt == m && m && rr > r.rate))) {
                 m = cnt;
-                r.rate = double(cnt) / double(d);
+                r.rate = rr;
             }
         };
         for (size_t j = 0; j < all.size(); ++j) {
@@ -1308,6 +1320,7 @@ private:
                 if (b != first_b && b != second_b && b != int(t[j])) bump(n_odd[j][static_cast<size_t>(b)], depth[j]);
             }
         }
+        r.rho_pool = (err_den > 0.0) ? (err_sum / err_den) : 0.0;
         return r;
     }
 
@@ -1377,7 +1390,9 @@ private:
         std::vector<Cand> heap;
         std::vector<Copy> kept;
         auto gain = [&](const Cand& k) {
-            return static_cast<double>(support_gain(k.g, [](const Placed& p) { return int(p.score); })) - k.bare;
+            bool already_kept = false;
+            for (const auto& kc : kept) if (kc.g == k.g) { already_kept = true; break; }
+            return static_cast<double>(support_gain(k.g, [](const Placed& p) { return int(p.score); })) - ((kept.empty() || already_kept) ? k.bare : 0.0);
         };
         for (uint32_t g : genes) {
             const uint32_t L = cat.genes[g].len;
@@ -1419,8 +1434,8 @@ private:
                 Counts all, op, ne, no;
                 count(k.g, all, [](const Placed&, int) { return true; });
                 count(k.g, op, [&](const Placed& p, int y) { return open[p.win].get(y); });
-                count(k.g, ne, [&](const Placed& p, int y) { return open[p.win].get(y) && err1[p.win].get(y); });
-                count(k.g, no, [&](const Placed& p, int y) { return open[p.win].get(y) && odd[p.win].get(y); });
+                count(k.g, ne, [&](const Placed& p, int y) { return err1[p.win].get(y); });
+                count(k.g, no, [&](const Placed& p, int y) { return odd[p.win].get(y); });
                 const auto d = depth_of(all);
                 std::vector<uint8_t> t(L);
                 for (uint32_t j = 0; j < L; ++j) t[j] = cat.at(k.g, j);
@@ -1524,11 +1539,10 @@ private:
         for (uint32_t j = 0; j < L; ++j) m.t[j] = cat.at(g, j);
         Counts n_err1, n_odd, votes, unabs;
         count(g, m.all, [](const Placed&, int) { return true; });
-        count(g, n_err1, [&](const Placed& p, int y) { return open[p.win].get(y) && err1[p.win].get(y); });
-        count(g, n_odd, [&](const Placed& p, int y) { return open[p.win].get(y) && odd[p.win].get(y); });
+        count(g, n_err1, [&](const Placed& p, int y) { return err1[p.win].get(y); });
+        count(g, n_odd, [&](const Placed& p, int y) { return odd[p.win].get(y); });
         m.depth = depth_of(m.all);
         const Bar real = bar(m.all, n_err1, n_odd, m.depth, m.t, alpha_rank_, allow_low_depth);
-        const double z2 = 2.0 * std::log(static_cast<double>(L) / alpha_rank_);
         std::vector<uint8_t>& c = m.c;
         c = m.t;
         for (int round = 0; round < 16; ++round) {
@@ -1544,10 +1558,12 @@ private:
                 for (size_t b = 0; b < 4U; ++b) heard |= real.base_ok(j, votes[j][b], static_cast<uint8_t>(b), m.t[j]);
                 const auto& v = (!heard && round == 0) ? unabs[j] : votes[j];
                 const int top = top_of(v, m.t[j]);
-                const double a = v[m.t[j]], b = v[static_cast<size_t>(top)];
-                const bool ref_pass = real.ref_ok(j, v[m.t[j]]);
-                const bool top_pass = real.base_ok(j, v[static_cast<size_t>(top)], static_cast<uint8_t>(top), m.t[j]);
-                n[j] = (ref_pass && (b - a) * (b - a) <= z2 * (a + b))
+                const uint32_t na = v[m.t[j]], nb = v[static_cast<size_t>(top)];
+                const bool ref_pass = real.ref_ok(j, na);
+                const bool top_pass = real.base_ok(j, nb, static_cast<uint8_t>(top), m.t[j]);
+                const bool alt_sig = top_pass && (top != int(m.t[j])) && (nb > na) &&
+                    (litd::log_binom_sf(nb, na + nb, 0.5) <= std::log(alpha_rank_));
+                n[j] = (ref_pass && !alt_sig)
                      ? m.t[j]
                      : (top_pass ? static_cast<uint8_t>(top) : NONE);
             }
@@ -1593,8 +1609,8 @@ private:
     bool judge(Copy& m, bool allow_low_depth = false) const {
         const uint32_t L = static_cast<uint32_t>(m.c.size());
         Counts n_err1, n_odd, against, beyond, compat;
-        count(m.g, n_err1, [&](const Placed& p, int y) { return open[p.win].get(y) && err1[p.win].get(y); });
-        count(m.g, n_odd, [&](const Placed& p, int y) { return open[p.win].get(y) && odd[p.win].get(y); });
+        count(m.g, n_err1, [&](const Placed& p, int y) { return err1[p.win].get(y); });
+        count(m.g, n_odd, [&](const Placed& p, int y) { return odd[p.win].get(y); });
         auto fits_and_gains = [&](const Placed& p) {
             const int v = score(p, m.c);
             return top_of_win(p.win) - v < MISMATCH && v > got[p.win];
@@ -1719,7 +1735,8 @@ private:
             for (int j = a; j < b; ++j) co += raw_own[static_cast<size_t>(j)];
             if (co > best_comp_own) { best_comp_own = co; best_a = a; best_b = b; }
         }
-        uint32_t contradicts = 0;
+        uint32_t contradicts = 0, absent_cov = 0;
+        std::vector<uint8_t> is_miss(L, 0U);
         for (uint32_t j = 0; j < L; ++j) {
             const bool in_mol = (static_cast<int>(j) >= best_a && static_cast<int>(j) < best_b);
             if (in_mol && raw_own[j]) {
@@ -1729,7 +1746,24 @@ private:
                 ++r.shared;
             } else {
                 ++r.missing;
+                is_miss[j] = 1U;
             }
+        }
+        // Any contiguous missing segment that is both covered by reads (m.all) and contains a supported
+        // base contradicting m.t[j] is positively absent (not merely an unsequenced or codon-clipped tip).
+        for (uint32_t j = 0; j < L;) {
+            if (!is_miss[j]) { ++j; continue; }
+            uint32_t seg_cov = 0U;
+            bool seg_contra = false;
+            while (j < L && is_miss[j]) {
+                const int top_all = top_of(m.all[j], m.t[j]);
+                if (real(j, m.all[j][static_cast<size_t>(top_all)])) {
+                    ++seg_cov;
+                    if (top_all != int(m.t[j])) seg_contra = true;
+                }
+                ++j;
+            }
+            if (seg_contra) absent_cov += seg_cov;
         }
         r.coverage = L ? static_cast<double>(r.own + r.shared) / static_cast<double>(L) : 0.0;
         // Continuous zero-cliff chimeric terminal truncation penalty against unclipped m.t:
@@ -1766,21 +1800,24 @@ private:
         }
         // When relying on 1x ref_ok bases (< 50% of gene at >= 2x Gumbel Bar), require >= 3 distinct
         // placement groups AND clearance of the shared microbial cross-talk null mu_xtalk_ (RHO_XTALK * N_mol).
+        const double mu_g = mu_xtalk_ * static_cast<double>(L) + litd::RHO_XTALK * static_cast<double>(win.size());
         if (strong_cov * 2U < L) {
             if (uniq_place_grps < 3U) return false;
-            if (mu_xtalk_ > 0.0) {
+            if (mu_g > 0.0) {
                 const double u_eff = static_cast<double>(uniq_place_grps);
-                const double lbf = litd::poisson_log10_bf(u_eff, mu_xtalk_);
-                const double pv = litd::poisson_sf(uniq_place_grps, mu_xtalk_);
+                const double lbf = litd::poisson_log10_bf(u_eff, mu_g);
+                const double pv = litd::poisson_sf(uniq_place_grps, mu_g);
                 r.q_val = pv;
                 if (lbf < litd::MIN_LOG10_BF || pv > alpha_fdr_) return false;
             } else {
-                r.q_val = 0.0;
+                r.q_val = litd::poisson_sf(uniq_place_grps, 1e-12);
             }
         } else {
-            r.q_val = 0.0;
+            const uint64_t k_obs = std::max<uint64_t>(1U, uniq_place_grps);
+            r.q_val = litd::poisson_sf(k_obs, std::max(1e-12, mu_g));
         }
-        return r.own >= (r.missing + proven_absent_tail) && (contradicts > 0U || r.own > r.shared);
+        const uint32_t span = r.own + r.shared;
+        return span >= (r.missing + proven_absent_tail) && r.own >= absent_cov && (contradicts > 0U || r.own > r.shared);
     }
 
     void name(Call& r, const std::vector<uint8_t>& c, const std::vector<uint32_t>& genes) const {
