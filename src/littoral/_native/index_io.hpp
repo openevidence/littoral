@@ -444,16 +444,27 @@ public:
             if (all_min_ps) std::vector<uint8_t>().swap(genome_pos_shifts_);
         }
 
-        // Map or copy host Bloom slice (512 MiB; copy_host keeps hot pages pinned in RAM during streaming).
+        // Map the host section or retain an exact first-stage projection for streaming.
         if (hdr.has_host && hdr.host_n_blocks > 0) {
             const uint64_t bytes = hdr.host_n_blocks * 64ULL;
             if (copy_host) {
-                stream_host_buf_.resize(static_cast<size_t>(bytes));
-                if (!lit::pread_exact(fd_, stream_host_buf_.data(), stream_host_buf_.size(), hdr.off_host_bloom, &err)) {
-                    close();
-                    return false;
+                stream_host_buf_.resize(static_cast<size_t>(hdr.host_n_blocks) * 4);
+                std::vector<uint64_t> buffer(index_io_tile / sizeof(uint64_t));
+                for (uint64_t b = 0; b < hdr.host_n_blocks;) {
+                    const auto n = std::min<uint64_t>(buffer.size() / 8, hdr.host_n_blocks - b);
+                    if (!lit::pread_exact(fd_, buffer.data(), n * 64, hdr.off_host_bloom + b * 64, &err)) {
+                        close(); return false;
+                    }
+                    for (size_t i = 0; i < n; ++i) {
+                        std::memcpy(stream_host_buf_.data() + (b + i) * 4, buffer.data() + i * 8, 32);
+                    }
+                    b += n;
                 }
-                host_bloom.words = reinterpret_cast<const uint64_t*>(stream_host_buf_.data());
+                host_tail_.fd = fd_;
+                host_tail_.origin = hdr.off_host_bloom;
+                host_tail_.failed.store(false, std::memory_order_relaxed);
+                host_bloom.words = stream_host_buf_.data();
+                host_bloom.tail = &host_tail_;
             } else {
                 if (!host_slice_.map(fd_, hdr.off_host_bloom, bytes, MADV_RANDOM, err)) {
                     close();
@@ -593,7 +604,7 @@ public:
     void release_host_and_amr() noexcept {
         host_slice_.unmap();
         amr_slice_.unmap();
-        std::vector<uint8_t>().swap(stream_host_buf_);
+        std::vector<uint64_t>().swap(stream_host_buf_);
         std::vector<uint8_t>().swap(stream_amr_buf_);
         host_bloom = BloomView{};
         amr_tbl = RadixTableView{};
@@ -657,7 +668,8 @@ public:
 
     // Owned buffers used by read-once streaming mode (zero mmap) and v2 compat upconversion.
     std::vector<uint8_t> stream_meta_buf_;
-    std::vector<uint8_t> stream_host_buf_;
+    BloomTail host_tail_;
+    std::vector<uint64_t> stream_host_buf_;
     std::vector<uint8_t> stream_amr_buf_;
     std::vector<GenomeDiskV3> compat_genomes_;
     std::vector<uint8_t> genome_pos_shifts_;

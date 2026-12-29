@@ -3,14 +3,14 @@
 //
 // Recruit  palindromically tiled windows of reads (at most 256 bases) whose best alignment
 //          (single-window or collinearly linked across indels / long-read windows) clears
-//          MIN_SCORE = 32 under +1 match / -4 mismatch.
+//          the library-scaled Karlin-Altschul extreme-value threshold under +1 match / -4 mismatch.
 // Read out deduplicate identical read windows before placement (exact 1x == Nx PCR-duplication
 //          invariance and O(unique windows) plasmid scaling), then count distinct placement
 //          starts supporting each valid ACGT base.
 // Decide   a non-reference base is real iff it clears the Gumbel extreme-value bar calibrated
 //          from single-mismatch catalogue errors and 3rd/4th-allele background noise; unanimous
 //          aligned reference-matching bases at clean low-depth loci (rate * depth < 1) supply
-//          1x-2x presence support gated by library-scaled multiplexed cross-talk (mu_xtalk_amr).
+//          1x-2x presence support gated by Karlin-Altschul + empirical sub-threshold AMR bleed null.
 //          A physical copy is accepted iff its K-bridged connected molecule supports at least
 //          half the gene with new own bases and shows no chimeric non-homologous breakpoint.
 // Name     translate coding sequences in frame 0 (clipping non-homologous overhangs at +1/-1 aa
@@ -49,12 +49,46 @@ __attribute__((weak)) size_t lit_amr_ref_z_len = 0U;
 namespace rx {
 
 inline constexpr int K = 15, S = 11;
+inline constexpr int W_SYNC = K - S + 1;                // Exact open-syncmer window stride (15 - 11 + 1 = 5 bp)
 inline constexpr int WIN = 256;
 inline constexpr int WORDS = WIN / 32 + 1;
 inline constexpr int MASK_WORDS = (WIN + 63) / 64;
-inline constexpr int MISMATCH = 5;                      // +1 match vs -(MISMATCH - 1) = -4 mismatch
-inline constexpr int MIN_SCORE = 32;                    // 4^-32 chance floor
-inline constexpr double DEFAULT_MIN_IDENT = 0.90;       // NCBI AMRFinderPlus default identity floor
+// Unique minimum integer mismatch penalty m* = ceil(theta_fam / (1 - theta_fam)) guaranteeing strictly
+// negative Karlin-Altschul drift E_theta[s] = theta - m*(1 - theta) < 0 across all non-homologous
+// sequences below litd::FAMILY_ANI_CUTOFF (0.78 -> ceil(0.78 / 0.22) = 4; 1-substitution step = 1 + m* = 5).
+inline constexpr int MIS_PEN = static_cast<int>(litd::FAMILY_ANI_CUTOFF / (1.0 - litd::FAMILY_ANI_CUTOFF)) + 1;
+inline constexpr int SUB_STEP = 1 + MIS_PEN;
+
+inline double karlin_altschul_lambda() noexcept {
+    constexpr double pen = static_cast<double>(MIS_PEN);
+    double lam = std::log(4.0);
+    for (int it = 0; it < 16; ++it) {
+        const double e_pos = std::exp(lam);
+        const double e_neg = std::exp(-pen * lam);
+        const double f = 0.25 * e_pos + 0.75 * e_neg - 1.0;
+        const double df = 0.25 * e_pos - 0.75 * pen * e_neg;
+        if (df > 1e-15) lam -= f / df;
+    }
+    return lam;
+}
+
+// Exact partition-invariant Karlin-Altschul (1990) extreme-value score threshold for ungapped +1 / -MIS_PEN
+// alignment over 2 mates x 2 strands x WIN query bases x n_unique_frags against total_bp catalog bases (independent
+// of gene-count partitioning n_genes, guarding non-finite inputs, with rigorous renewal upper bound K_upper = 1 - e^-lambda*).
+inline int karlin_altschul_min_score(uint64_t total_bp, double query_unique_bp, double alpha_fdr) noexcept {
+    const double lam = karlin_altschul_lambda();
+    const double k_upper = 1.0 - std::exp(-lam);
+    const double af = (std::isfinite(alpha_fdr) && alpha_fdr > 0.0)
+        ? std::clamp(alpha_fdr, 1e-12, 0.5) : 0.01;
+    const double q_bp = (std::isfinite(query_unique_bp) && query_unique_bp > static_cast<double>(WIN))
+        ? query_unique_bp : static_cast<double>(WIN);
+    const double l_cat = static_cast<double>(std::max<uint64_t>(static_cast<uint64_t>(K), total_bp));
+    // Open-syncmer seeding initiates ungapped extension at 1 / W_SYNC of alignment offsets across 2 strands.
+    const double space = (2.0 * q_bp / static_cast<double>(W_SYNC)) * l_cat;
+    const double raw = std::log(std::max(1.0, k_upper * space / af)) / lam;
+    if (!std::isfinite(raw)) return K;
+    return std::clamp(static_cast<int>(std::ceil(raw)), K, WIN);
+}
 inline constexpr double EULER = 0.5772156649015329;
 inline constexpr uint64_t LOW = 0x5555555555555555ULL;
 inline constexpr uint64_t LITAMR01_MAGIC = 0x3130524d4154494cULL; // "LITAMR01"
@@ -114,10 +148,12 @@ struct Window {
     uint64_t s[2][WORDS + 1] = {};
     uint64_t v[2][MASK_WORDS] = {}; // 1 bit per base: 1 = ACGT, 0 = N/IUPAC (exact RC symmetry)
     int n = 0;
-    uint8_t flags = 0U; // bit 0: has_ambig, bit 1: lr_linked (proved by read-level collinear chain >= MIN_SCORE)
+    int16_t chain_sc = 0;
+    uint8_t flags = 0U; // bit 0: has_ambig, bit 1: lr_linked (proved by read-level collinear chain)
 
     void set(const char* p, int len) noexcept {
         n = len;
+        chain_sc = 0;
         flags = 0U;
         std::memset(s, 0, sizeof(s));
         std::memset(v, 0, sizeof(v));
@@ -137,6 +173,7 @@ struct Window {
     }
     void set_packed(const uint64_t* w, const uint64_t* vm, int len, uint8_t fl = 0U) noexcept {
         n = len;
+        chain_sc = 0;
         flags = fl;
         std::memset(s, 0, sizeof(s));
         std::memset(v, 0, sizeof(v));
@@ -228,8 +265,31 @@ struct Family {
     int report = 1;
 };
 
-inline char amino(int c) noexcept {
+inline constexpr char amino(int c) noexcept {
     return "KNKNTTTTRSRSIIMIQHQHPPPPRRRRLLLLEDEDAAAAGGGGVVVV*Y*YSSSS*CWCLFLF"[c];
+}
+// Exact Jukes-Cantor expected amino-acid conservation across all 61 bacterial sense codons
+// evaluated at the prokaryotic species nucleotide boundary litd::SPECIES_ANI_CUTOFF (0.95 -> 0.895932).
+inline constexpr double species_codon_aa_identity() noexcept {
+    constexpr double p = litd::SPECIES_ANI_CUTOFF;
+    constexpr double q = (1.0 - p) / 3.0;
+    double same_w = 0.0, tot_w = 0.0;
+    for (int c1 = 0; c1 < 64; ++c1) {
+        if (amino(c1) == '*') continue;
+        for (int c2 = 0; c2 < 64; ++c2) {
+            if (amino(c2) == '*') continue;
+            const int d = (((c1 >> 4) & 3) != ((c2 >> 4) & 3)) +
+                          (((c1 >> 2) & 3) != ((c2 >> 2) & 3)) +
+                          ((c1 & 3) != (c2 & 3));
+            const double w = (d == 0) ? (p * p * p)
+                           : (d == 1) ? (p * p * q)
+                           : (d == 2) ? (p * q * q)
+                                      : (q * q * q);
+            tot_w += w;
+            if (amino(c1) == amino(c2)) same_w += w;
+        }
+    }
+    return same_w / tot_w;
 }
 inline bool start_codon(int c) noexcept {
     const char* t[] = {"ATG", "GTG", "TTG", "CTG", "ATT", "ATC", "ATA"};
@@ -256,7 +316,7 @@ inline int stretch(const uint64_t* w, const uint64_t* vm, const uint64_t* ref, u
             x &= x - 1ULL;
             cur += p - last;
             if (cur > best) { best = cur; a = from; b = p; }
-            cur -= MISMATCH - 1;
+            cur -= MIS_PEN;
             if (cur <= 0) { cur = 0; from = p + 1; }
             last = p + 1;
         }
@@ -284,7 +344,7 @@ inline int link_pieces(std::vector<std::pair<int, Piece>>& v, std::vector<Piece>
             const int over = std::max({0, int(p.b) - int(q.a), (p.st + int(p.b)) - (q.st + int(q.a))});
             if (p.st == q.st || std::abs(q.st - p.st) >= K || int(q.b) - int(q.a) - over < K ||
                 q.b <= p.b || q.st + q.b <= p.st + p.b) continue;
-            const int s = f[j] + v[i].first - over - MISMATCH;
+            const int s = f[j] + v[i].first - over - SUB_STEP;
             if (s > f[i]) { f[i] = s; back[i] = static_cast<int>(j); cut[i] = over; }
         }
         if (f[i] > f[top]) top = i;
@@ -392,6 +452,11 @@ public:
     std::unordered_map<std::string, Family> family;
     std::vector<uint64_t> bits;
     std::vector<uint32_t> owner;
+    uint64_t total_bp = 0ULL;
+
+    int ka_min_score(double query_unique_bp, double alpha_fdr) const noexcept {
+        return karlin_altschul_min_score(total_bp, query_unique_bp, alpha_fdr);
+    }
 
     // Loads AMR sequences directly from the already-mapped/read-once index tail buffer (zero extra file open/pread).
     // Returns false only on corrupt index metadata; on legacy custom pre-LITAMR01 indexes missing sequences,
@@ -399,6 +464,7 @@ public:
     bool load_from_index(const uint8_t* amr_tail_ptr, size_t amr_tail_len, uint32_t na,
                          const litd::AmrDisk* amr_disk, const char* str_pool, size_t str_pool_len,
                          std::string& warn_out, std::string& err) {
+        total_bp = 0ULL;
         if (na == 0U || !amr_disk) return true;
         // 1. Load built-in public-domain NCBI AMRFinderPlus 2024-07-22.1 family table & reference 2-bit dictionary
         struct RefSeqEntry { std::string node, fam; uint32_t bp = 0; const uint8_t* pk = nullptr; };
@@ -565,6 +631,7 @@ public:
         for (size_t i = 0; i < items.size(); ++i) {
             genes[i] = std::move(items[i].g);
             genes[i].at = n;
+            total_bp += genes[i].len;
             n += ((static_cast<uint64_t>(genes[i].len) + 31ULL) / 32ULL) * 32ULL + static_cast<uint64_t>(WIN);
         }
         bits.assign(static_cast<size_t>(n / 32ULL + WORDS + 2ULL), 0ULL);
@@ -695,12 +762,15 @@ public:
         bool hits_end = false;
     };
 
-    // Screen a read (short or long): recruits windows clearing MIN_SCORE either ungapped, via
+    // Screen a read (short or long): recruits windows clearing min_score either ungapped, via
     // within-window gapped link_pieces(), or via palindromic multi-window collinear linking on long reads.
     template <class EmitWin>
-    MateSpan scan_mate(std::string_view seq, EmitWin&& emit_win, std::vector<std::pair<uint32_t, int>>& gene_scores) const {
+    MateSpan scan_mate(std::string_view seq, EmitWin&& emit_win,
+                       std::vector<std::pair<uint32_t, int>>& gene_scores,
+                       int min_score_in = -1) const {
         MateSpan ms{};
         if (genes.empty() || seq.size() < static_cast<size_t>(K)) return ms;
+        const int min_score = (min_score_in > 0) ? min_score_in : ka_min_score(1.0, 0.01);
         const bool is_long = (seq.size() > static_cast<size_t>(WIN));
 
         struct Diag { uint32_t g; uint8_t o; int32_t st; };
@@ -717,9 +787,11 @@ public:
         std::vector<std::pair<int, Piece>> pieces_tmp;
         std::vector<Piece> chain_tmp;
 
-        // For long reads, retain weak (>= K) windows so collinear multi-window chains clearing MIN_SCORE are recruited.
+        // For long reads, retain weak (>= K) windows so collinear multi-window chains clearing min_score are recruited,
+        // deferring window emission until max chain_sc across all (gene, strand) chains is accumulated (exact S <-> RC(S) symmetry).
         std::vector<std::pair<int, int>> win_spans;
-        std::vector<uint8_t> win_emitted;
+        std::vector<uint8_t> win_direct;
+        std::vector<int16_t> win_best_chain;
         std::vector<WinCand> lr_cands;
 
         auto record_hit = [&](uint32_t g, int r_lo, int r_hi, int g_lo, int g_hi, int sc) {
@@ -738,7 +810,8 @@ public:
         slice_read(seq, [&](int w_st, int w_len) {
             if (is_long) {
                 win_spans.emplace_back(w_st, w_len);
-                win_emitted.push_back(0U);
+                win_direct.push_back(0U);
+                win_best_chain.push_back(0);
             }
             w.set(seq.data() + w_st, w_len);
             bool recruited = false;
@@ -761,7 +834,7 @@ public:
                     for (; e < diags.size() && diags[e].g == diags[j].g && diags[e].o == diags[j].o; ++e) {
                         int a = 0, b = 0;
                         const int sc = score(w, diags[j].g, diags[j].o, diags[e].st, a, b);
-                        if (sc > MISMATCH) {
+                        if (sc > SUB_STEP) {
                             pieces_tmp.push_back({sc, {static_cast<int16_t>(a), static_cast<int16_t>(b), diags[e].st}});
                         }
                     }
@@ -773,10 +846,11 @@ public:
                         const int r_hi = w_st + (diags[j].o ? (w_len - a0) : b1);
                         const int g_lo = chain_tmp.front().st + a0;
                         const int g_hi = chain_tmp.back().st + b1;
-                        if (sc >= MIN_SCORE) {
+                        if (sc >= min_score) {
                             recruited = true;
                             record_hit(diags[j].g, r_lo, r_hi, g_lo, g_hi, sc);
-                        } else if (is_long && sc >= K) {
+                        }
+                        if (is_long && sc >= K) {
                             lr_cands.push_back({diags[j].g, diags[j].o, w_idx, w_st, w_len, r_lo, r_hi, g_lo, g_hi, sc});
                         }
                     }
@@ -784,8 +858,8 @@ public:
                 }
             }
             if (recruited) {
-                emit_win(w);
-                if (is_long) win_emitted[w_idx] = 1U;
+                if (is_long) win_direct[w_idx] = 1U;
+                else emit_win(w);
             }
             ++w_idx;
         });
@@ -827,31 +901,38 @@ public:
                             if (ci.sc <= ov) continue;
                             const int tol = std::max(K, std::max(dg, dr) / 3);
                             if (std::abs(dg - dr) > tol) continue;
-                            const int cand_s = dp[p] + ci.sc - ov - MISMATCH;
+                            const int cand_s = dp[p] + ci.sc - ov - SUB_STEP;
                             if (cand_s > dp[i]) { dp[i] = cand_s; prv[i] = static_cast<int>(p); }
                         }
                         if (dp[i] > dp[best_i]) best_i = i;
                     }
-                    if (dp[best_i] >= MIN_SCORE) {
+                    if (dp[best_i] >= min_score) {
                         int min_r = INT_MAX, max_r = 0, min_g = INT_MAX, max_g = 0;
+                        const int16_t csc = static_cast<int16_t>(std::min(dp[best_i], 32767));
                         for (int cur = static_cast<int>(best_i); cur >= 0; cur = prv[static_cast<size_t>(cur)]) {
                             const auto& cc = lr_cands[j + static_cast<size_t>(cur)];
                             min_r = std::min(min_r, cc.r_lo);
                             max_r = std::max(max_r, cc.r_hi);
                             min_g = std::min(min_g, cc.g_lo);
                             max_g = std::max(max_g, cc.g_hi);
-                            if (!win_emitted[cc.win_idx]) {
-                                const auto [ws, wl] = win_spans[cc.win_idx];
-                                w.set(seq.data() + ws, wl);
-                                w.flags |= 2U; // lr_linked: proved by read-level collinear chain >= MIN_SCORE
-                                emit_win(w);
-                                win_emitted[cc.win_idx] = 1U;
-                            }
+                            if (csc > win_best_chain[cc.win_idx]) win_best_chain[cc.win_idx] = csc;
                         }
                         record_hit(lr_cands[j].g, min_r, max_r, min_g, max_g, dp[best_i]);
                     }
                 }
                 j = e;
+            }
+        }
+        if (is_long) {
+            for (size_t wi = 0; wi < win_spans.size(); ++wi) {
+                if (!win_direct[wi] && win_best_chain[wi] <= 0) continue;
+                const auto [ws, wl] = win_spans[wi];
+                w.set(seq.data() + ws, wl);
+                if (win_best_chain[wi] > 0) {
+                    w.flags |= 2U;
+                    w.chain_sc = win_best_chain[wi];
+                }
+                emit_win(w);
             }
         }
         return ms;
@@ -868,6 +949,7 @@ struct Held {
     uint64_t off = 0ULL;
     uint64_t v_off = UINT64_MAX; // UINT64_MAX if all bases valid ACGT
     uint16_t n = 0U;
+    int16_t chain_sc = 0;
     uint8_t flags = 0U;
 };
 struct Mask {
@@ -926,18 +1008,33 @@ public:
             v_off = static_cast<uint64_t>(raw_vpool.size());
             raw_vpool.insert(raw_vpool.end(), w.v[st_use], w.v[st_use] + nm);
         }
-        raw_win.push_back({frag, off, v_off, static_cast<uint16_t>(w.n), w.flags});
+        raw_win.push_back({frag, off, v_off, static_cast<uint16_t>(w.n), w.chain_sc, w.flags});
     }
 
-    std::vector<Call> run(int threads, double mu_xtalk = 0.0, double alpha_fdr = 0.01,
-                          double alpha_rank = litd::ALPHA_RANK) {
-        if (raw_win.empty() || cat.genes.empty()) return {};
-        mu_xtalk_ = std::max(0.0, mu_xtalk);
-        alpha_fdr_ = std::clamp(alpha_fdr, 1e-12, 0.5);
+    double prepare_windows() {
+        if (!windows_deduped_) {
+            dedup_windows();
+            windows_deduped_ = true;
+            win_bp_sum_ = 0.0;
+            for (const auto& uw : win) win_bp_sum_ += static_cast<double>(uw.n);
+        }
+        return win_bp_sum_;
+    }
+
+    std::vector<Call> run(int threads, double mu_xtalk_per_bp = 0.0, double alpha_fdr = 0.01,
+                          double alpha_rank = litd::ALPHA_RANK, double query_unique_bp = 1.0) {
+        if (cat.genes.empty()) return {};
+        mu_xtalk_per_bp_ = (std::isfinite(mu_xtalk_per_bp) && mu_xtalk_per_bp > 0.0) ? mu_xtalk_per_bp : 0.0;
+        alpha_fdr_ = (std::isfinite(alpha_fdr) && alpha_fdr > 0.0)
+            ? std::clamp(alpha_fdr, 1e-12, 0.5) : 0.01;
         alpha_rank_ = (std::isfinite(alpha_rank) && alpha_rank > 0.0 && alpha_rank < 0.5)
             ? alpha_rank : litd::ALPHA_RANK;
-        dedup_windows();
+        const double win_bp_sum = prepare_windows();
         if (win.empty()) return {};
+        const double q_bp_eff = std::max((std::isfinite(query_unique_bp) && query_unique_bp > 0.0) ? query_unique_bp : 0.0,
+                                         win_bp_sum);
+        min_score_ = cat.ka_min_score(q_bp_eff, alpha_fdr_);
+
         place(std::max(1, threads));
         if (placed.empty()) return {};
         std::vector<uint32_t> up(cat.genes.size());
@@ -971,6 +1068,7 @@ public:
                 groups[it->second].push_back(g);
             }
         }
+
         std::vector<std::vector<Call>> out(groups.size());
         std::atomic<size_t> next{0};
         std::vector<uint32_t> big(groups.size());
@@ -999,13 +1097,17 @@ private:
         uint32_t frag_off = 0U;
         uint32_t frag_cnt = 0U;
         uint16_t n = 0U;
+        int16_t chain_sc = 0;
         uint8_t flags = 0U;
     };
 
     const Catalogue& cat;
-    double mu_xtalk_ = 0.0;
+    double mu_xtalk_per_bp_ = 0.0;
     double alpha_fdr_ = 0.01;
     double alpha_rank_ = litd::ALPHA_RANK;
+    int min_score_ = K;
+    bool windows_deduped_ = false;
+    double win_bp_sum_ = 0.0;
     std::vector<UWin> win;
     std::vector<uint64_t> pool;
     std::vector<uint64_t> vpool;
@@ -1063,13 +1165,16 @@ private:
         for (size_t i = 0; i < nr;) {
             size_t j = i + 1U;
             uint8_t fl = raw_win[idx[i]].flags;
+            int16_t csc = raw_win[idx[i]].chain_sc;
             while (j < nr && cmp_win(idx[i], idx[j]) == 0) {
                 fl |= raw_win[idx[j]].flags;
+                csc = std::max(csc, raw_win[idx[j]].chain_sc);
                 ++j;
             }
             const Held& h0 = raw_win[idx[i]];
             UWin uw{};
             uw.n = h0.n;
+            uw.chain_sc = csc;
             uw.flags = fl;
             uw.off = static_cast<uint64_t>(pool.size());
             const size_t nw = static_cast<size_t>((h0.n + 31U) / 32U);
@@ -1095,8 +1200,15 @@ private:
     }
 
     void place(int threads) {
-        std::vector<std::vector<Placed>> P(static_cast<size_t>(threads));
-        std::vector<std::vector<Piece>> Q(static_cast<size_t>(threads));
+        // Each existing work unit owns both of its output columns. No worker
+        // grows a copy of all its records, and the final order is by work
+        // unit, independent of which thread completed it first.
+        struct Batch {
+            std::vector<Placed> rows;
+            std::vector<Piece> payload;
+        };
+        constexpr size_t block = 256;
+        std::vector<Batch> batches(win.size() / block + (win.size() % block != 0));
         std::atomic<size_t> next{0};
         open.assign(win.size(), {});
         cover.assign(win.size(), {});
@@ -1104,19 +1216,17 @@ private:
         err1.assign(win.size(), {});
         cat_best.assign(win.size(), 0);
         got.assign(win.size(), 0);
-        std::vector<std::vector<std::array<uint64_t, 4>>> C(static_cast<size_t>(threads));
-        parallel(threads, [&](int t) {
-            const size_t tu = static_cast<size_t>(t);
+        parallel(threads, [&](int) {
             struct D { uint32_t g; uint8_t o; int32_t st; };
             std::vector<D> d;
             Window w;
-            for (size_t c; (c = next.fetch_add(256)) < win.size();) {
-                const size_t p0 = P[tu].size();
-                const size_t hi_c = std::min(win.size(), c + 256U);
+            for (size_t c; (c = next.fetch_add(block)) < win.size();) {
+                auto& batch = batches[c / block];
+                const size_t hi_c = std::min(win.size(), c + block);
                 for (size_t i = c; i < hi_c; ++i) {
                     const uint64_t* vm = (win[i].v_off != UINT64_MAX) ? &vpool[win[i].v_off] : nullptr;
                     w.set_packed(&pool[win[i].off], vm, win[i].n, win[i].flags);
-                    const int min_sc = (w.flags & 2U) ? K : MIN_SCORE;
+                    const int min_sc = ((w.flags & 2U) && win[i].chain_sc >= min_score_) ? K : min_score_;
                     d.clear();
                     cat.lay(w, [&](uint32_t g, int o, int32_t st) {
                         d.push_back({g, static_cast<uint8_t>(o), st});
@@ -1129,22 +1239,22 @@ private:
                         return x.g == y.g && x.o == y.o && x.st == y.st;
                     }), d.end());
                     int top = 0;
-                    const size_t p1 = P[tu].size();
+                    const size_t p1 = batch.rows.size();
                     for (size_t j = 0; j < d.size();) {
                         size_t e = j;
                         std::vector<std::pair<int, Piece>> v;
                         for (; e < d.size() && d[e].g == d[j].g && d[e].o == d[j].o; ++e) {
                             int a = 0, b = 0;
                             const int s = cat.score(w, d[j].g, d[j].o, d[e].st, a, b);
-                            if (s > MISMATCH) v.push_back({s, {static_cast<int16_t>(a), static_cast<int16_t>(b), d[e].st}});
+                            if (s > SUB_STEP) v.push_back({s, {static_cast<int16_t>(a), static_cast<int16_t>(b), d[e].st}});
                         }
                         std::vector<Piece> chain;
                         const int s = link_pieces(v, chain);
                         if (s >= min_sc) {
-                            P[tu].push_back({static_cast<uint32_t>(i), d[j].g, static_cast<uint64_t>(Q[tu].size()),
+                            batch.rows.push_back({static_cast<uint32_t>(i), d[j].g, static_cast<uint64_t>(batch.payload.size()),
                                              chain[0].st, static_cast<uint16_t>(w.n), static_cast<int16_t>(s), d[j].o});
-                            Q[tu].insert(Q[tu].end(), chain.begin(), chain.end());
-                            Q[tu].push_back({0, 0, INT32_MIN});
+                            batch.payload.insert(batch.payload.end(), chain.begin(), chain.end());
+                            batch.payload.push_back({0, 0, INT32_MIN});
                             top = std::max(top, s);
                         }
                         j = e;
@@ -1152,12 +1262,12 @@ private:
                     cat_best[i] = static_cast<int16_t>(top);
                     Mask u{};
                     bool any = false;
-                    for (size_t k = p1; k < P[tu].size(); ++k) {
-                        if (P[tu][k].score == top) {
+                    for (size_t k = p1; k < batch.rows.size(); ++k) {
+                        if (batch.rows[k].score == top) {
                             Mask m{};
-                            const auto& p = P[tu][k];
+                            const auto& p = batch.rows[k];
                             const uint64_t* vmo = (w.flags & 1U) ? w.v[p.rev] : nullptr;
-                            for (const Piece* q = &Q[tu][static_cast<size_t>(p.piece)]; q->st != INT32_MIN; ++q) {
+                            for (const Piece* q = &batch.payload[static_cast<size_t>(p.piece)]; q->st != INT32_MIN; ++q) {
                                 for (int x = q->a; x < q->b; ++x) {
                                     if (vmo != nullptr && !valid_bit(vmo, x)) continue;
                                     if (letter(w.s[p.rev], static_cast<uint64_t>(x)) != cat.at(p.gene, static_cast<uint32_t>(q->st + x))) {
@@ -1171,28 +1281,29 @@ private:
                         }
                     }
                     odd[i] = u;
-                    if (w.n - top <= MISMATCH) err1[i] = u;
+                    if (w.n - top <= SUB_STEP) err1[i] = u;
                     for (int x = 0; x < w.n; ++x) open[i].set(x);
                 }
-                C[tu].push_back({c, static_cast<uint64_t>(tu), p0, P[tu].size()});
             }
         });
-        std::vector<std::array<uint64_t, 4>> all;
-        for (const auto& v : C) all.insert(all.end(), v.begin(), v.end());
-        std::sort(all.begin(), all.end());
-        std::vector<uint64_t> shift(static_cast<size_t>(threads), 0ULL);
-        for (int t = 0; t < threads; ++t) {
-            const size_t tu = static_cast<size_t>(t);
-            shift[tu] = static_cast<uint64_t>(pieces.size());
-            pieces.insert(pieces.end(), Q[tu].begin(), Q[tu].end());
-            std::vector<Piece>().swap(Q[tu]);
+        // Allocate the final columns exactly once; relinquish each temporary
+        // as soon as its contents are transferred. Offsets are always local
+        // until the corresponding payload is appended, terminators included.
+        size_t nr = 0, np = 0;
+        for (const auto& batch : batches) {
+            nr += batch.rows.size();
+            np += batch.payload.size();
         }
-        for (const auto& c : all) {
-            for (uint64_t k = c[2]; k < c[3]; ++k) {
-                Placed p = P[static_cast<size_t>(c[1])][static_cast<size_t>(k)];
-                p.piece += shift[static_cast<size_t>(c[1])];
+        placed.reserve(nr);
+        pieces.reserve(np);
+        for (auto& batch : batches) {
+            const auto origin = static_cast<uint64_t>(pieces.size());
+            pieces.insert(pieces.end(), batch.payload.begin(), batch.payload.end());
+            for (auto p : batch.rows) {
+                p.piece += origin;
                 placed.push_back(p);
             }
+            batch = Batch{};
         }
         first_of.assign(win.size() + 1U, 0U);
         for (const auto& p : placed) ++first_of[p.win + 1U];
@@ -1260,7 +1371,7 @@ private:
     }
 
     struct Bar {
-        double rate = 0.0, scale = 1.0, need = 0.0, rho_pool = 0.0, p_cut = 1e-4;
+        double rate = 0.0, scale = 1.0, need = 0.0, rho_pool = 0.0, p_cut = 0.0;
         const std::vector<uint32_t>* depth = nullptr;
         bool operator()(uint32_t j, uint32_t n) const noexcept {
             if (static_cast<double>(n) * scale < need * std::max(1.0, rate * static_cast<double>((*depth)[j]))) return false;
@@ -1269,7 +1380,7 @@ private:
         }
         // Unanimous aligned reference-match support at clean low-depth (1x-2x) loci where rate * depth < 1.0:
         // novel SNPs still require the full Gumbel bar operator() (n >= 2), while 1x unanimous reference
-        // bases from MIN_SCORE-verified reads enable low-depth gene presence calling (gated by mu_xtalk_).
+        // bases from extreme-value-verified reads enable low-depth gene presence calling (gated by Karlin-Altschul + empirical bleed null).
         bool allow_low_depth = false;
         bool ref_ok(uint32_t j, uint32_t n_ref) const noexcept {
             if (operator()(j, n_ref)) return true;
@@ -1291,7 +1402,7 @@ private:
         r.depth = &depth;
         r.allow_low_depth = allow_low_depth;
         double sum_d = 0.0;
-        uint32_t cov_n = 0;
+        uint32_t cov_n = 0U;
         for (size_t j = 0; j < all.size(); ++j) if (depth[j]) { sum_d += double(depth[j]); ++cov_n; }
         const double mean_d = cov_n ? (sum_d / double(cov_n)) : 1.0;
         r.p_cut = alpha_rank / (3.0 * static_cast<double>(std::max<size_t>(1U, all.size())));
@@ -1302,7 +1413,7 @@ private:
             err_den += double(d);
             const double denom = std::max(double(d), mean_d);
             const double rr = denom > 0.0 ? (double(cnt) / denom) : 0.0;
-            if (d && (d >= static_cast<uint32_t>(MISMATCH) || cnt > 1U) &&
+            if (d && (d >= static_cast<uint32_t>(SUB_STEP) || cnt > 1U) &&
                 (cnt > m || (cnt == m && m && rr > r.rate))) {
                 m = cnt;
                 r.rate = rr;
@@ -1333,12 +1444,12 @@ private:
     struct Copy { uint32_t g = 0; std::vector<uint8_t> c, t; Counts all; std::vector<uint32_t> depth; Call r; };
 
     int score(const Placed& p, const std::vector<uint8_t>& c, const std::vector<uint8_t>* prior = nullptr) const {
-        int s = -MISMATCH * joins(p), cur = 0, top = 0;
+        int s = -SUB_STEP * joins(p), cur = 0, top = 0;
         if (s == 0) {
             letters(p, [&](int j, uint8_t b, int) {
                 const size_t ju = static_cast<size_t>(j);
                 const uint8_t cj = (c[ju] != NONE || !prior) ? c[ju] : (*prior)[ju];
-                cur = std::max(0, cur + (cj == NONE ? 0 : (cj == b ? 1 : 1 - MISMATCH)));
+                cur = std::max(0, cur + (cj == NONE ? 0 : (cj == b ? 1 : -MIS_PEN)));
                 top = std::max(top, cur);
             });
             return top;
@@ -1346,7 +1457,7 @@ private:
         letters(p, [&](int j, uint8_t b, int) {
             const size_t ju = static_cast<size_t>(j);
             const uint8_t cj = (c[ju] != NONE || !prior) ? c[ju] : (*prior)[ju];
-            s += (cj == NONE ? 0 : (cj == b ? 1 : 1 - MISMATCH));
+            s += (cj == NONE ? 0 : (cj == b ? 1 : -MIS_PEN));
         }, false);
         return std::max(0, s);
     }
@@ -1366,7 +1477,7 @@ private:
         });
         int64_t s = 0;
         for (const auto& [w, v] : best_on_g) {
-            if (top_of_win(w) - v < MISMATCH && v > got[w]) s += v - got[w];
+            if (top_of_win(w) - v < SUB_STEP && v > got[w]) s += v - got[w];
         }
         return s;
     }
@@ -1392,7 +1503,8 @@ private:
         auto gain = [&](const Cand& k) {
             bool already_kept = false;
             for (const auto& kc : kept) if (kc.g == k.g) { already_kept = true; break; }
-            return static_cast<double>(support_gain(k.g, [](const Placed& p) { return int(p.score); })) - ((kept.empty() || already_kept) ? k.bare : 0.0);
+            return static_cast<double>(support_gain(k.g, [](const Placed& p) { return int(p.score); })) -
+                   ((kept.empty() || already_kept) ? k.bare : 0.0);
         };
         for (uint32_t g : genes) {
             const uint32_t L = cat.genes[g].len;
@@ -1546,7 +1658,7 @@ private:
         std::vector<uint8_t>& c = m.c;
         c = m.t;
         for (int round = 0; round < 16; ++round) {
-            count_if(g, votes, [&](const Placed& p) { return top_of_win(p.win) - score(p, c, &m.t) < MISMATCH; },
+            count_if(g, votes, [&](const Placed& p) { return top_of_win(p.win) - score(p, c, &m.t) < SUB_STEP; },
                      [](const Placed&, int) { return true; });
             if (round == 0) {
                 count_if(g, unabs, [&](const Placed& p) { return score(p, c) > got[p.win]; },
@@ -1570,7 +1682,7 @@ private:
             if (n == c && round > 0) break;
             c = n;
         }
-        count_if(g, votes, [&](const Placed& p) { return top_of_win(p.win) - score(p, c, &m.t) < MISMATCH; },
+        count_if(g, votes, [&](const Placed& p) { return top_of_win(p.win) - score(p, c, &m.t) < SUB_STEP; },
                  [](const Placed&, int) { return true; });
         for (uint32_t j = 0; j < L; ++j) {
             if (c[j] != NONE && !real.base_ok(j, votes[j][c[j]], c[j], m.t[j])) c[j] = NONE;
@@ -1613,10 +1725,10 @@ private:
         count(m.g, n_odd, [&](const Placed& p, int y) { return odd[p.win].get(y); });
         auto fits_and_gains = [&](const Placed& p) {
             const int v = score(p, m.c);
-            return top_of_win(p.win) - v < MISMATCH && v > got[p.win];
+            return top_of_win(p.win) - v < SUB_STEP && v > got[p.win];
         };
         // Strict v37 fits: score strictly against the read-out consensus m.c (no &m.t fallback).
-        auto fits = [&](const Placed& p) { return top_of_win(p.win) - score(p, m.c) < MISMATCH; };
+        auto fits = [&](const Placed& p) { return top_of_win(p.win) - score(p, m.c) < SUB_STEP; };
         count_if(m.g, against, fits_and_gains, [&](const Placed& p, int y) { return open[p.win].get(y) && cover[p.win].get(y); });
         count_if(m.g, beyond,  fits_and_gains, [&](const Placed& p, int y) { return open[p.win].get(y) && !cover[p.win].get(y); });
         count_if(m.g, compat,  fits,           [](const Placed&, int)      { return true; });
@@ -1637,7 +1749,7 @@ private:
             letters(p, [&](int j, uint8_t ch, int) {
                 const uint8_t cj = m.c[static_cast<size_t>(j)];
                 if (from_j < 0) from_j = j;
-                cur += (cj == NONE) ? 0 : (cj == ch ? 1 : 1 - MISMATCH);
+                cur += (cj == NONE) ? 0 : (cj == ch ? 1 : -MIS_PEN);
                 if (cur > top_s) { top_s = cur; a = from_j; b = j + 1; }
                 if (cur <= 0) { cur = 0; from_j = -1; }
             });
@@ -1685,8 +1797,8 @@ private:
             int cur_a = std::get<1>(frag_ivs[i]), cur_b = std::get<2>(frag_ivs[i]);
             int mol_a = cur_a, mol_b = cur_b;
             auto emit_mol = [&](int ma, int mb) {
-                if (ma < MISMATCH) ma = 0;
-                if (static_cast<int>(L) - mb < MISMATCH) mb = static_cast<int>(L);
+                if (ma < W_SYNC) ma = 0;
+                if (static_cast<int>(L) - mb < W_SYNC) mb = static_cast<int>(L);
                 ivs.push_back({ma, mb});
             };
             for (++i; i < frag_ivs.size() && std::get<0>(frag_ivs[i]) == fid; ++i) {
@@ -1749,8 +1861,6 @@ private:
                 is_miss[j] = 1U;
             }
         }
-        // Any contiguous missing segment that is both covered by reads (m.all) and contains a supported
-        // base contradicting m.t[j] is positively absent (not merely an unsequenced or codon-clipped tip).
         for (uint32_t j = 0; j < L;) {
             if (!is_miss[j]) { ++j; continue; }
             uint32_t seg_cov = 0U;
@@ -1798,23 +1908,20 @@ private:
                 if (has_term_chim(last_cov, L)) proven_absent_tail += (L - last_cov);
             }
         }
-        // When relying on 1x ref_ok bases (< 50% of gene at >= 2x Gumbel Bar), require >= 3 distinct
-        // placement groups AND clearance of the shared microbial cross-talk null mu_xtalk_ (RHO_XTALK * N_mol).
-        const double mu_g = mu_xtalk_ * static_cast<double>(L) + litd::RHO_XTALK * static_cast<double>(win.size());
+        // Per-base-pair library cross-talk null intensity mu_g (honestly parameterized by RHO_XTALK).
+        const double mu_win_per_bp = (litd::RHO_XTALK * static_cast<double>(win.size())) /
+                                     std::max(1.0, static_cast<double>(cat.total_bp));
+        const double mu_g = std::max(mu_xtalk_per_bp_, mu_win_per_bp) * static_cast<double>(L);
         if (strong_cov * 2U < L) {
             if (uniq_place_grps < 3U) return false;
-            if (mu_g > 0.0) {
-                const double u_eff = static_cast<double>(uniq_place_grps);
-                const double lbf = litd::poisson_log10_bf(u_eff, mu_g);
-                const double pv = litd::poisson_sf(uniq_place_grps, mu_g);
-                r.q_val = pv;
-                if (lbf < litd::MIN_LOG10_BF || pv > alpha_fdr_) return false;
-            } else {
-                r.q_val = litd::poisson_sf(uniq_place_grps, 1e-12);
-            }
+            const double pv_raw = litd::poisson_sf(uniq_place_grps, std::max(std::numeric_limits<double>::min(), mu_g));
+            r.q_val = std::max(std::numeric_limits<double>::min(), pv_raw);
+            if (pv_raw > alpha_fdr_) return false;
         } else {
             const uint64_t k_obs = std::max<uint64_t>(1U, uniq_place_grps);
-            r.q_val = litd::poisson_sf(k_obs, std::max(1e-12, mu_g));
+            r.q_val = std::max(
+                std::numeric_limits<double>::min(),
+                litd::poisson_sf(k_obs, std::max(std::numeric_limits<double>::min(), mu_g)));
         }
         const uint32_t span = r.own + r.shared;
         return span >= (r.missing + proven_absent_tail) && r.own >= absent_cov && (contradicts > 0U || r.own > r.shared);
@@ -1832,7 +1939,7 @@ private:
             r.identity = known ? static_cast<double>(same) / static_cast<double>(known) : 0.0;
             r.aa_identity = r.identity;
             r.exact = (same == E.len);
-            r.called = r.exact || (r.identity >= DEFAULT_MIN_IDENT);
+            r.called = r.exact || (r.identity >= species_codon_aa_identity());
             r.name = E.node;
             return;
         }
@@ -1928,7 +2035,7 @@ private:
         r.exact = exact;
         r.aa_identity = pick_known ? static_cast<double>(pick_same) / static_cast<double>(pick_known) : 0.0;
         const double cut = (static_cast<double>(pick_known) >= 0.9 * static_cast<double>(E.aa.size())) ? F.complete : F.partial;
-        r.called = exact || (r.aa_identity >= (cut > 0.0 ? cut : DEFAULT_MIN_IDENT));
+        r.called = exact || (r.aa_identity >= (cut > 0.0 ? cut : species_codon_aa_identity()));
         r.name = (exact && E.node != E.fam) ? E.node : F.symbol;
         uint32_t same = 0, known = 0;
         const int32_t sh = shift[pick];

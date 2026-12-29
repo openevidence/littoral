@@ -15,22 +15,7 @@ from typing import List, Optional, Sequence, Tuple
 
 NATIVE_DIR = Path(__file__).resolve().parent / "_native"
 ZLIB_NG_DIR = NATIVE_DIR / "zlib_ng"
-SOURCE_FILES = (
-    "io_util.hpp",
-    "types.hpp",
-    "resist.hpp",
-    "amr_ref.z",
-    "landmark.hpp",
-    "landmark_tail.hpp",
-    "landmark_query.hpp",
-    "landmark_model.hpp",
-    "landmark_build.hpp",
-    "embed_amr.py",
-    "stats.hpp",
-    "index_io.hpp",
-    "profiler.hpp",
-    "main.cpp",
-)
+SOURCE_FILES = ("amr_ref.z", "embed_amr.py", "main.cpp")
 
 _ZNG_CORE_SRCS = (
     "adler32.c",
@@ -147,8 +132,11 @@ def _vendored_zng_digest() -> str:
 
 def _source_digest() -> str:
     h = hashlib.sha256()
-    for name in SOURCE_FILES:
-        h.update(name.encode("ascii"))
+    # Include the same headers that the source package installs. A new
+    # implementation header must invalidate a previously compiled reader.
+    headers = sorted(p.name for p in NATIVE_DIR.glob("*.hpp") if p.is_file())
+    for name in (*SOURCE_FILES, *headers):
+        h.update(name.encode("utf-8"))
         h.update(b"\0")
         h.update((NATIVE_DIR / name).read_bytes())
     for p in _vendored_zng_files():

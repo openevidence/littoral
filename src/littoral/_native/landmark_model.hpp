@@ -283,7 +283,7 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         s.weight += x.m * std::min(z.effective, x.m * within);
         z.local = channel_identity(x.loc_eq, x.loc_ne, quality);
         z.identity = corrected_identity(x, quality);
-        z.spatial = spatial_loss(x, z.effective);
+        z.spatial = spatial_loss(x, quotient(z.effective, std::max(1., t)));
         const double cut_gen = std::pow(GENUS_ANI_CUTOFF, K_MER);
         const double cut_fam = std::pow(FAMILY_ANI_CUTOFF, K_MER);
         auto occ_ev = [&](double r, double c, double m_ev, double d_ev, double n_ev, bool cap_pos) noexcept {

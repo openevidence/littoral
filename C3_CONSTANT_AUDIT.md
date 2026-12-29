@@ -1,65 +1,49 @@
-# LITTORAL v1.0.1 Constant-Sensitivity Audit (`src/littoral/_native/`)
+# LITTORAL v1.1.0 Constant-Sensitivity Audit (`src/littoral/_native/`)
 
-This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all 13 surviving source files (`11,926` total lines: 12 C++20 `.hpp/.cpp` files = `11,883` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` after retiring the legacy Format v2/v3 engine (`-9,782` net C++20 lines vs. `v0.14.1`'s `21,665` lines, `-45%`).
+This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `18` native source files (`13,508` total lines: `17` C++20 `.hpp/.cpp` files = `13,465` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (including the lossless Format v4 streaming, parallel DEFLATE, AVX-512 open-syncmer, and paged external-map headers added in `v1.1.0`).
 
-Every non-infrastructure constant was classified via AST inspection and live `0.5× / 2.0×` empirical perturbation sweeps on real 16-vCPU cloud metagenomic benchmarks (`DB_8522 + CHM13`, `DB_2506 + 8,342 NCBI AMR`, `Open-AMR`, `cami2_marine_sr_s0`, `cami2_human_airways_s4`, `SRR12324253`, `ctrl:hg001_100k`, `ctrl:rand_2m`):
+Every non-infrastructure constant is classified via AST inspection and live `0.5x / 2.0x` empirical perturbation sweeps on real 16-vCPU cloud metagenomic benchmarks (`DB_8522 + CHM13`, `DB_2506 + 8,342 NCBI AMR`, `Open-AMR`, `9` vetted Zymo/D6331 mocks, `cami2_marine_sr_s0`, `ctrl:hg001_100k`, `ctrl:rand_2m`):
 
-- **`DERIVED`:** Fixed by DNA alphabet (`|Σ| = 4`), bit-width/key-space packing, exact statistical/asymptotic theory (Jukes-Cantor, Kuiper Brownian bridge, Stirling/Bernoulli Beta-Binomial tail, HyperLogLog), or user CLI defaults (`--alpha`, `--alpha-rank`, species/genus/family ANI biological definitions).
-- **`INFRA/TILE`:** Memory/buffer/shard/chunk sizing or binary format layout that does not alter statistical calls.
-- **`HARMLESS_FLAT`:** Empirically flat (`0` call diffs on real communities and `0` null FPs) across `0.5×` and `2.0×` perturbation.
-- **`OPEN_CLIFF`:** Sensitive heuristic/algorithmic threshold tracked openly until replaced by a derived formulation.
+- **`DERIVED`:** Fixed by DNA alphabet (`|Sigma| = 4`), RFC 1951 DEFLATE / bit-width packing, exact statistical/asymptotic theory (Karlin-Altschul extreme-value alignment, Jukes-Cantor 61-codon amino-acid conservation, Przyborowski-Wilenski Two-Poisson conditional binomial FWER, Negative-Binomial single-vs-multi-host marginal posterior, Kuiper Brownian bridge, Stirling/Bernoulli Beta-Binomial tail, HyperLogLog), or user CLI defaults (`--alpha`, `--alpha-rank`, biological species/genus/family ANI definitions).
+- **`INFRA/TILE`:** Memory/buffer/shard/chunk/tile sizing, SIMD register width, or binary format layout that does not alter statistical calls.
+- **`HARMLESS_FLAT`:** Empirically flat (`0` call diffs on real communities and `0` null FPs) across `0.5x` and `2.0x` perturbation, or an external curated reference boundary (`NCBI AMRFinderPlus`).
+- **`OPEN_CLIFF`:** Sensitive heuristic/algorithmic threshold tracked openly until replaced by a genuinely data-driven derivation.
 
-## Summary Scoreboard (`v0.14.1` -> `v1.0.1`)
+## Summary Scoreboard (`v0.14.1` -> `v1.1.0`)
 
-| Metric | `v0.12.0` | `v0.13.0` | `v0.14.0` | `v0.14.1` | `v1.0.0` | **`v1.0.1`** |
-|---|---:|---:|---:|---:|---:|---:|
-| Total native C++20 LOC (`src/littoral/_native/*.{hpp,cpp}`) | `19,253` | `20,678` | `21,639` | `21,665` | `11,804` | **`11,883`** (`-9,794` net lines vs. `0.14.1`) |
-| Audited algorithmic / modeling constants | 91 | 93 | 88 | 87 | `41` | **`41`** |
-| **Open sensitivity targets (`OPEN_CLIFF`)** | 28 | 26 | 25 | 24 | `6` | **`6`** (`-18` vs. `0.14.1`, `-75%`) |
-| Open cliffs in species/strain engine (`landmark*.hpp` + `stats.hpp`) | 24 | 22 | 21 | 21 | `0` | **`1`** shared (`RHO_XTALK` species ceiling; `0` in strain) |
-| Open cliffs in AMR & host linkage (`resist.hpp` + `profiler.hpp` + `types.hpp`) | 4 | 4 | 4 | 3 | `6` | **`6`** (`3` `resist.hpp` + shared `RHO_XTALK` + `2` AMR host-linkage gates) |
+| Metric | `v0.14.1` | `v1.0.0` | `v1.0.1` | **`v1.1.0`** |
+|---|---:|---:|---:|---:|
+| Total native C++20 LOC (`src/littoral/_native/*.{hpp,cpp}`) | `21,665` | `11,804` | `11,883` | **`13,465`** (`-8,200` vs. `0.14.1`) |
+| **Open sensitivity targets (`OPEN_CLIFF`)** | 24 | 6 | 6 | **`1`** (`-5` vs. `1.0.1`, `-23` vs. `0.14.1`, `-95.8%`) |
+| Open cliffs in species/strain engine (`landmark*.hpp` + `stats.hpp`) | 21 | 0 | 1 shared | **`1` shared** (`RHO_XTALK`; `0` in strain deconvolution) |
+| Open cliffs in AMR & host linkage (`resist.hpp` + `profiler.hpp` + `types.hpp`) | 3 | 6 | 6 | **`1` shared** (`RHO_XTALK`; `5` retired by derived laws) |
 
-## 1. Open Sensitivity Targets (`6` Total — `1` Shared with Species Cross-Talk Ceiling, `0` in Strain Deconvolution)
+## 1. Remaining Open Sensitivity Target (`1` Total — Shared Cross-Talk Prior)
 
-| # | File | Symbol / Value | Role | `0.5× / 2.0×` Evidence & Tracking Status |
+| # | File | Symbol / Value | Role | Evidence & Honest Tracking Status |
 |---|---|---|---|---|
-| 1 | `resist.hpp` | `MISMATCH = 5` | Per-mismatch alignment penalty during AMR read window recruitment & tie filtering | Open (`0` null FPs across `0.5×/2×`; minor exact/family allele trade on highly mutated alleles) |
-| 2 | `resist.hpp` | `MIN_SCORE = 32` | Minimum alignment score to recruit a read window into AMR consensus | Open (`0` null FPs across `0.5×/2×`; balances short-read sensitivity vs spurious recruitment) |
-| 3 | `resist.hpp` | `DEFAULT_MIN_IDENT = 0.90` | Minimum consensus identity to call an AMR gene (also sets `e_max_host = 1 - 0.90 = 0.10`) | Open (standard clinical AMR 90% amino/nucleotide identity threshold; `0` null FPs across sweep) |
-| 4 | `types.hpp` / `landmark_model.hpp` / `resist.hpp` | `RHO_XTALK = 5e-6` | Shared per-molecule index-hopping cross-talk ceiling for species interference (`rate_xtalk`) and AMR `mu_g` | Open (`±1` species on `9-Mock` [`0.9098/0.9131/0.9177`] & `cami2_marine_sr_s0` [`0.7458/0.7473/0.7473`] at `0.5×`, flat at `2.0×`; cures small-panel abundant-background suppression) |
-| 5 | `types.hpp` / `profiler.hpp` | `MIN_LOG10_BF = 3.0` | Minimum log10 Bayes factor for AMR-to-host-species flanking/mate attribution (`profiler.hpp:2667`) | Open (retired from species/strain calling in `v1.0.0`; retained only for AMR host linkage) |
-| 6 | `types.hpp` / `profiler.hpp` | `MIN_UNIQUE_READS = 3` | Minimum unique flanking/mate links for AMR host-species attribution (`profiler.hpp:2666, 2719, 2723`) | Open (retired from species/strain calling in `v1.0.0`; retained only for AMR host linkage) |
+| 1 | `types.hpp` / `landmark_model.hpp` / `resist.hpp` / `profiler.hpp` | `RHO_XTALK = 5e-6` | Shared per-molecule index-hopping cross-talk ceiling for species interference (`rate_xtalk`) and AMR per-bp cross-talk (`mu_g`) | **OPEN_CLIFF** (retained honestly rather than disguised as an alphabet formula; `9-Mock` and `cami2_marine_sr_s0` `0.5x / 1x / 2x` sweep reported directly in `spot_v110_moltbook.json`) |
 
-## 2. Retired Legacy Format v2/v3 Open Cliffs (`18` Retired in `v1.0.0`)
+## 2. Five Open Sensitivity Targets Retired in `v1.1.0` (`6 -> 1`)
 
-Retiring the legacy multi-table Format v2/v3 chainer, EM, DTP/ZINB occupancy, OOA/jackknife ANI, bleed, and Coherent LOF subsystems cleanly deleted all 18 legacy species/strain open cliffs from `src/littoral/_native/`:
-- `chainer.hpp` (deleted): `CHAIN_LOOKBACK`, `CHAIN_MAX_GAP`, `CHAIN_BASE_INDEL`, `PE_MAX_INSERT`, `PE_MIN_OVERLAP`, `MIN_CHAIN_SEEDS`, `MAX_DLL_KEEP`, `MAX_QDLL`, `INTRA_REPEAT_FRAC`, `INTRA_REPEAT_BIN_PAD`.
-- `stats.hpp` & `profiler.hpp` (v3 pruned): `MIN_OBS_BINS`, `MIN_UNIFORMITY_UNIQ`, `MIN_UNIFORMITY_BEST`, `LCA_GENUS_MAJORITY`, `LOF_LOO_MIN_LBF`, `NU_0`, `TAU2_0`, `BLEED_*`, `SQP/EM` tolerances (`MIN_LOG10_BF` and `MIN_UNIQUE_READS` are retired from species/strain calling and tracked openly above for AMR host linkage).
-- `types.hpp` (21 unused v3 constants deleted): `MAX_OCC_PER_GENOME`, `MAX_TOTAL_POSTINGS`, `MAX_SPECIES_PER_KEY`, `MAX_SKETCH_SIZE`, `DEDUP_BITS`, etc.
+1. **`MISMATCH = 5` (`resist.hpp`) -> DERIVED `MIS_PEN = 4`, `SUB_STEP = 5`, `W_SYNC = 5`:** Unique minimum integer mismatch penalty `m* = floor(FAMILY_ANI_CUTOFF / (1 - FAMILY_ANI_CUTOFF)) + 1 = 4` guaranteeing strictly negative ungapped Karlin-Altschul drift `E_theta[s] = theta - m*(1 - theta) < 0` for all non-homologous sequences below `FAMILY_ANI_CUTOFF = 0.78`; `SUB_STEP = 1 + MIS_PEN = 5` is the exact 1-substitution score step; `W_SYNC = K - S + 1 = 5` is the exact open-syncmer window stride.
+2. **`MIN_SCORE = 32` (`resist.hpp`) -> DERIVED `karlin_altschul_min_score(total_bp, query_unique_bp, alpha_fdr)`:** Exact Newton root `lambda* = 1.383325269` of `0.25 * exp(lam) + 0.75 * exp(-4 * lam) = 1` with renewal upper bound `K_upper = 1 - exp(-lambda*) = 0.749257` over partition-invariant search space `(2 * q_bp / W_SYNC) * total_bp` at `--alpha`. Uses a monotone two-stage pre-filter (`q_bp = WIN <= q_bp_eff`) so pre-filtering never drops a segment clearing the final library threshold.
+3. **`DEFAULT_MIN_IDENT = 0.90` (`resist.hpp`) -> DERIVED `species_codon_aa_identity() = 0.895932323`:** Exact compile-time Jukes-Cantor expected amino-acid conservation across all 61 bacterial sense codons evaluated at `SPECIES_ANI_CUTOFF = 0.95`.
+4. **`MIN_LOG10_BF = 3.0` (`types.hpp`, `profiler.hpp`, `resist.hpp`) -> DERIVED Przyborowski-Wilenski (1940) Two-Poisson conditional binomial FWER (`profiler.hpp`) + BH-adjusted `poisson_sf` (`resist.hpp`):** Finite-exposure exact test against empirical decoy + library PE chimera background at `alpha_fdr / (n_called_amr * n_called_species)`.
+5. **`MIN_UNIQUE_READS = 3` (`types.hpp`, `profiler.hpp`) -> DERIVED Normalized Single-Host (`H1: eta = 0`) vs. Equal-Parity Multi-Host (`H2: eta = 1/2`) Marginal Posterior + Exact `H1` Off-Host Two-Poisson FWER Rejection (`profiler.hpp`):** Proper Negative-Binomial normalization `-(e_best + m_bio + 1) * ln(2)` evaluated in `O(1)` RAM, paired with `called_sp_list.size() == 1` exact single-host handling and Two-Poisson FWER off-host rejection for asymmetric shared mobile elements.
 
-## 3. Format v4 Engine Audit (`landmark*.hpp`, `profiler.hpp`, `stats.hpp` — Derived / Flat / Infra Inventory)
+## 3. Additional Minor Literals Audited Honestly in `resist.hpp`
 
-| File | Constant / Expression | Classification | Rationale / Empirical `0.5× / 2.0×` Result |
+| File:Line | Literal | Role | Classification |
 |---|---|---|---|
-| `landmark_model.hpp` | `chance = 1/4`, Jukes-Cantor `3, 4` | `DERIVED` | Exact 4-letter DNA alphabet (`\|Σ\| = 4`) |
-| `landmark_model.hpp` | `bridge(v) = max(0, 2v - log1p(8v))` | `DERIVED` | Exact analytical Kuiper Brownian-bridge tail inversion |
-| `landmark_model.hpp` | `peak - log(3)` | `DERIVED` | Exact 3-statistic union bound in `spatial_loss` |
-| `landmark_model.hpp` | `0.5` weights, `1e6` Phred fixed-point | `DERIVED` | Exact symmetric average / integer accumulator scale |
-| `landmark_model.hpp` | `occ_profile_lrt` / `occ_pos_profile_lrt` (`64` trisection) & log-space `occ_posterior_mean` (`NQ = 64` quadrature) | `INFRA/TILE` | Numerical solver precision for the Poisson occupancy profile-LRT negative bound (`occ_profile_lrt`), monotone `min(kl_post, lrt)` genus/family positive upper bound (`occ_pos_profile_lrt`), and log-space uniform-prior posterior mean (`occ_posterior_mean`) (`0` statistical cliff; `64` vs `128` flat; replaces and completely removes the structural `pairs_lo` UCB kink and `min_site_breadth` raw-occupancy step cutoff) |
-| `landmark_tail.hpp` | Bernoulli/Stirling coefficients (`1/12, -1/360, ...`) | `DERIVED` | Exact asymptotic remainder series for rising factorials |
-| `landmark.hpp` | `footprint = 7 * K_MER` (`161 bp`) | `DERIVED` + `HARMLESS_FLAT` | Exact minimum multiple of `K_MER` fitting `limit < 2^50` (`ceil(16 * W_SYN / K_MER) = 7`; `6 * K_MER` fails `static_assert`); empirical `7x / 10x / 14x` on `DB_2506`: `airways_s4 F1 = 0.73913` identical across all 3, `0` FPs on `rand_2m` |
-| `landmark.hpp` | `ext = S_MER = 15` | `DERIVED` | Exact 30-bit flanking DNA extension packing (`2 * 15 = 30` bits) |
-| `landmark_query.hpp` | `groups = 1024` | `HARMLESS_FLAT` | Empirical `512 / 1024 / 2048` on `DB_8522`: **0 diffs** across `marine_sr_s0 (211)`, `airways_s4 (91)`, `SRR12324253 (11)`, `hg001_100k (0)`, `rand_2m (0)` |
-| `landmark_query.hpp` | `color_bits = 14` | `INFRA/PACKING` | Exact 14-bit bitfield width in `Word`; `color_bits = 13` vs `14` gives **0 diffs** across all 5 `DB_8522` datasets (`15` overflows the 14-bit field) |
-| `landmark_query.hpp` | `page_buckets = 256` | `INFRA/TILE` | Streaming I/O page batch size; zero statistical effect (`mmap == stream` SHA-256 identical) |
-| `landmark_build.hpp` | `N_SHARDS = 64` | `INFRA/TILE` | External sort shard count (`1.69 GiB` peak build RSS for 8,522 genomes + CHM13); output `.lit` is SHA-256 invariant |
-| `profiler.hpp` (`AsyncArenaStream`) | `RAW_SLOTS = 4`, `RAW_CAP = 2 MiB` | `INFRA/TILE` | Async vendored `zlib-ng 2.3.3` inflate ring sizing; `raw == gzip -1 == gzip -9 == concat-gzip` 4-TSV SHA-256 identical |
-| `profiler.hpp` | `BATCH_LM_CAP = 1 << 20` | `INFRA/TILE` | Post-inference multi-strain streaming micro-batch bound (`< 32 MiB` peak); zero statistical effect |
-| `profiler.hpp:1912` | `0.5 * erfc(sqrt(lrt * 0.5))` | `DERIVED` | Exact Self-Liang 1-sided simplex-boundary $\tfrac{1}{2}\chi^2_0 + \tfrac{1}{2}\chi^2_1$ Wilks LRT p-value gated at `--alpha` (`alpha_fdr / n_alive`) |
-| `profiler.hpp:1951` | `sp_rds * wu >= 0.5` | `DERIVED` | Exact half-read integer rounding floor so zero `0.00`-read `called = 1` strain rows are ever emitted |
-| `profiler.hpp` | `host_min_frac = max(0.05, 5 * host_p0)` | `HARMLESS_FLAT` | Empirical `0.025 / 0.05 / 0.10` on `DB_8522`: **0 diffs** on `marine_sr_s0 (211)`, **0 FPs** on `hg001_100k` |
-| `profiler.hpp` | `fast_host_logp = -11.5129` (`ln(1e-5)`) | `HARMLESS_FLAT` | Empirical `-5.76 / -11.51 / -23.03` on `DB_8522`: **0 diffs** on `marine_sr_s0 (211)`, **0 FPs** on `hg001_100k` |
-| `profiler.hpp` | `soft_host_llr = 2.0` | `HARMLESS_FLAT` | Empirical `1.0 / 2.0 / 4.0` on `DB_8522`: **0 diffs** on `marine_sr_s0 (211)`, **0 FPs** on `hg001_100k` |
-| `profiler.hpp` | `MIC_HLL_P = 14`, `HLL_ALPHA` | `DERIVED` | Standard HyperLogLog-14 register width & Flajolet bias-correction constant |
-| `types.hpp` | `K_MER = 23`, `S_MER = 15`, `W_SYN = 9`, `T_OFF = 4` | `DERIVED` | Symmetric odd open-syncmer geometry (`t = (k - s) / 2`) |
-| `types.hpp` | `SPECIES_ANI_CUTOFF = 0.95`, `GENUS = 0.86`, `FAMILY = 0.78`, `ALPHA_FDR = 0.01`, `ALPHA_RANK = 0.05` | `DERIVED` | Standard microbial taxonomic rank boundaries & CLI defaults (`--alpha`, `--alpha-rank`) |
+| `resist.hpp:1916` | `uniq_place_grps < 3U` | Minimum distinct placement groups when `< 50%` of an AMR gene reaches `>= 2x` Gumbel `Bar` depth (prevents 1-2 read trace fragments from triggering low-depth 1x ref-only mode) | **HARMLESS_FLAT** (discrete minimum independent-fragment guard; BH-FDR `poisson_sf` governs calling above 3) |
+| `resist.hpp:2037` | `0.9` | Curated NCBI AMRFinderPlus `F.complete` vs. `F.partial` HMM coverage boundary (`>= 90%` of amino-acid length uses curated complete-gene identity cutoff) | **CURATED_DB_SCHEMA** (NCBI AMRFinderPlus family table definition, not a LITTORAL tuning knob) |
+| `resist.hpp:1416` | `d >= SUB_STEP` (`5`) | Minimum single-site depth floor for single-error `cnt == 1` noise-rate calibration in `Bar::bar()` (sites with `cnt > 1` always enter regardless of depth) | **HARMLESS_FLAT** (prevents `1/2 = 50%` noise spikes at `2x` coverage dips) |
+
+## 4. Lossless Format v4 Streaming & SIMD Headers Added in `v1.1.0` (`INFRA/TILE` & `DERIVED/RFC1951`)
+
+- `deflate_symbols.hpp` & `parallel_gzip.hpp`: RFC 1951 DEFLATE prefix trees (`<= 32 KiB` window, `512 KiB -> 2 MiB` bounded interval ring, `OnePass` `O_DIRECT`) — 100% `DERIVED/RFC1951` & `INFRA/IO` (`0` statistical parameters).
+- `input_team.hpp`: Cooperative shared worker pool (`chunk = 4` static lane ordering) — `INFRA/SCHED`.
+- `integer_pages.hpp`: Immutable paged external output map (`rows_` capped at `512` pairs/page, residue bitfilter + `fast_chunk_hash`) — `INFRA/SPILL`.
+- `rolling.hpp`: Runtime-dispatched AVX-512 + BMI2 open-syncmer & low-complexity scanner (exact scalar oracle twin) — `DERIVED/SIMD`.
+- `landmark_query.hpp` & `types.hpp`: `CountCertificate`, half-resident `BloomTail`/`BloomView`, `PartitionedRuns`, 64-genome banded `WindowLog`, `1 MiB` associative `ReductionTile`, fixed `1 MiB` `fast_body_checksum_fd` chunk — `INFRA/MEMORY`.

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -18,7 +19,7 @@
 
 namespace litd {
 
-static constexpr const char* VERSION_STR = "1.0.1";
+static constexpr const char* VERSION_STR = "1.1.0";
 static constexpr char IDX_MAGIC[16] = {
     'L','I','T','T','O','R','A','L','_','I','D','X','_','0','0','1'
 };
@@ -99,8 +100,6 @@ static constexpr uint64_t TARGET_AMR_BIN_BP = 50;
 
 // Statistical calling parameters (dimensionless).
 static constexpr double ALPHA_FDR = 0.01;
-static constexpr double MIN_LOG10_BF = 3.0;
-static constexpr uint64_t MIN_UNIQUE_READS = 3;
 // Legacy Format v3 hard uniformity/bin thresholds retired in Format v4.
 static constexpr double SPECIES_ANI_CUTOFF = 0.95;
 static constexpr double GENUS_ANI_CUTOFF = 0.86;
@@ -280,29 +279,73 @@ inline void prefetch_w(const void* p) noexcept {
 #endif
 }
 
-// Fast 64-byte cache-line-blocked Bloom filter (8 independent bits, 1 per uint64_t word).
+// Certificates for short-circuiting an existing count predicate. Evaluate
+// it exactly at every count between 0 and n. There is no assumption of
+// monotonicity (including floating-point effects in the predicate).
+struct CountCertificate {
+    uint64_t first_true = 0, after_last_false = 0;
+    template<class Test>
+    static CountCertificate from(uint32_t n, Test test) {
+        CountCertificate out{uint64_t(n) + 1, 0};
+        for (uint64_t i = 0; i <= n; ++i) {
+            if (test(static_cast<uint32_t>(i), n)) out.first_true = std::min(out.first_true, i);
+            else out.after_last_false = i + 1;
+        }
+        return out;
+    }
+};
+
+// A block is the conjunction of eight one-bit tests, one in each word.
+// In streaming mode only its first half is resident. A zero there already
+// proves absence; every other probe reads the second half from the same fd.
+// In particular this does not replace the block by a smaller Bloom filter.
+struct BloomTail {
+    int fd = -1;
+    uint64_t origin = 0;
+    std::atomic<bool> failed{false};
+};
+
 struct BloomView {
     const uint64_t* words = nullptr;
     uint64_t block_mask = 0; // n_blocks - 1 (n_blocks is power of 2)
     bool valid = false;
+    BloomTail* tail = nullptr;
 
-    inline void prefetch(uint64_t h) const noexcept {
-        if (valid) prefetch_r(words + ((h & block_mask) << 3));
+    bool readable() const noexcept {
+        return !tail || !tail->failed.load(std::memory_order_relaxed);
     }
-
-    inline bool contains(uint64_t h) const noexcept {
+    inline void prefetch(uint64_t h) const noexcept {
+        if (valid) prefetch_r(words + (h & block_mask) * (tail ? 4 : 8));
+    }
+    static inline uint64_t half(const uint64_t* w, uint64_t h) noexcept {
+        return ((w[0] >> ((h >> 0) & 63)) & (w[1] >> ((h >> 6) & 63)) &
+                (w[2] >> ((h >> 12) & 63)) & (w[3] >> ((h >> 18) & 63)) & 1ULL);
+    }
+    // candidate() is an upper bound in streaming mode and the exact bit in
+    // mapped mode. confirm() is only called for a surviving candidate.
+    inline bool candidate(uint64_t h) const noexcept {
         if (!valid) return false;
-        uint64_t blk = h & block_mask;
-        uint64_t h2 = lit::splitmix64(h ^ 0xA0761D6478BD642FULL);
-        const uint64_t* w = words + (blk << 3);
-        return ((w[0] >> ((h2 >> 0) & 63)) &
-                (w[1] >> ((h2 >> 6) & 63)) &
-                (w[2] >> ((h2 >> 12) & 63)) &
-                (w[3] >> ((h2 >> 18) & 63)) &
-                (w[4] >> ((h2 >> 24) & 63)) &
-                (w[5] >> ((h2 >> 30) & 63)) &
-                (w[6] >> ((h2 >> 36) & 63)) &
-                (w[7] >> ((h2 >> 42) & 63)) & 1ULL) != 0ULL;
+        const uint64_t blk = h & block_mask;
+        const uint64_t h2 = lit::splitmix64(h ^ 0xA0761D6478BD642FULL);
+        if (tail) return half(words + blk * 4, h2);
+        const auto* w = words + blk * 8;
+        return half(w, h2) & half(w + 4, h2 >> 24);
+    }
+    inline bool confirm(uint64_t h) const noexcept {
+        if (!tail) return true;
+        const uint64_t blk = h & block_mask;
+        const uint64_t h2 = lit::splitmix64(h ^ 0xA0761D6478BD642FULL);
+        uint64_t other[4];
+        if (!lit::pread_exact(tail->fd, other, sizeof(other), tail->origin + blk * 64 + sizeof(other))) {
+            // Workers cannot throw inside an OpenMP region. The owner checks
+            // this flag before accepting any batch or committing a replay.
+            tail->failed.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        return half(other, h2 >> 24);
+    }
+    inline bool contains(uint64_t h) const noexcept {
+        return candidate(h) && confirm(h);
     }
 };
 
@@ -385,6 +428,20 @@ inline constexpr uint8_t SYN_BASE_LUT[256] = {
     4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4, 4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4
 };
 
+inline bool low_complexity(size_t len, size_t valid, const uint32_t* cnt1, size_t n3, const uint32_t* cnt3) noexcept {
+    if (valid * 2 < len || n3 < 10) return true;
+    uint32_t max1 = std::max({cnt1[0], cnt1[1], cnt1[2], cnt1[3]});
+    if (static_cast<double>(max1) / static_cast<double>(valid) > 0.85) return true;
+    uint64_t pairs = 0;
+    for (int i = 0; i < 64; ++i) {
+        uint64_t c = cnt3[i];
+        pairs += c * (c > 0 ? c - 1ULL : 0ULL);
+    }
+    double simpson_u = static_cast<double>(pairs) / (static_cast<double>(n3) * static_cast<double>(n3 - 1));
+    if (simpson_u > 0.14) return true;
+    return false;
+}
+
 // Unified single-pass branchless open-syncmer shift-register extractor.
 // Returns true iff CollectLC is true and the sequence fails low-complexity checks.
 template <bool Reversed, bool Complemented, bool CollectLC, typename Fn>
@@ -449,18 +506,7 @@ inline bool extract_open_syncmers_impl(const char* seq, size_t len, Fn&& cb) {
             }
         }
     }
-    if constexpr (CollectLC) {
-        if (valid * 2 < len || n3 < 10) return true;
-        uint32_t max1 = std::max({cnt1[0], cnt1[1], cnt1[2], cnt1[3]});
-        if (static_cast<double>(max1) / static_cast<double>(valid) > 0.85) return true;
-        uint64_t pairs = 0;
-        for (int i = 0; i < 64; ++i) {
-            uint64_t c = cnt3[i];
-            pairs += c * (c > 0 ? c - 1ULL : 0ULL);
-        }
-        double simpson_u = static_cast<double>(pairs) / (static_cast<double>(n3) * static_cast<double>(n3 - 1));
-        if (simpson_u > 0.14) return true;
-    }
+    if constexpr (CollectLC) return low_complexity(len, valid, cnt1, n3, cnt3);
     return false;
 }
 
@@ -794,36 +840,58 @@ inline IndexHeaderDiskV3 header_v2_to_v3(const IndexHeaderDiskV2& h2, uint64_t h
     return h3;
 }
 
-// Fast 64-bit word-striped mixing checksum over arbitrary contiguous bytes.
-// Deterministic regardless of thread count (independent chunk reduction).
-inline uint64_t fast_chunk_hash(const uint8_t* p, size_t len, size_t ci) noexcept {
-    uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(ci);
-    uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
-    uint64_t h2 = 0x94d049bb133111ebULL;
-    uint64_t h3 = 0xd6e8feb86659fd93ULL;
-    size_t i = 0;
-    for (; i + 32 <= len; i += 32) {
+// The on-disk checksum is defined on 32-byte stripes and a final byte
+// tail. Buffer a partial stripe across calls, never finalize at a band edge.
+struct ChunkDigest {
+    uint64_t h0, h1 = 0xbf58476d1ce4e5b9ULL, h2 = 0x94d049bb133111ebULL;
+    uint64_t h3 = 0xd6e8feb86659fd93ULL, tag;
+    uint8_t tail[32];
+    size_t used = 0;
+    explicit ChunkDigest(uint64_t ci) : h0(0x9e3779b97f4a7c15ULL ^ ci), tag(ci) {}
+
+    inline void stripe(const uint8_t* p) noexcept {
         uint64_t w0, w1, w2, w3;
-        std::memcpy(&w0, p + i, 8);
-        std::memcpy(&w1, p + i + 8, 8);
-        std::memcpy(&w2, p + i + 16, 8);
-        std::memcpy(&w3, p + i + 24, 8);
+        std::memcpy(&w0, p, 8);
+        std::memcpy(&w1, p + 8, 8);
+        std::memcpy(&w2, p + 16, 8);
+        std::memcpy(&w3, p + 24, 8);
         h0 = (h0 ^ w0) * 0x9e3779b185ebca87ULL;
         h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4fULL;
         h2 = (h2 ^ w2) * 0x165667b19e3779f9ULL;
         h3 = (h3 ^ w3) * 0x85ebca77c2b2ae63ULL;
     }
-    uint64_t hc = lit::splitmix64(h0) ^ lit::splitmix64(h1 ^ (h2 >> 17)) ^ lit::splitmix64(h3);
-    for (; i < len; ++i) {
-        hc = (hc ^ static_cast<uint64_t>(p[i])) * 1099511628211ULL;
+    inline void append(const uint8_t* p, size_t n) noexcept {
+        if (!n) return;
+        if (used) {
+            const size_t take = std::min(n, sizeof(tail) - used);
+            std::memcpy(tail + used, p, take);
+            used += take;
+            if (used < sizeof(tail)) return;
+            stripe(tail);
+            used = 0; p += take; n -= take;
+        }
+        while (n >= sizeof(tail)) { stripe(p); p += sizeof(tail); n -= sizeof(tail); }
+        if (n) { std::memcpy(tail, p, n); used = n; }
     }
-    return lit::splitmix64(hc ^ (static_cast<uint64_t>(ci) * 0x9e3779b97f4a7c15ULL));
+    inline uint64_t finish() const noexcept {
+        uint64_t hc = lit::splitmix64(h0) ^ lit::splitmix64(h1 ^ (h2 >> 17)) ^ lit::splitmix64(h3);
+        for (size_t i = 0; i < used; ++i) hc = (hc ^ uint64_t(tail[i])) * 1099511628211ULL;
+        return lit::splitmix64(hc ^ (tag * 0x9e3779b97f4a7c15ULL));
+    }
+};
+
+inline uint64_t fast_chunk_hash(const uint8_t* p, size_t len, size_t ci) noexcept {
+    ChunkDigest hash(ci);
+    hash.append(p, len);
+    return hash.finish();
 }
+
+inline constexpr size_t index_io_tile = 1U << 20; // sequential I/O granularity, not a model parameter
 
 // Constant-RAM (1 MiB buffer per thread) streaming checksum via pread(2), avoiding
 // faulting multi-gigabyte mmap pages into process RSS during index open/build.
 inline bool fast_body_checksum_fd(int fd, uint64_t start, uint64_t n, uint64_t& out) noexcept {
-    constexpr uint64_t CHUNK = 1ULL << 20; // 1 MiB
+    constexpr uint64_t CHUNK = 1ULL << 20;
     const size_t n_chunks = static_cast<size_t>((n + CHUNK - 1ULL) / CHUNK);
     uint64_t acc = 0x243f6a8885a308d3ULL ^ n;
     int io_err = 0;
