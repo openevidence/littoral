@@ -330,3 +330,196 @@ All notable changes to `littoral` are documented in this file.
 - Disjoint-slice batched parallelism delivering byte-identical outputs across `--threads 1` and `--threads N`, plus exact byte-identical read-order permutation, mate-swap, and reverse-complement invariance.
 - Strict `zlib` `inflate`-based FASTQ/FASTA reader catching truncated/corrupt gzip streams, malformed records, and mismatched mate counts, alongside `lstat` symlink refusal (exit `3`) and atomic temp-file renames.
 - Python package API (`littoral.build_index`, `littoral.profile`, `littoral.classify`, `littoral.rescue_unclassified`), CLI (`littoral build`, `littoral profile`, `littoral classify`, `littoral rescue`, `littoral build-native`), and plain executable Python twin reference (`littoral.reference`).
+
+---
+
+## Historical Benchmark Archive
+
+Historical release benchmark tables migrated verbatim from earlier README revisions so that the main README stays focused on the current release.
+
+### Independent 48-Isolate 12-Species AMR Panel & Short-Gene / Truncation Performance
+
+Evaluated against NCBI AMRFinderPlus assembly ground truth across 48 clinical isolates spanning 12 bacterial species (same NCBI AMRFinderPlus 2024-07-22.1 catalog). On the 4-isolate CDC/FDA Open-AMR panel above, LITTORAL 0.13.0 scored 0.8718 exact / 0.9084 family (+1.42 / +1.48 pp over 0.12.0 via trace cross-talk gating); on the 48-isolate panel, 0.14.0/0.14.1's consensus-first readout (`resist.hpp`) is compared directly against KMA (both standard recipe and KMA mapped to identical official NCBI `fam.tab` names) and the legacy k-mer AMR baseline (0.12.0):
+
+| AMR Method (48 isolates, 12 species) | Exact Macro F1 | Family Macro F1 | Short-Gene Recall (<= 650 bp) | Notes |
+|---|---:|---:|---:|---|
+| **LITTORAL 0.14.0 / 0.14.1** (`resist.hpp`) | **0.9393** | **0.9536** | **309/335 (92.24%)** | 11.96 s mean wall (stream); 1x == 5x PCR-dup invariant |
+| KMA (same official NCBI `fam.tab` names) | 0.8647 | 0.9086 | 275/335 (82.09%) | +7.46 pp pure method gain for LITTORAL above naming |
+| KMA (standard locked recipe) | 0.7855 | 0.8372 | — | +15.38 pp exact / +11.64 pp family for LITTORAL |
+| LITTORAL 0.12.0 (legacy k-mer AMR) | 0.7883 | 0.8451 | 277/335 (82.69%) | +15.10 pp exact / +10.85 pp family for LITTORAL |
+
+- **Short-gene and structural truncation behavior:** Continuous terminal truncation weighting (`own >= missing + proven_absent_tail`, zero coverage step cliffs) cleanly rejects 5'- and 3'-flanked truncated pseudogenes (60% and 62.5% remaining ORF) and 40%-to-60% flanked truncations while preserving full-length genes carrying minor 2%–5% terminal cassette variation and lifting <= 650 bp short-gene recall by +9.55 pp over 0.12.0 and +10.15 pp over same-names KMA. Unflanked partial fragments lacking chimeric overhang remain a physical edge case governed by the 50% covered-length balance.
+- **Low-depth short reads (20k-read trimmed CDC/FDA, n = 4):** 0.4963 exact / 0.5181 family F1 (parity with legacy 0.13.0 at 1x–2.5x depth while emitting official family-level symbols whenever consensus depth is < 2x).
+
+<details>
+<summary>Historical open benchmark tables (v0.10.0 vs. v0.9.0 and v0.9.0 vs. v0.8.0)</summary>
+
+### v0.10.0 vs. v0.9.0 Open Benchmarks & Multi-Platform Real Mocks
+
+Evaluated on identical unmodified `.lit` indexes (`bb_clinical_2500` 2,506 genomes, `bb_refseq_8500` 8,522 genomes, and `bb_clinical_lso` 2,498 genomes) with 0 failed runs, 0 non-converged EM runs, 0 NaN/Inf values, and 0 low-ANI (< 0.90) calls.
+
+| Benchmark Suite | v0.10.0 | v0.9.0 | Best Incumbent | Notes |
+|---|---:|---:|---:|---|
+| Real multi-platform mocks (9 Zymo / D6331) | **0.8562** | 0.8222 | 0.8528 (Sylph) | +3.39 pp vs. 0.9.0; +0.34 pp vs. Sylph (MiSeq +18.46 pp, HiSeq +8.28 pp) |
+| Open 2,506-genome suite (n = 16) | **0.6062** | 0.5986 | 0.5957 (Sylph) | +0.76 pp vs. 0.9.0; +1.05 pp vs. Sylph; +26.80 pp vs. Kraken2 |
+| Open 8,522-genome suite (n = 12) | **0.7591** | 0.7517 | 0.7030 (Sylph) | +0.75 pp vs. 0.9.0; +5.61 pp vs. Sylph |
+| Open AMR exact-allele F1 (4 CDC/FDA) | **0.8576** | 0.8487 | 0.8614 (KMA) | +0.89 pp vs. 0.9.0; *S. aureus* 0.9091 vs. KMA 0.8889 |
+| Open AMR family F1 (4 CDC/FDA) | **0.8936** | 0.8842 | 0.8989 (KMA) | +0.94 pp vs. 0.9.0 |
+| Open LSO sister calls (8 isolates) | **2/8 (11)** | 2/8 (12) | — | -1 total call; 0 low-ANI (< 0.90) calls |
+| Clinical spike-in recall (1M–10M, 10–25 pairs) | **16/16 (0 FP)** | 16/16 (0 FP) | — | 4/4 at every depth |
+| Same-library co-infection down to 5e-5 | **20/20** | 20/20 | — | 12/12 standard + 8/8 extreme GC (67% vs. 33% GC) |
+| 5-class null & invariance suite | **0 FP / exact** | 0 FP / exact | — | Byte-exact shuffle, mate-swap, ONT RC, thread count, `mmap == stream` |
+
+Paired 5-repeat alternating runtime and peak RSS (1 warm-up dropped, `VmHWM`, 8 threads, shipped builds): on 48.8 GB `bb_refseq_8500` `stream`, `cami2_strain_lr_s0` runs in **31.4 s / 1,235 MB** (1.01x vs. v0.9.0 31.2 s / 1,236 MB) and MiSeq mock `ERR11422908` runs in **129.6 s / 1,237 MB** (1.16x vs. v0.9.0 112.0 s / 1,222 MB; F1 0.6154 to 0.8000).
+
+On 15.3 GB `bb_clinical_2500` `mmap`, `cami2_strain_sr_s0` runs in **32.9 s / 15,304 MB** (1.16x vs. v0.9.0 28.2 s / 15,255 MB; F1 0.4375 to 0.4667).
+
+
+### 8,522-Genome Streaming & Convergence (`bb_refseq_8500`, 48.8 GB, 16 threads)
+
+Same-container paired x86_64 runs on unmodified `bb_refseq_8500/littoral.lit` (48.8 GB, 16-core 128 GiB, matched `st_dev`; both v0.8.0 and v0.9.0 use vendored `zlib-ng`). Every `v0.9.0 stream` run is 100% byte-identical (`cmp -s`, all 4 TSVs) to `v0.9.0 mmap` with `em_converged = True` (0/7 in 0.3.2).
+
+| Dataset (48.8 GB index, 16t) | v0.8.0 stream (RSS / spill / wall) | v0.9.0 stream (RSS / spill / wall) | Spill cut |
+|---|---|---|---:|
+| Zymo D6300 (8.79M PE) | 1.36 GiB / 0.532 GB / 83.6 s | 1.35 GiB / 0.532 GB / 80.2 s | 1.0x |
+| CAMI II marine SR s0 | 1.53 GiB / 2.250 GB / 86.0 s | 1.51 GiB / 2.250 GB / 89.7 s | 1.0x |
+| CAMI II marine SR s1 | 1.70 GiB / 2.343 GB / 91.8 s | 1.72 GiB / 2.343 GB / 91.3 s | 1.0x |
+| CAMI II marine LR s0 | 1.28 GiB / 2.552 GB / 73.1 s | 1.29 GiB / 2.552 GB / 65.4 s | 1.0x |
+| CAMI II strain SR s0 | 1.38 GiB / 1.378 GB / 74.0 s | 1.49 GiB / 1.378 GB / 68.2 s | 1.0x |
+| CAMI II strain SR s1 | 1.27 GiB / 1.298 GB / 82.3 s | 1.32 GiB / 1.298 GB / 86.3 s | 1.0x |
+| CAMI II strain LR s0 | 1.26 GiB / 1.056 GB / 28.0 s | 1.26 GiB / 1.056 GB / 30.9 s | 1.0x |
+
+### Independent Open Eval Pack (v0.9.0 vs. v0.8.0, 16 CPU threads)
+
+Single-run 16-thread evaluations on `bb_clinical_2500` (2,506 genomes, 15.3 GB) and `bb_clinical_lso` (2,498 genomes, 15.2 GB) using `run_eval.py --mode full` (19 datasets + nulls; both v0.8.0 and v0.9.0 use vendored `zlib-ng` on identical canonical v0.3.2 `.lit` indexes).
+
+| Open Eval Dataset (16 threads) | v0.9.0 Metric | v0.8.0 Metric | v0.9.0 Wall (s) | v0.9.0 RSS (MB) | Notes |
+|---|---|---|---|---|---|
+| Mean mock F1 (7 mocks) | 0.8127 | 0.8127 | 375.0 | 15491.0 | v0.8.0 wall 493.1 s |
+| Mean AMR+ family F1 (4 CDC/FDA) | 0.8877 | 0.8877 | — | — | Exact: 0.765–0.938 (KMA 0.899 fam / 0.861 exact) |
+| ATCC MSA-1003 HiFi (bb2500) | 0.8000 | 0.8000 | 101.7 | 15491.0 | 14/1/6 |
+| Zymo D6331 Illumina (bb2500) | 0.8000 | 0.8000 | 29.6 | 15287.7 | 12/1/5 |
+| Zymo D6331 HiFi (bb2500) | 0.8387 | 0.8387 | 123.5 | 15411.6 | 13/1/4 (+prophage 2844222) |
+| Zymo D6300 ONT (bb2500) | 1.0000 | 1.0000 | 4.3 | 14920.4 | 11/0/0 (L1 0.315) |
+| Zymo D6310 PacBio (bb2500) | 0.7500 | 0.7500 | 3.2 | 14943.2 | 6/0/4 (L1 0.712; beats Sourmash 0.706) |
+| LSO same-genus sister FPs (8) | 2 | 2 | — | — | *K. var.* -> 573; *S. mitis* -> 2993430 |
+| LSO low-ANI (< 0.90) calls (8) | 0 | 0 | — | — | Zero across all runs |
+| `titrate_10m_100p` (of 4) | 4 | 4 | — | — | *K. pn.* ANI 0.988 |
+| `hop_0p01pct` (100p bleed, of 3) | 3 | 3 | — | — | *K. pn.* ANI 0.988 |
+| `hop_0p05pct` (500p bleed, of 3) | 3 | 3 | — | — | *K. pn.* ANI 0.990 |
+| `cami2_patmg_clinical` called | 14 | 14 | — | — | 10/14 confirmed as that species |
+
+- **Nulls in open eval:** Random 100k PE is 0/1, ITS2 amplicon is 0/1, mate-swap is byte-identical. Random PE150 on `core305` gives 0 species, 0 genera, 0 families, and 0 AMR at 1k–250k pairs.
+- **Chimeric 30-bp null (`core305`, 10k/100k/1M pairs):** Q40 first-40: 0/0/0 sp., 0/3/10 gen., 2/17/22 fam.; all-305: 0/0/0 sp., 0/0/5 gen., 0/0/33 fam. Q8 first-40: 0/0/0 sp., 0/10/21 gen., 2/19/22 fam.; all-305: 0/0/0 sp., 0/1/5 gen., 0/1/33 fam. (`all305` 1M reads 426,999 to 814).
+
+</details>
+
+### Reads Needed for a Species Call (v0.9.0 Supported-Rank Rule)
+
+Minimum reads or pairs needed for a species call in at least 9 of 12 runs (75%; 6 seeds x 2 genomes: *E. coli* and 18.9 Mb *C. neoformans*, uniform divergence, 0 host reads, true qualities; PE150/SE75 at 0.5% error, ONT 2 kb at 10% error). Overall uniform size at true identity 0.94 or below: 1/1,512 (2/252 at exact 0.95).
+
+| True Identity | PE150 (pairs) | SE75 (reads) | ONT 2 kb (10% err, 0 host) |
+|---|---|---|---|
+| 0.94 (null) | 0/84 | 1/84 | 0/84 |
+| 0.96 | 100 (12/12) | 3,000 (11/12) | >10,000 (0/12) |
+| 0.97 | 10 (9/12) | 1,000 (12/12) | >10,000 (0/12) |
+| 0.98 | 10 (12/12) | 100 (9/12) | >10,000 (7/12) |
+| 0.99 | 10 (12/12) | 30 (11/12) | 10,000 (11/12) |
+| 1.00 | 10 (12/12) | 30 (12/12) | 10,000 (12/12) |
+
+Without host reads or genome-level depth (`>= 3,000` reads), 10% unverified ONT error cannot be separated from a 90%-ANI relative, so `quality_unverified` widens the lower bound honestly and keeps real-ONT mutated-reference false calls at 0/30.
+
+### Independent Sealed Evaluation (0.8.0 Baseline, Slot 3/8, Aggregate-Only)
+
+Measured on published `littoral==0.8.0` (independent blind validation, passed with zero regressions on bare Debian 12 slim with 64 statically linked vendored `zng_*` symbols; 0.9.0 blind evaluation deferred until 1.0.0; zero dataset identifiers; `tie_tol = 0.01`):
+
+- **Matched-DB taxonomy:** 2,506-gen DB (n = 10): **0.5379** (+0.0153 vs. 0.6.0) vs. Sylph 0.4878 (**4W/5T/1L**, +0.0501) and Kraken2 c = 0.1 0.3657 (**7W/1T/2L**, +0.1722). Open 2,506 (n = 16): **0.5986** (above Sylph 0.5956). 8,522-gen DB (n = 7): **0.5683** vs. Sylph 0.5025 (**4W/1T/2L**, +0.0658). Cross-DB (n = 5): 0.5794 vs. MetaPhlAn4 0.7338 and mOTUs3 0.6681.
+- **Large-DB speed & `KeySpool` `stream` (48.8 GB, n = 10):** **10/10** byte-identical to `mmap`; `stream` peak RSS **1.20–2.11 GiB** (vs. 45.74–48.99 GiB `mmap`). Cross-host slowdown vs. Sylph dropped from 2.39x–8.03x (`mmap`) / 3.10x–8.65x (`stream`) in 0.6.0 to **1.73x–2.89x** (`mmap`) / **1.93x–3.21x** (`stream`); open AB/BA runs **1.06x–1.44x** of Sylph `mmap`.
+- **Sealed AMR & strain mixture:** Exact-allele F1 (n = 4) **0.7324 vs. KMA 0.6705** (**4W/0T/0L**, +0.0619, 95% CI excludes 0); family F1 **0.7894** vs. KMA 0.7973 (0W/3T/1L, CI spans 0). Imbalanced 2-strain mixture (n = 1): within-species F1 **1.0000** and L1 **0.1131** (3.5x lower than Sylph 0.4000).
+- **Controls & convergence:** **36/36** primary + **10/10** `stream` converged (0 cap hits, 0 NaN/Inf, **0** low-ANI <0.90), 5/5 nulls PASS (0/7 Class 5 on 48.8 GB), 99.9% spike **2/2 hits / 0 non-bg FP** (8.42 s vs. 12.40 s in 0.6.0), and targeted-gene rejection **2/3** on 2,506 & **2/3** on 8,522.
+---
+
+Paired warm-cache 16-thread Linux runs (vendored `zlib-ng` `143ab22724db2c12...`; `-lz` `a16643c3a521e7cc...`; local system `libz-ng` `487b5a6837d587ef...`; `st_dev = 19`, mmap probe 2.0 MB). LITTORAL includes GRCh38 + T2T-CHM13v2.0 (6.22 Gb); Sylph is microbe-only. Every value comes from `benchmarks/numbers.json`.
+
+### Retired v0.3.0 Blind Cohort (Re-Evaluated in v0.9.0)
+
+These 18 ENA WGS runs were evaluated once as a single-shot blind cohort in v0.3.0; v0.9.0 re-evaluates the now-retired cohort on canonical `.lit` indexes (not a fresh blind draw).
+
+| Retired Cohort (305-gen DB, 16t) | v0.9.0 F1 / Confirmed | v0.9.0 Total / Calls | v0.9.0 L1 | v0.8.0 | v0.2.0 | Sylph (no host) |
+|---|---|---|---|---|---|---|
+| Miller 2019 CSF v3 (8 runs) | 41 | 47 | — | 41/47 | 53/53† | 21 |
+| Langelier 2018 resp. TA.311 (1 run) | — | 4 | — | 4 | 5/5† | 2 |
+| Gu 2021 Illumina body fluid (5 runs) | — | 3 | — | 3 | 7/9† | 0 |
+| ATCC MSA-1003 HiFi (SRR9202034, 30k)*‡ | 0.947 | 18/0/2 | 0.102 | 0.947 (0.102) | 0.900 (0.101) | 0.824 |
+| ATCC MSA-1002 rep 5 (`SRR11487905`, PE)‡ | 0.927 | 19/2/1 | 0.204 | 0.927 (0.204) | 0.905 (0.211) | 0.974 |
+| Zymo rep 3 (`SRR11487944`, PE) | 0.857 | 9/2/1 | 0.291 | 0.857 (0.291) | 0.857 (0.289) | 0.947 |
+| Zymo HMW R10.4 (`ERR7287988`, 50k)* | 0.857 | 6/0/2 | 0.706 | 0.857 (0.706) | 0.800 (0.702) | 0.933 |
+
+- **Competitive clinical confirmation (CSF v3):** Against 8,821 genomes (`AS1 - AS2 >= 10`, `blen >= 40`, `>= 3` decisive reads), 41/47 CSF v3 calls are confirmed (median identity >= 0.95; 6 other species wins, 0 diverged < 0.95, 0 undetermined). `†`Earlier non-competitive >= 3 aligned reads counted relatives as confirmed.
+- **Retired mocks (vs. 0.8.0):** ATCC MSA-1003 HiFi 30k holds 0.947 (0.3.1: 0.900); rep 5 holds **0.927** (19/2/1, identical to 0.8.0); Zymo rep 3 holds 0.857; Zymo HMW R10.4 holds 0.857 (6/0/2, 0 FPs). `*`Prefix slices; `‡`copy-weighted taxonomic L1.
+
+### Core and Prior Held-Out Mock Benchmarks
+
+Interleaved 3-repeat paired warm-cache medians at 16 threads (matched `st_dev = 19`; Sylph column retained from prior 32-core host as reference `*`).
+
+| Mock Benchmark (16 CPU threads) | v0.9.0 F1 | v0.9.0 L1 | v0.9.0 RSS (MB) | v0.9.0 Wall (s) | v0.8.0 Wall (s) | Sylph Wall (s)* |
+|---|---|---|---|---|---|---|
+| Zymo D6300 305-gen (8.79M PE, 9/0/1) | 0.947 | 0.273 | 1895.8 | 8.51 | 8.48 | 10.52 |
+| Zymo D6300 1,005-gen (+*B. spiz.*, 10/0/0) | 1.000 | 0.105 | 5620.0 | 12.28 | 12.15 | — |
+| Zymo D6310 staggered (47.8M PE, 7/0/3) | 0.824 | 0.037 | 1889.0 | 25.07 | 25.66 | 33.50 |
+| ATCC MSA-1003 (5.0M PE, 19/3/1)† | 0.905 | 0.404 | 1833.1 | 4.13 | 4.01 | 6.31 |
+| ATCC MSA-1002 even (20 sp., 19/0/1) | 0.974 | — | 1757.2 | 2.31 | 2.33 | 2.06 |
+| Zymo alt MiSeq 305-gen (10 sp., 9/1/1) | 0.900 | 0.287 | 1749.2 | 1.63 | 1.59 | 1.43 |
+| Zymo alt MiSeq 1,005-gen (10/1/0) | 0.952 | 0.181 | 5417.3 | 2.24 | 2.3 | — |
+| HMP Mock B even SE (20 bact., 19/4/1) | 0.884 | — | 1737.5 | 3.76 | 3.69 | 4.79 |
+| ONT mock metagenome (5/2/0) | 0.833 | 0.054 | 2055.4 | 4.38 | 4.39 | 3.58 |
+| PacBio HiFi mock metagenome (2/0/0) | 1.000 | 0.040 | 1915.1 | 2.28 | 2.3 | 1.37 |
+
+- **Zymo D6300 and D6310:** D6300 hits 10/0/0 on 1,005 genomes (L1 0.105 vs. 0.3.1 0.110). D6310 hits 7/0/3 with L1 0.037 (down from 0.3.1 0.044; Sylph 0.044). Zymo alt 1,005-gen rises from 0.870 to 0.952 (10/1/0, only PhiX extra).
+- **ATCC MSA-1003 (`†`copy-number truth):** Copy-weighted taxonomic L1 is 0.0524 (vs. 0.3.1 0.0527); since v0.8.0 Gamma-digamma debiasing drops *S. odontolytica* (1660) on `core305` (19/3/1, F1 0.905 vs. 0.7.0 0.930; `bb2500` `atcc_msa1003_hifi` 0.778 to **0.800** [14/1/6], unchanged in 0.9.0).
+- **Long-read mocks:** ONT L1 is 0.054 (0/5 FN; Sylph 0.400). HiFi L1 is 0.040 (2/0/0; Sylph 0.002).
+
+### Ultra-Low-Abundance Clinical Spike-In Ladder (1M HG002 Pairs)
+
+Equal pairs of real *S. pneumoniae*, *N. meningitidis*, and HSV-1 spiked into 1M real HG002 human pairs (16 CPU threads, warm cache, 3-repeat medians).
+
+| Spike Level (pairs / pathogen) | v0.9.0 TP | v0.9.0 FP | v0.9.0 RSS (MB) | v0.9.0 Wall (s) | Sylph TP/FP | Kraken2 c=0.1 TP/FP |
+|---|---|---|---|---|---|---|
+| Spike 10 pairs (0.001%) | 3 | 0 | 1427.4 | 1.59 | 0/0 | 3/0 |
+| Spike 25 pairs (0.0025%) | 3 | 0 | 1621.3 | 1.58 | 0/0 | 3/1 |
+| Spike 100 pairs (0.01%) | 3 | 0 | 1698.9 | 1.58 | 1/0 | 3/2 |
+| Spike 1000 pairs (0.1%) | 3 | 0 | 1704.0 | 1.57 | 3/0 | 3/5 |
+
+On the 1,005-genome index, the 25-pair spike runs in 1.64 s warm cache (0.8.0 median 1.62 s) and 3473.4 MB RSS (3/3 TP, 0 FP).
+
+### Null Controls, Depth Ladders, Prior Clinical Sets, Strains, and AMR
+
+- **Host and adversarial nulls:** 0 algorithmic false species on all 9 controls (HG002 ILMN 99.995%, HiFi 100.0%, ONT 94.3%; HG008 96.5% with 1 confirmed *C. acnes*; random 50k; 10 kb island; ILMN/ONT 16S; 5 novel viruses).
+- **Amplicon and rising-depth nulls:** Zymo ONT 16S (`SRR8029984`) gives 0 calls in 1.99 s. The 8-point rising-depth null (HG002 1k–500k, random DNA 1k–250k) gives 0 false species, 0 false genera, and 0 false AMR.
+- **Sample-composition and PCR-dup host null:** Disjoint *K. pneumoniae* + *P. aeruginosa* 5k-pair union yields exact set equality (0 added, 0 lost); 100k Q40 noise pairs and 500k HG001 pairs leave `eps` undiluted; 10x PCR-duplicated host (500x10 vs. 5,000) shifts `eps_host` by 0.00011 (0.00148 vs. 0.00159).
+- **Depth ladders (30–100k pairs, 37 runs each):** *E. coli* K-12 is 37/37. Absent *Salmonella* is 0/37 (0/22 at 1,000+); absent *L. innocua* is 2/37 (0/22 at 1,000+, 0/17 at 3,000+; unfiltered 20/37), down from 17/37 in 0.3.1.
+- **Prior clinical cohorts (vs. 0.3.2 / 0.3.1):** CSF v1: 82/95 competitively confirmed (0.3.2: 79/91; 0.3.1: 96/156; non-comp. 95/95). CSF v2: 111/111 (0.3.2: 112/112; 0.3.1: 160/168). Gu ONT: 3/3 (0.3.2: 3/3; 0.3.1: 5/6).
+- **AMR and PARALLAX rescue:** `SRR12707110` yields 48 AMR loci incl. *bla*KPC-3 in 1.64 s (0.8.0 median 1.61 s; KMA 52 in 5.07 s). Uniform full-file `SRR12707110` ladder (10–1,000 pairs) calls *K. pneumoniae* at 8/8 depths (ANI 0.996–0.999). PARALLAX rescue: 6,633/9,914 viral reads (0.2.0).
+
+![LITTORAL 1.1.0 index size, warm/cold profiling speed, streaming and 1 GiB cgroup memory, and engine simplification](figures/fig2_systems_scaling_and_ecosystem.png)
+
+*Figure 2: LITTORAL 1.1.0 size, speed and memory. A, All indexes include the human genome; the index format has not changed since 1.0.0. Builds: 16 threads, both releases on one machine, one run each. B, Marine sample: 16.65 million read pairs. The first two blocks are five runs each on one machine; the third is three runs on another machine of the same type. Files cached means the index and reads were already in the computer's file cache, as in every run not marked otherwise. Reading them from disk took 53 s in both releases; Sylph was not timed that way. C, Memory is the peak resident size of the process. The limited run and those with per-read files are single runs, so their times are approximate. Under the 1 GiB limit little room is left for cached files, and the run took 91 s instead of 9.6 s. Per-read files: a label for every read pair, plus the unclassified reads. In memory, the whole index is mapped, and LITTORAL uses more than Sylph. D, Constants are counted in the project's own audit. Halving or doubling the last sensitive one moves mean F1 on the vetted mocks from 0.913 to 0.910 or 0.918. Line counts leave out the bundled zlib-ng library. Version 1.1.0 can also read and compare abundance tables in the .pbx format.*
+
+### Reference Build Scaling (16 CPU Threads)
+
+Interleaved 3-repeat paired warm-cache builds on 16-core, 64 GiB RAM Linux containers comparing v0.8.0 vs. v0.9.0 (both Format v3); median shown. Incumbent rows (`*`) come from an earlier 32-core host.
+
+| Reference Build (+GRCh38 + CHM13v2.0 = 6.22 Gb) | Build Wall (s) | Build RSS (MB) | Index (MB) |
+|---|---|---|---|
+| LITTORAL v0.9.0 — C. neoformans (18.9 Mb, no host) | 0.95 | 125.2 | — |
+| LITTORAL v0.8.0 — *C. neoformans* (18.9 Mb, no host) | 1.00 | 122.4 | — |
+| LITTORAL v0.9.0 — 30 gen. + AMR | 12.21 | 972.6 | 709.1 |
+| LITTORAL v0.9.0 — 305 gen. + AMR | 26.04 | 1858.0 | 1687.2 |
+| LITTORAL v0.9.0 — 1,005 gen. + AMR (9.87 Gb) | 87.42 | 1935.0 | 5506.5 |
+| LITTORAL v0.8.0 — 30 gen. + AMR | 12.51 | 976.1 | 709.1 |
+| LITTORAL v0.8.0 — 305 gen. + AMR | 26.42 | 1862.8 | 1687.2 |
+| LITTORAL v0.8.0 — 1,005 gen. + AMR (9.87 Gb) | 90.42 | 1945.8 | 5506.5 |
+| Kraken2* — 305 gen. (+host) | 1121.1 | 7353.5 | 6128.3 |
+| Kraken2* — 1,005 gen. (+host) | 2029.6 | 11842.8 | 11032.9 |
+| Sylph* — 1,005 gen. (no host) | 2.1 | 565.3 | 142.0 |
+| Metabuli* — 305 gen. (no host) | 106.6 | 68096.9 | 4113.9 |
