@@ -24,6 +24,8 @@ def _print_help() -> None:
         "  littoral classify ...   (alias for `profile --emit-reads`)\n"
         "  littoral rescue --unclassified <fq.gz> --db <targets.pxdb> --out <hits.tsv> "
         "[--device auto|cuda|cpu] [--model-dir <dir>]\n"
+        "  littoral diversity --input <file.pbx|species.tsv|out_dir> [--out <diversity.json>] [--tsv <alpha.tsv>]\n"
+        "  littoral compare --input <file.pbx|species.tsv|out_dir> [--other <file2.pbx|species2.tsv|out_dir2>] [--out <compare.json>] [--top-k N]\n"
         "  littoral build-native [--force] [--out <path>]\n"
         "Note: --query-side-decoys uses independent query-side complemented decoys; outputs are not\n"
         "      guaranteed byte-identical to stored-decoy indexes (mmap == stream remains byte-identical)."
@@ -47,6 +49,54 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             path = build_native(force=ns.force, output_path=ns.out)
             print(f"Built native engine: {path}")
+            return 0
+        except Exception as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 2
+    if sub == "diversity":
+        ap = argparse.ArgumentParser(prog="littoral diversity")
+        ap.add_argument("--input", required=True, help="Path or URL to .pbx file, species.tsv, or LITTORAL output directory")
+        ap.add_argument("--out", type=Path, default=None, help="Optional JSON output path")
+        ap.add_argument("--tsv", type=Path, default=None, help="Optional per-sample alpha diversity TSV output path")
+        ns = ap.parse_args(args[1:])
+        try:
+            from ._pbx import diversity as _diversity
+            res = _diversity(ns.input)
+            if ns.tsv is not None:
+                import csv
+                ns.tsv.parent.mkdir(parents=True, exist_ok=True)
+                cols = ["sample", "richness", "total_counts", "shannon", "simpson", "pielou_evenness", "top_taxon", "top_fraction"]
+                with ns.tsv.open("w", encoding="utf-8", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=cols, delimiter="	")
+                    w.writeheader()
+                    for row in res["alpha"]:
+                        w.writerow(row)
+            payload = json.dumps(res, indent=2)
+            if ns.out is not None:
+                ns.out.parent.mkdir(parents=True, exist_ok=True)
+                ns.out.write_text(payload + "\n", encoding="utf-8")
+            else:
+                print(payload)
+            return 0
+        except Exception as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 2
+    if sub == "compare":
+        ap = argparse.ArgumentParser(prog="littoral compare")
+        ap.add_argument("--input", required=True, help="Primary .pbx file/URL, species.tsv, or LITTORAL output directory")
+        ap.add_argument("--other", default=None, help="Optional second .pbx file/URL, species.tsv, or output directory")
+        ap.add_argument("--out", type=Path, default=None, help="Optional JSON output path")
+        ap.add_argument("--top-k", type=int, default=20)
+        ns = ap.parse_args(args[1:])
+        try:
+            from ._pbx import compare as _compare
+            res = _compare(ns.input, ns.other, top_k=ns.top_k)
+            payload = json.dumps(res, indent=2)
+            if ns.out is not None:
+                ns.out.parent.mkdir(parents=True, exist_ok=True)
+                ns.out.write_text(payload + "\n", encoding="utf-8")
+            else:
+                print(payload)
             return 0
         except Exception as exc:
             sys.stderr.write(f"error: {exc}\n")

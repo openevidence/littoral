@@ -20,6 +20,7 @@ constexpr uint64_t key_space = 1ULL << (64 - KEY54_SHIFT);
 constexpr uint32_t footprint = 7 * K_MER;
 constexpr uint64_t limit = key_space * W_SYN / footprint;
 constexpr uint32_t buckets = static_cast<uint32_t>((limit + 0xffffffffULL) >> 32);
+inline bool selected(uint64_t h) noexcept { return (h >> KEY54_SHIFT) < limit; }
 constexpr uint32_t id_mask = (1U << 20) - 1;
 constexpr uint32_t ext = S_MER;
 constexpr uint32_t valid = 1U << 31;
@@ -168,11 +169,10 @@ struct LinkedIndex {
         }
     }
 
-    void load_windows(std::vector<uint32_t>& counts) const {
-        check(head.bins == counts.size(), "wrong window vector length");
-        read_rel(data_offset + head.words * sizeof(uint64_t) + inventory.size() * sizeof(Marginal),
-                 counts.data(), counts.size() * sizeof(uint32_t));
-        check(digest(counts.data(), counts.size(), 0ULL) == head.bin_hash, "corrupt position inventory");
+    void read_windows(uint64_t first, std::vector<uint32_t>& counts) const {
+        check(first <= head.bins && counts.size() <= head.bins - first, "wrong window range");
+        read_rel(data_offset + head.words * sizeof(uint64_t) + inventory.size() * sizeof(Marginal)
+                 + first * sizeof(uint32_t), counts.data(), counts.size() * sizeof(uint32_t));
     }
 };
 } // namespace litd::linked

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <mutex>
 #include <numeric>
 #include <span>
 
@@ -33,63 +34,135 @@ struct Spool {
     uint64_t off = 0;
     ~Spool() { if (fd >= 0) ::close(fd); }
 };
-struct Run { uint64_t off, hash; };
-struct Page { std::vector<Word> buffered; std::vector<Run> runs; };
+// Each producer appends to a private unlinked file. A frame contains the
+// preceding frame's position and checksum for this partition, then whole
+// values. Its own checksum covers both fields and the payload, seeded by
+// the current absolute position. Only the final link stays resident, no
+// matter how many frames have been written. Prefix replay fills the output
+// from back to front, preserving all records in insertion order.
+struct Run { uint64_t off = 0, hash = 0; };
 
-struct Pages {
+template<class T>
+struct PartitionedRuns {
+    static_assert(std::is_trivially_copyable_v<T> && sizeof(Run) % sizeof(T) == 0);
+    static constexpr size_t head = sizeof(Run) / sizeof(T);
+    struct Page {
+        Run last{};
+        size_t count = 0;
+        std::vector<T> items;
+    };
     std::vector<Page> p;
     std::unique_ptr<Spool> spill;
     std::string error;
     size_t page_size = 0;
     uint64_t length = 0;
 
-    void init(size_t lanes, uint64_t bytes) {
-        p.resize(n_pages);
-        page_size = std::max<uint64_t>(1, bytes / (n_pages * lanes * sizeof(Word)));
+    void init_blocks(size_t count, uint64_t bytes) {
+        p.resize(count);
+        // A frame always has room for one link and at least one value.
+        page_size = std::max<uint64_t>(head + 1, bytes / sizeof(T)) - head;
     }
+
+    // Share one I/O tile among all partitions of a writer. Dividing it into
+    // powers of two avoids splitting a frame across page boundaries.
+    static size_t frame_bytes(size_t count) noexcept {
+        return std::bit_floor(index_io_tile / std::max<size_t>(1, count));
+    }
+
     bool flush(Page& pg) {
         if (!spill) {
             spill = std::make_unique<Spool>();
-            spill->fd = pdetail::open_unlinked_tmp("centers", error);
+            spill->fd = pdetail::open_unlinked_tmp("events", error);
             if (spill->fd < 0) return false;
         }
-        check(pg.buffered.size() == page_size, "unexpected partial page flush");
-        auto ptr = reinterpret_cast<const uint8_t*>(pg.buffered.data());
-        size_t n = pg.buffered.size() * sizeof(Word);
-        const uint64_t hash = fast_chunk_hash(ptr, n, spill->off);
-        const auto start = spill->off;
+        auto* ptr = reinterpret_cast<uint8_t*>(pg.items.data());
+        size_t n = pg.items.size() * sizeof(T);
+        std::memcpy(ptr, &pg.last, sizeof(Run));
+        const Run current{spill->off, fast_chunk_hash(ptr, n, spill->off)};
         while (n) {
             const auto r = ::write(spill->fd, ptr, n);
             if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) { error = "cannot write temporary marker data"; return false; }
-            ptr += r; n -= r; spill->off += r;
+            if (r <= 0) { error = "cannot write temporary evidence"; return false; }
+            ptr += r;
+            n -= r;
+            spill->off += r;
         }
-        pg.runs.push_back({start, hash});
-        pg.buffered.clear();
+        pg.last = current;
+        ++pg.count;
+        pg.items.resize(head);
         return true;
     }
-    void push_back(Word x) {
+
+    void push(size_t id, T x) {
         if (!error.empty()) return;
-        auto& pg = p[prefix(x) / page_buckets];
-        if (pg.buffered.capacity() == 0) pg.buffered.reserve(page_size);
-        if (pg.buffered.size() == page_size && !flush(pg)) return;
-        pg.buffered.push_back(x);
+        auto& pg = p[id];
+        if (pg.items.empty()) {
+            pg.items.reserve(head + page_size);
+            pg.items.resize(head);
+        }
+        if (pg.items.size() == head + page_size && !flush(pg)) return;
+        pg.items.push_back(x);
         ++length;
     }
-    void read_page(uint32_t i, std::vector<Word>& out, bool consume = true) {
-        auto& pg = p[i];
-        for (auto r : pg.runs) {
-            const auto start = out.size();
-            out.resize(start + page_size);
-            auto* addr = out.data() + start;
-            const auto bytes = page_size * sizeof(Word);
-            check(lit::pread_exact(spill->fd, addr, bytes, r.off, nullptr) &&
-                  fast_chunk_hash(reinterpret_cast<const uint8_t*>(addr), bytes, r.off) == r.hash,
-                  "unreadable or corrupt temporary marker data");
+
+    template<class Fn>
+    void frames(const Page& pg, std::vector<T>& scratch, Fn visit) const {
+        if (!pg.count) return;
+        Run r = pg.last;
+        scratch.resize(head + page_size);
+        const auto bytes = scratch.size() * sizeof(T);
+        auto* ptr = reinterpret_cast<uint8_t*>(scratch.data());
+        uint64_t upper = spill->off;
+        for (size_t i = pg.count; i; --i) {
+            check(r.off < upper && bytes <= upper - r.off &&
+                  lit::pread_exact(spill->fd, ptr, bytes, r.off) &&
+                  fast_chunk_hash(ptr, bytes, r.off) == r.hash,
+                  "unreadable or corrupt temporary evidence");
+            upper = r.off;
+            std::memcpy(&r, ptr, sizeof(Run));
+            visit(scratch.data() + head, i - 1);
         }
-        out.insert(out.end(), pg.buffered.begin(), pg.buffered.end());
+        check(r.off == 0 && r.hash == 0, "broken temporary evidence chain");
+    }
+
+    void read_page(size_t i, std::vector<T>& out, bool consume) {
+        auto& pg = p[i];
+        if (pg.items.empty()) return;
+        const auto at = out.size();
+        check(pg.count <= (out.max_size() - at) / page_size, "oversized temporary evidence");
+        out.resize(at + pg.count * page_size);
+        std::vector<T> scratch;
+        frames(pg, scratch, [&](const T* payload, size_t pos) {
+            std::copy_n(payload, page_size, out.data() + at + pos * page_size);
+        });
+        out.insert(out.end(), pg.items.begin() + head, pg.items.end());
         if (consume) pg = Page{};
     }
+
+    // For exact integer reductions only. The frame sequence here is newest
+    // first. No floating-point quantity is ever accumulated in this order.
+    template<class Fn>
+    void consume_commutative(size_t i, std::vector<T>& scratch, Fn fn) {
+        auto& pg = p[i];
+        frames(pg, scratch, [&](const T* payload, size_t) {
+            for (size_t j = 0; j < page_size; ++j) fn(payload[j]);
+        });
+        for (size_t j = head; j < pg.items.size(); ++j) fn(pg.items[j]);
+        pg = Page{};
+    }
+};
+
+inline uint64_t io_page_bytes() noexcept {
+    const long bytes = ::sysconf(_SC_PAGESIZE);
+    return bytes > 0 ? uint64_t(bytes) : 4096;
+}
+
+struct Pages : PartitionedRuns<Word> {
+    void init(size_t lanes, uint64_t bytes, bool stream) {
+        const auto block = bytes / (n_pages * lanes);
+        init_blocks(n_pages, stream ? std::min<uint64_t>(block, frame_bytes(n_pages)) : block);
+    }
+    void push_back(Word x) { push(prefix(x) / page_buckets, x); }
 };
 
 // Reference-blind, order-, mate- and orientation-invariant fragment tag.
@@ -158,7 +231,7 @@ struct alignas(64) Queries {
         for (size_t j = 0; j < v.size(); ++j) {
             const auto& c = v[j];
             const uint64_t k = c.hash >> KEY54_SHIFT;
-            if (k >= limit || (!mask.empty() && mask[j])) continue;
+            if (!selected(c.hash) || (!mask.empty() && mask[j])) continue;
             auto wing = context(seq, c.pos, c.is_rev);
             if (shared) wing.left |= flag;
             words.push_back({(k << color_bits) | tag, wing});
@@ -212,10 +285,26 @@ struct Tally {
 };
 
 constexpr uint32_t groups = 1024;
+struct Coverage {
+    uint64_t possible = 0, observed = 0, distinct = 0, color_pairs = 0;
+    void merge(const auto& x) noexcept {
+        observed += x.observed; distinct += x.distinct; color_pairs += x.color_pairs;
+    }
+};
 struct Row {
-    Tally exclusive, all;
+    Tally exclusive;
+    Coverage all;
+    uint64_t control_seen = 0, control_total = 0;
     uint64_t overlap = 0;
     std::array<uint64_t, groups / 64> occupied{};
+    void merge(const Row& r) noexcept {
+        all.merge(r.all);
+        exclusive.merge(r.exclusive);
+        control_seen += r.control_seen;
+        control_total += r.control_total;
+        overlap += r.overlap;
+        for (size_t i = 0; i < occupied.size(); ++i) occupied[i] |= r.occupied[i];
+    }
     uint32_t diversity() const noexcept {
         uint32_t n = 0;
         for (auto w : occupied) n += static_cast<uint32_t>(std::popcount(w));
@@ -248,9 +337,28 @@ struct Composition {
 struct Evidence {
     std::vector<uint64_t> overlap;
     std::vector<Composition> reference;
-    uint64_t query_centers = 0, matching = 0;
+    uint64_t query_centers = 0, matching = 0, window_spill_bytes = 0;
     std::vector<Observation> values;
     std::vector<AmrHostHit> amr_host_hits;
+};
+
+// A matched private center contributes one occupied position plus its
+// number of distinct colors (strictly positive); a shared singleton only
+// contributes to the all-center count. Nothing is stored for absent centers.
+struct WindowHit { uint32_t locus, dose; };
+struct WindowLog : PartitionedRuns<WindowHit> {
+    // A band of maximum-length genomes consumes at most one tile of
+    // uint32_t exposures; the same geometry is used at every panel size.
+    static constexpr uint32_t band_size = index_io_tile / sizeof(uint32_t) / MAX_GENOME_BINS;
+    static_assert(band_size > 0);
+    void init(uint32_t genomes) {
+        const size_t count = (genomes + band_size - 1) / band_size;
+        init_blocks(count, frame_bytes(count));
+    }
+    void observe(const Landmark& r, bool local, uint64_t distinct) {
+        check(!local || (distinct > 0 && distinct <= colors), "invalid position count");
+        push(r.genome() / band_size, {r.locus, local ? static_cast<uint32_t>(distinct) : 0U});
+    }
 };
 
 struct Windows {
@@ -258,6 +366,7 @@ struct Windows {
     std::vector<size_t> offset;
     std::vector<Bin> bins;
     std::vector<uint32_t> possible;
+    size_t base = 0;
     explicit Windows(const MappedIndex& idx) : offset(idx.hdr.n_genomes + 1) {
         check(idx.hdr.n_genomes <= id_mask + 1, "panel exceeds locus identifier width");
         for (uint32_t g = 0; g < idx.hdr.n_genomes; ++g) {
@@ -265,23 +374,24 @@ struct Windows {
             check(count > 0 && count <= MAX_GENOME_BINS, "bad window count");
             offset[g + 1] = offset[g] + count;
         }
-        bins.resize(offset.back());
-        possible.resize(offset.back());
     }
-    static void increment(uint32_t& x) {
-        const auto prev = std::atomic_ref<uint32_t>(x).fetch_add(1U, std::memory_order_relaxed);
-        check(prev < UINT32_MAX, "too many markers in one window");
+    void start(const LinkedIndex& refs, uint32_t lo, uint32_t hi, ChunkDigest& hash) {
+        base = offset[lo];
+        bins.assign(offset[hi] - base, Bin{});
+        possible.resize(bins.size());
+        refs.read_windows(base, possible);
+        hash.append(reinterpret_cast<const uint8_t*>(possible.data()), possible.size() * sizeof(uint32_t));
     }
-    void observe(const Landmark& p, bool local, uint64_t n) {
-        auto k = offset[p.genome()] + p.bin();
-        increment(bins[k].all);
-        if (local) {
-            auto& bin = bins[k];
-            increment(bin.seen);
-            std::atomic_ref<uint64_t>(bin.dose).fetch_add(n, std::memory_order_relaxed);
-        }
+    void add(WindowHit hit) {
+        const uint32_t g = hit.locus & id_mask;
+        const size_t k = offset[g] + (hit.locus >> 20) - base;
+        check(k < bins.size(), "invalid position band");
+        auto& x = bins[k];
+        check(x.all < UINT32_MAX, "too many markers in one window");
+        ++x.all;
+        if (hit.dose) { ++x.seen; x.dose += hit.dose; }
     }
-    Observation collapse(uint32_t g, const Row& r, const Row& dec) const {
+    Observation collapse(uint32_t g, const Row& r, uint64_t controls) const {
         const auto& p = r.exclusive;
         const auto& a = r.all;
         constexpr double unit = double(1U << 24);
@@ -291,9 +401,9 @@ struct Windows {
         x.loc_eq = p.site_matches / unit; x.loc_ne = p.site_stops / unit;
         x.peer_eq = p.other_matches; x.peer_ne = p.other_stops;
         x.an = a.possible; x.ad = a.observed; x.am = a.distinct; x.apairs = a.color_pairs;
-        x.negn = dec.exclusive.possible; x.negd = dec.exclusive.observed; x.neg = dec.exclusive.total;
+        x.negn = controls; x.negd = r.control_seen; x.neg = r.control_total;
         x.div = r.diversity();
-        const auto begin = offset[g], end = offset[g + 1];
+        const auto begin = offset[g] - base, end = offset[g + 1] - base;
         if (!p.observed) return x;
         uint64_t n = 0, d = 0, m = 0, any = 0, first = 0, prev = 0;
         double dp = 0, dn = 0, mp = 0, mn = 0;
@@ -374,10 +484,109 @@ inline Tally witness(const Landmark& r, const Word* q, const Word* last, Row* re
     return t;
 }
 
+// A query partition and a reference read need not have the same size.
+// Coalesce full adjacent buckets up to the sequential I/O tile, or one
+// bucket when that is larger. This also bounds the strain replay buffer.
+struct ReferenceTable {
+    const LinkedIndex& refs;
+    void* mapping = MAP_FAILED;
+    size_t len = 0, delta = 0;
+
+    ReferenceTable(const LinkedIndex& r, bool streaming) : refs(r) {
+        if (streaming) return;
+        const auto ps = io_page_bytes();
+        const uint64_t off = refs.base_off / ps * ps;
+        delta = static_cast<size_t>(refs.base_off - off);
+        len = static_cast<size_t>(refs.section_bytes + delta);
+        mapping = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, refs.fd, static_cast<off_t>(off));
+        check(mapping != MAP_FAILED, "could not map landmarks");
+        (void)::madvise(mapping, len, MADV_SEQUENTIAL);
+    }
+    ReferenceTable(const ReferenceTable&) = delete;
+    ReferenceTable& operator=(const ReferenceTable&) = delete;
+    ~ReferenceTable() { if (mapping != MAP_FAILED) ::munmap(mapping, len); }
+
+    struct Cursor {
+        const ReferenceTable& table;
+        std::vector<uint64_t>& chunk;
+        uint32_t stop;
+        uint32_t end = 0;
+        uint64_t first = 0;
+
+        const uint64_t* operator()(uint32_t i) {
+            const auto& r = table.refs;
+            const auto k = r.dir[i].first;
+            if (table.mapping != MAP_FAILED) {
+                const auto* p = static_cast<const uint8_t*>(table.mapping) + table.delta + data_offset;
+                return reinterpret_cast<const uint64_t*>(p) + k;
+            }
+            if (i >= end) {
+                first = k;
+                uint64_t n = r.dir[i].words();
+                end = i + 1;
+                while (end < stop && n + r.dir[end].words() <= index_io_tile / sizeof(uint64_t)) {
+                    n += r.dir[end++].words();
+                }
+                chunk.resize(std::max<uint64_t>(1, n));
+                r.read_rel(data_offset + first * sizeof(uint64_t), chunk.data(), n * sizeof(uint64_t));
+            }
+            return chunk.data() + (k - first);
+        }
+    };
+};
+
+// A lane only needs a private delta while it owns that delta's entry.
+// Every update here is an unsigned addition or bitwise OR. Eviction merges
+// those exact operations into a single table, never exposing intermediate
+// rows to consumers. Floating-point work begins after all tiles have drained.
+// Thus each worker holds at most one I/O tile per reduction, not a full
+// panel-size array, even if every owner receives observations.
+template<class T>
+class ReductionTile {
+    struct Entry {
+        T delta{};
+        uint32_t owner = UINT32_MAX;
+    };
+    static constexpr size_t capacity = std::bit_floor(index_io_tile / sizeof(Entry));
+    static_assert(capacity > 0);
+    T* totals_ = nullptr;
+    std::mutex* locks_ = nullptr;
+    std::vector<Entry> slots_;
+
+    void publish(Entry& e) {
+        if (e.owner == UINT32_MAX) return;
+        std::lock_guard<std::mutex> lock(locks_[e.owner]);
+        totals_[e.owner].merge(e.delta);
+    }
+public:
+    void bind(std::vector<T>& totals, std::vector<std::mutex>& locks) {
+        check(totals.size() == locks.size(), "wrong owner table size");
+        totals_ = totals.data();
+        locks_ = locks.data();
+        slots_.resize(std::min(totals.size(), capacity));
+    }
+    // All owners have already been checked against the panel's inventory.
+    // The returned reference is valid until the next lookup on this tile.
+    T& operator[](uint32_t owner) {
+        auto& e = slots_[owner & (capacity - 1)];
+        if (e.owner != owner) {
+            publish(e);
+            e.delta = T{};
+            e.owner = owner;
+        }
+        return e.delta;
+    }
+    void finish() {
+        for (auto& e : slots_) publish(e);
+        std::vector<Entry>().swap(slots_);
+    }
+};
+
 struct alignas(64) Partial {
+    WindowLog windows;
     Sorted block;
-    std::vector<Row> sums;
-    std::vector<Composition> reference;
+    ReductionTile<Row> sums;
+    ReductionTile<Composition> reference;
     std::vector<uint64_t> chunk;
     std::vector<uint8_t> matched;
     std::vector<AmrHostHit> amr_hits;
@@ -387,7 +596,7 @@ struct alignas(64) Partial {
 inline void intersect(const MappedIndex& front, const uint64_t* data, const Directory& d,
                       Word* first, Word* last,
                       const AmrHostProbe* ap_first, const AmrHostProbe* ap_last,
-                      Partial& out, Windows& windows) {
+                      Partial& out) {
     for (uint32_t i = 0; i < d.detail; ++i) {
         Landmark position;
         std::memcpy(&position, data + 2 * i, sizeof(position));
@@ -436,21 +645,21 @@ inline void intersect(const MappedIndex& front, const uint64_t* data, const Dire
         sweep.template operator()<Landmark>(d.detail, [&](const Landmark& r, Word* q, Word* end) {
             check_location(r);
             check(!r.decoy() && r.singleton(), "unexpected private marker flags");
-            auto& row = out.sums[2 * r.genome()];
+            auto& row = out.sums[r.genome()];
             const auto t = witness(r, q, end, &row);
             row.exclusive.merge(t);
             row.all.merge(t);
-            windows.observe(r, true, t.distinct);
+            out.windows.observe(r, true, t.distinct);
         });
         const auto owners = [&](uint64_t n, bool single) {
             sweep.template operator()<Short>(n, [&](const Short& a, Word* q, Word* end) {
                 const Landmark r{a.suffix, a.locus, 0, 0};
                 check_location(r);
-                auto& t = out.sums[2 * r.genome()].all;
+                auto& t = out.sums[r.genome()].all;
                 uint64_t m = 1;
                 for (auto* p = q + 1; p != end; ++p) m += (p->color() != (p - 1)->color()) ? 1ULL : 0ULL;
                 ++t.observed; t.distinct += m; t.color_pairs += m * (m - 1);
-                if (single) windows.observe(r, false, m);
+                if (single) out.windows.observe(r, false, m);
             });
         };
         owners(d.shared, true);
@@ -460,9 +669,9 @@ inline void intersect(const MappedIndex& front, const uint64_t* data, const Dire
             const uint32_t g = a.locus & ~unique_flag;
             check(g < front.hdr.n_genomes, "invalid control owner");
             if (a.locus & unique_flag) {
-                auto& t = out.sums[2 * g + 1].exclusive;
-                ++t.observed;
-                t.total += static_cast<uint64_t>(end - q);
+                auto& row = out.sums[g];
+                ++row.control_seen;
+                row.control_total += static_cast<uint64_t>(end - q);
             }
         });
     }
@@ -547,29 +756,16 @@ inline Evidence collect(const MappedIndex& front, const LinkedIndex& refs,
     out.reference.resize(ng);
     out.overlap.resize(ng);
     Windows windows(front);
-    refs.load_windows(windows.possible);
+    check(windows.offset.back() == refs.head.bins, "wrong window vector length");
+    std::vector<Row> sums(ng);
+    std::vector<std::mutex> locks(ng);
     std::vector<Partial> partials(lanes);
     for (auto& worker : partials) {
-        worker.sums.resize(ng * 2);
-        worker.reference.resize(ng);
+        worker.sums.bind(sums, locks);
+        worker.windows.init(ng);
+        worker.reference.bind(out.reference, locks);
     }
-    struct Map {
-        void* data = MAP_FAILED;
-        size_t len = 0;
-        size_t delta = 0;
-        ~Map() { if (data != MAP_FAILED) ::munmap(data, len); }
-    } table;
-    if (!streaming) {
-        const long ps_l = ::sysconf(_SC_PAGESIZE);
-        const uint64_t ps = (ps_l > 0) ? static_cast<uint64_t>(ps_l) : 4096ULL;
-        const uint64_t map_off = (refs.base_off / ps) * ps;
-        table.delta = static_cast<size_t>(refs.base_off - map_off);
-        table.len = static_cast<size_t>(refs.section_bytes + table.delta);
-        table.data = ::mmap(nullptr, table.len, PROT_READ, MAP_PRIVATE, refs.fd, static_cast<off_t>(map_off));
-        check(table.data != MAP_FAILED, "could not map landmarks");
-        (void)::madvise(table.data, table.len, MADV_SEQUENTIAL);
-    }
-
+    ReferenceTable table(refs, streaming);
     constexpr uint32_t batch = page_buckets;
     std::exception_ptr error;
     #ifdef _OPENMP
@@ -585,21 +781,10 @@ inline Evidence collect(const MappedIndex& front, const LinkedIndex& refs,
             auto& query = worker.block;
             query.load(input, b, !keep_pages);
             const uint32_t stop = std::min<uint32_t>(buckets, b + batch);
-            const uint64_t k = refs.dir[b].first;
-            const uint64_t n = refs.dir[stop - 1].first + refs.dir[stop - 1].words() - k;
-            const uint64_t rel_off = data_offset + k * sizeof(uint64_t);
-            const uint64_t* first = nullptr;
-            if (streaming) {
-                worker.chunk.resize(std::max<uint64_t>(1, n));
-                refs.read_rel(rel_off, worker.chunk.data(), n * sizeof(uint64_t));
-                first = worker.chunk.data();
-            } else {
-                first = reinterpret_cast<const uint64_t*>(
-                    static_cast<const uint8_t*>(table.data) + table.delta + rel_off);
-            }
+            ReferenceTable::Cursor bucket{table, worker.chunk, stop};
             for (uint32_t i = b; i < stop; ++i) {
                 const auto& d = refs.dir[i];
-                auto* a = first + (d.first - k);
+                auto* a = bucket(i);
                 check(digest(a, d.words(), i) == d.hash, "corrupt landmark payload");
                 Word dummy{};
                 auto* q = query.keys.empty() ? &dummy : query.keys.data();
@@ -616,7 +801,7 @@ inline Evidence collect(const MappedIndex& front, const LinkedIndex& refs,
                     }
                 }
                 intersect(front, a, d, q + query.bounds[i - b], q + query.bounds[i - b + 1],
-                          ap_lo, ap_hi, worker, windows);
+                          ap_lo, ap_hi, worker);
             }
         } catch (...) {
             #ifdef _OPENMP
@@ -632,6 +817,8 @@ inline Evidence collect(const MappedIndex& front, const LinkedIndex& refs,
     if (!keep_pages) input.clear();
     for (auto& part : partials) {
         std::vector<uint64_t>().swap(part.chunk);
+        part.sums.finish();
+        part.reference.finish();
         out.matching += part.matching;
         if (!part.amr_hits.empty()) {
             out.amr_host_hits.insert(out.amr_host_hits.end(), part.amr_hits.begin(), part.amr_hits.end());
@@ -643,42 +830,50 @@ inline Evidence collect(const MappedIndex& front, const LinkedIndex& refs,
         out.amr_host_hits.erase(std::unique(out.amr_host_hits.begin(), out.amr_host_hits.end()), out.amr_host_hits.end());
     }
 
-    auto collapse = [&](size_t entity) {
-        Row r;
-        for (const auto& part : partials) {
-            const auto& a = part.sums[entity];
-            r.all.merge(a.all);
-            r.exclusive.merge(a.exclusive);
-            r.overlap += a.overlap;
-            for (uint32_t j = 0; j < groups / 64; ++j) r.occupied[j] |= a.occupied[j];
-        }
-        return r;
-    };
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic) num_threads(lanes)
-    #endif
-    for (uint32_t g = 0; g < ng; ++g) {
-        try {
-            auto target = collapse(2 * g), control = collapse(2 * g + 1);
-            target.all.possible = front.genomes[g].n_indexed_keys;
-            control.all.possible = front.genomes[g].n_decoy_keys;
-            target.exclusive.possible = refs.inventory[g].target;
-            control.exclusive.possible = refs.inventory[g].control;
-            check(target.all.observed <= target.all.possible &&
-                  target.exclusive.observed <= target.exclusive.possible &&
-                  control.exclusive.observed <= control.exclusive.possible,
-                  "observation counts exceed reference inventory");
-            out.values[g] = windows.collapse(g, target, control);
-            out.overlap[g] = target.overlap;
-            for (const auto& p : partials) out.reference[g].merge(p.reference[g]);
-        } catch (...) {
-            #ifdef _OPENMP
-            #pragma omp critical(landmark_error)
-            #endif
-            { if (!error) error = std::current_exception(); }
-        }
+    // Replay every position event exactly once. Unobserved intervals still
+    // enter the same cumulative sums in genome and bin order as in the file.
+    std::vector<WindowHit> scratch;
+    ChunkDigest bin_digest(0);
+    uint64_t expected_hits = 0, seen_hits = 0;
+    for (const auto& part : partials) {
+        if (!part.windows.error.empty()) throw std::runtime_error(part.windows.error);
+        expected_hits += part.windows.length;
+        if (part.windows.spill) out.window_spill_bytes += part.windows.spill->off;
     }
-    if (error) std::rethrow_exception(error);
+    for (uint32_t lo = 0; lo < ng; lo += WindowLog::band_size) {
+        const uint32_t hi = std::min(ng, lo + WindowLog::band_size);
+        windows.start(refs, lo, hi, bin_digest);
+        for (auto& part : partials) {
+            part.windows.consume_commutative(lo / WindowLog::band_size, scratch, [&](WindowHit hit) {
+                windows.add(hit);
+                ++seen_hits;
+            });
+        }
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(lanes)
+        #endif
+        for (uint32_t g = lo; g < hi; ++g) {
+            try {
+                auto& target = sums[g];
+                target.all.possible = front.genomes[g].n_indexed_keys;
+                target.exclusive.possible = refs.inventory[g].target;
+                check(target.all.observed <= target.all.possible &&
+                      target.exclusive.observed <= target.exclusive.possible &&
+                      target.control_seen <= refs.inventory[g].control,
+                      "observation counts exceed reference inventory");
+                out.values[g] = windows.collapse(g, target, refs.inventory[g].control);
+                out.overlap[g] = target.overlap;
+            } catch (...) {
+                #ifdef _OPENMP
+                #pragma omp critical(landmark_error)
+                #endif
+                { if (!error) error = std::current_exception(); }
+            }
+        }
+        if (error) std::rethrow_exception(error);
+    }
+    check(seen_hits == expected_hits, "incomplete position evidence");
+    check(bin_digest.finish() == refs.head.bin_hash, "corrupt position inventory");
     check(out.matching <= out.query_centers, "query center counted more than once");
     return out;
 }
@@ -711,23 +906,7 @@ inline std::vector<MultiStrainPage> collect_multistrain(
         std::vector<std::pair<uint32_t, uint32_t>> wing_scratch;
     };
     std::vector<MsWorker> workers(lanes);
-    struct Map {
-        void* data = MAP_FAILED;
-        size_t len = 0;
-        size_t delta = 0;
-        ~Map() { if (data != MAP_FAILED) ::munmap(data, len); }
-    } table;
-    if (!streaming) {
-        const long ps_l = ::sysconf(_SC_PAGESIZE);
-        const uint64_t ps = (ps_l > 0) ? static_cast<uint64_t>(ps_l) : 4096ULL;
-        const uint64_t map_off = (refs.base_off / ps) * ps;
-        table.delta = static_cast<size_t>(refs.base_off - map_off);
-        table.len = static_cast<size_t>(refs.section_bytes + table.delta);
-        table.data = ::mmap(nullptr, table.len, PROT_READ, MAP_PRIVATE, refs.fd, static_cast<off_t>(map_off));
-        check(table.data != MAP_FAILED, "could not map landmarks for strain deconvolution");
-        (void)::madvise(table.data, table.len, MADV_SEQUENTIAL);
-    }
-
+    ReferenceTable table(refs, streaming);
     constexpr uint32_t batch = page_buckets;
     std::exception_ptr error;
     #ifdef _OPENMP
@@ -743,23 +922,12 @@ inline std::vector<MultiStrainPage> collect_multistrain(
             auto& query = w.block;
             query.load(input, b, consume_pages);
             const uint32_t stop = std::min<uint32_t>(buckets, b + batch);
-            const uint64_t k = refs.dir[b].first;
-            const uint64_t n = refs.dir[stop - 1].first + refs.dir[stop - 1].words() - k;
-            const uint64_t rel_off = data_offset + k * sizeof(uint64_t);
-            const uint64_t* first = nullptr;
-            if (streaming) {
-                w.chunk.resize(std::max<uint64_t>(1, n));
-                refs.read_rel(rel_off, w.chunk.data(), n * sizeof(uint64_t));
-                first = w.chunk.data();
-            } else {
-                first = reinterpret_cast<const uint64_t*>(
-                    static_cast<const uint8_t*>(table.data) + table.delta + rel_off);
-            }
+            ReferenceTable::Cursor bucket{table, w.chunk, stop};
             auto& msp = ms_pages[b / batch];
             for (uint32_t i = b; i < stop; ++i) {
                 const auto& d = refs.dir[i];
                 if (d.detail == 0U) continue;
-                const uint64_t* a = first + (d.first - k);
+                const uint64_t* a = bucket(i);
                 Word dummy{};
                 Word* q_beg = query.keys.empty() ? &dummy : (query.keys.data() + query.bounds[i - b]);
                 Word* q_end = query.keys.empty() ? &dummy : (query.keys.data() + query.bounds[i - b + 1]);

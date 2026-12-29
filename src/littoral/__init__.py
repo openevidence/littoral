@@ -9,7 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional, Union
 from ._backend import build_native, get_binary
 from ._rescue import rescue_unclassified
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 __all__ = [
     "__version__",
     "build_native",
@@ -18,6 +18,12 @@ __all__ = [
     "profile",
     "classify",
     "rescue_unclassified",
+    "PbxError",
+    "PbxReader",
+    "is_pbx_source",
+    "load_pbx",
+    "diversity",
+    "compare",
 ]
 
 
@@ -118,3 +124,73 @@ def classify(
         emit_unclassified=emit_unclassified, emit_reads=True,
         alpha=alpha, alpha_rank=alpha_rank, min_raw_uniformity=min_raw_uniformity,
     )
+
+
+def is_pbx_source(obj: Any) -> bool:
+    """Return True when `obj` is a `.pbx` file path, `.pbx` HTTP(S) URL, or has PBX1 magic."""
+    from ._pbx import is_pbx_source as _is_pbx
+    return _is_pbx(obj)
+
+
+def load_pbx(
+    source: Union[str, Path, Any],
+    *,
+    load_counts: bool = True,
+    force_gene_fallback: bool = False,
+    cell_mask: Any = None,
+    round_counts: bool = False,
+) -> Dict[str, Any]:
+    """Load a PBX v1 (`.pbx`) sample-by-taxon abundance file or HTTP(S) Range URL."""
+    from ._pbx import load_pbx as _load_pbx
+    return _load_pbx(
+        source,
+        load_counts=load_counts,
+        force_gene_fallback=force_gene_fallback,
+        cell_mask=cell_mask,
+        round_counts=round_counts,
+    )
+
+
+def diversity(
+    source: Any,
+    *,
+    max_beta_samples: int = 256,
+    force_gene_fallback: bool = False,
+    cell_mask: Any = None,
+) -> Dict[str, Any]:
+    """Compute alpha and pairwise Bray-Curtis beta diversity from a `.pbx` file/URL or `species.tsv`/directory."""
+    from ._pbx import diversity as _diversity
+    return _diversity(
+        source,
+        max_beta_samples=max_beta_samples,
+        force_gene_fallback=force_gene_fallback,
+        cell_mask=cell_mask,
+    )
+
+
+def compare(
+    source_a: Any,
+    source_b: Any = None,
+    *,
+    top_k: int = 20,
+    force_gene_fallback: bool = False,
+    cell_mask_a: Any = None,
+    cell_mask_b: Any = None,
+) -> Dict[str, Any]:
+    """Compare metagenomic profiles within a `.pbx`/TSV cohort or across two `.pbx`/TSV sources."""
+    from ._pbx import compare as _compare
+    return _compare(
+        source_a,
+        source_b,
+        top_k=top_k,
+        force_gene_fallback=force_gene_fallback,
+        cell_mask_a=cell_mask_a,
+        cell_mask_b=cell_mask_b,
+    )
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("PbxError", "PbxReader"):
+        from . import _pbx
+        return getattr(_pbx, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
