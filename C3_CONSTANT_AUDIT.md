@@ -1,6 +1,6 @@
-# LITTORAL v1.1.0 Constant-Sensitivity Audit (`src/littoral/_native/`)
+# LITTORAL v1.2.0 Constant-Sensitivity Audit (`src/littoral/_native/`)
 
-This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `18` native source files (`13,508` total lines: `17` C++20 `.hpp/.cpp` files = `13,465` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (including the lossless Format v4 streaming, parallel DEFLATE, AVX-512 open-syncmer, and paged external-map headers added in `v1.1.0`).
+This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `21` native source files (`15,497` total lines: `20` C++20 `.hpp/.cpp` files = `15,454` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (through `v1.2.0`).
 
 Every non-infrastructure constant is classified via AST inspection and live `0.5x / 2.0x` empirical perturbation sweeps on real 16-vCPU cloud metagenomic benchmarks (`DB_8522 + CHM13`, `DB_2506 + 8,342 NCBI AMR`, `Open-AMR`, `9` vetted Zymo/D6331 mocks, `cami2_marine_sr_s0`, `ctrl:hg001_100k`, `ctrl:rand_2m`):
 
@@ -8,6 +8,8 @@ Every non-infrastructure constant is classified via AST inspection and live `0.5
 - **`INFRA/TILE`:** Memory/buffer/shard/chunk/tile sizing, SIMD register width, or binary format layout that does not alter statistical calls.
 - **`HARMLESS_FLAT`:** Empirically flat (`0` call diffs on real communities and `0` null FPs) across `0.5x` and `2.0x` perturbation, or an external curated reference boundary (`NCBI AMRFinderPlus`).
 - **`OPEN_CLIFF`:** Sensitive heuristic/algorithmic threshold tracked openly until replaced by a genuinely data-driven derivation.
+
+`v1.2.0` adds no constant that can alter a call: `landmark_model.hpp`, `landmark_tail.hpp`, `stats.hpp` and `resist.hpp` are byte-identical to `v1.1.0`, and the three result tables are byte-identical on every open and null dataset. Its new literals are listed in section 5.
 
 ## Summary Scoreboard (`v0.14.1` -> `v1.1.0`)
 
@@ -47,3 +49,14 @@ Every non-infrastructure constant is classified via AST inspection and live `0.5
 - `integer_pages.hpp`: Immutable paged external output map (`rows_` capped at `512` pairs/page, residue bitfilter + `fast_chunk_hash`) — `INFRA/SPILL`.
 - `rolling.hpp`: Runtime-dispatched AVX-512 + BMI2 open-syncmer & low-complexity scanner (exact scalar oracle twin) — `DERIVED/SIMD`.
 - `landmark_query.hpp` & `types.hpp`: `CountCertificate`, half-resident `BloomTail`/`BloomView`, `PartitionedRuns`, 64-genome banded `WindowLog`, `1 MiB` associative `ReductionTile`, fixed `1 MiB` `fast_body_checksum_fd` chunk — `INFRA/MEMORY`.
+
+## 5. Workflow and High-Core Code Added in `v1.2.0` (`INFRA/TILE`, `DERIVED/FORMAT`)
+
+The native engine is now `15,454` lines of C++20 in `20` files. None of these values affects a result; each changes only speed, memory or the bytes of a file format.
+
+- `parallel_gzip.hpp`: `256 KiB` intervals, `512 KiB` lookahead (doubled once for a block that outruns it) and `8 Mi` output symbols per interval (`INFRA/IO`; anything that does not fit goes to the ordinary reader). `ReadPass`: at most `threads / (2 x files)` intervals in flight, or half as many and at most eight when streaming, never fewer than three; at most 32 joining threads when streaming one sample (`INFRA/SCHED`).
+- `landmark_query.hpp`: byte budgets of private accumulators and shared pages (`INFRA/MEMORY`; totals are integer sums, equal for any budget).
+- `read_output.hpp`: `256 KiB` compression blocks at DEFLATE level 1 (`INFRA/IO`).
+- `panel_input.hpp`: synthetic taxids in `[2^52, 2^53)`, the largest range exact in a double (`DERIVED/FORMAT`).
+- `taxonomy_report.hpp`: Kraken, MetaPhlAn and CAMI column formats (`DERIVED/FORMAT`).
+- `_pbx.py`: expansion limits `1032` (RFC 1951) and `32768` (RFC 8878) (`DERIVED/FORMAT`).

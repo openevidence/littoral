@@ -49,6 +49,11 @@ inline int lit_deflate_init2(LitZStream* s, int lvl, int wb) noexcept {
 }
 inline int lit_deflate(LitZStream* s, int fl) noexcept { return zng_deflate(s, fl); }
 inline int lit_deflate_end(LitZStream* s) noexcept { return zng_deflateEnd(s); }
+inline uint32_t lit_crc32(uint32_t h, const uint8_t* p, size_t n) noexcept { return zng_crc32_z(h, p, n); }
+// CRC-32 of the concatenation of two byte strings, the second of length n.
+inline uint32_t lit_crc32_join(uint32_t a, uint32_t b, uint64_t n) noexcept {
+    return zng_crc32_combine(a, b, static_cast<int64_t>(n));
+}
 #else
 using LitZStream = z_stream;
 using LitUInt = uInt;
@@ -63,6 +68,13 @@ inline int lit_deflate_init2(LitZStream* s, int lvl, int wb) noexcept {
 }
 inline int lit_deflate(LitZStream* s, int fl) noexcept { return deflate(s, fl); }
 inline int lit_deflate_end(LitZStream* s) noexcept { return deflateEnd(s); }
+inline uint32_t lit_crc32(uint32_t h, const uint8_t* p, size_t n) noexcept {
+    return static_cast<uint32_t>(::crc32_z(h, p, n));
+}
+// CRC-32 of the concatenation of two byte strings, the second of length n.
+inline uint32_t lit_crc32_join(uint32_t a, uint32_t b, uint64_t n) noexcept {
+    return static_cast<uint32_t>(::crc32_combine(a, b, static_cast<z_off_t>(n)));
+}
 #endif
 } // namespace lit
 
@@ -989,8 +1001,15 @@ public:
         close();
         is_gz_ = false;
         member_done_ = false;
-        fp_ = std::fopen(path.c_str(), "rb");
-        if (!fp_) { err = "cannot open file: " + path; return false; }
+        if (path == "-") {
+            // A private descriptor: closing this reader leaves the process's stdin alone.
+            const int in = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 0);
+            fp_ = (in >= 0) ? ::fdopen(in, "rb") : nullptr;
+            if (!fp_ && in >= 0) ::close(in);
+        } else {
+            fp_ = std::fopen(path.c_str(), "rb");
+        }
+        if (!fp_) { err = (path == "-") ? std::string("cannot read standard input") : ("cannot open file: " + path); return false; }
         #if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
         (void)::posix_fadvise(::fileno(fp_), 0, 0, POSIX_FADV_SEQUENTIAL);
         #endif
@@ -1343,89 +1362,6 @@ private:
     bool defer_cp_digest_ = false;
 };
 
-
-// Strict buffered gzip writer backed by deflate/zng_deflate (works identically with zlib and zlib-ng).
-class StrictGzWriter {
-public:
-    StrictGzWriter() = default;
-    ~StrictGzWriter() { abort_close(); }
-    StrictGzWriter(const StrictGzWriter&) = delete;
-    StrictGzWriter& operator=(const StrictGzWriter&) = delete;
-
-    bool open(const std::string& path, int level = 1) {
-        abort_close();
-        fp_ = std::fopen(path.c_str(), "wb");
-        if (!fp_) return false;
-        std::memset(&ds_, 0, sizeof(ds_));
-        if (lit_deflate_init2(&ds_, level, 16 + MAX_WBITS) != Z_OK) {
-            std::fclose(fp_);
-            fp_ = nullptr;
-            return false;
-        }
-        init_ = true;
-        out_buf_.resize(1 << 18);
-        return true;
-    }
-
-    bool write(const char* data, size_t len) {
-        if (!init_ || !fp_) return false;
-        ds_.next_in = reinterpret_cast<LitByte*>(const_cast<char*>(data));
-        size_t rem = len;
-        while (rem > 0) {
-            LitUInt chunk = static_cast<LitUInt>(std::min<size_t>(rem, 1U << 24));
-            ds_.avail_in = chunk;
-            rem -= chunk;
-            while (ds_.avail_in > 0) {
-                ds_.next_out = out_buf_.data();
-                ds_.avail_out = static_cast<LitUInt>(out_buf_.size());
-                int ret = lit_deflate(&ds_, Z_NO_FLUSH);
-                if (ret == Z_STREAM_ERROR) return false;
-                size_t have = out_buf_.size() - ds_.avail_out;
-                if (have > 0 && std::fwrite(out_buf_.data(), 1, have, fp_) != have) return false;
-            }
-        }
-        return true;
-    }
-
-    bool close() {
-        if (!init_ && !fp_) return true;
-        bool ok = true;
-        if (init_) {
-            ds_.next_in = nullptr;
-            ds_.avail_in = 0;
-            while (true) {
-                ds_.next_out = out_buf_.data();
-                ds_.avail_out = static_cast<LitUInt>(out_buf_.size());
-                int ret = lit_deflate(&ds_, Z_FINISH);
-                if (ret == Z_STREAM_ERROR) { ok = false; break; }
-                size_t have = out_buf_.size() - ds_.avail_out;
-                if (have > 0 && std::fwrite(out_buf_.data(), 1, have, fp_) != have) { ok = false; break; }
-                if (ret == Z_STREAM_END) break;
-            }
-            if (lit_deflate_end(&ds_) != Z_OK) ok = false;
-            init_ = false;
-        }
-        if (fp_) {
-            if (ok && (std::fflush(fp_) != 0 || ::fsync(fileno(fp_)) != 0)) ok = false;
-            if (std::fclose(fp_) != 0) ok = false;
-            fp_ = nullptr;
-        }
-        return ok;
-    }
-
-    void abort_close() noexcept {
-        if (init_) { lit_deflate_end(&ds_); init_ = false; }
-        if (fp_) { std::fclose(fp_); fp_ = nullptr; }
-    }
-
-    bool is_open() const noexcept { return init_ && fp_ != nullptr; }
-
-private:
-    FILE* fp_ = nullptr;
-    bool init_ = false;
-    LitZStream ds_{};
-    std::vector<LitByte> out_buf_;
-};
 
 struct SeqRecord {
     std::string name;

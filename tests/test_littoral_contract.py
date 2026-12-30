@@ -101,7 +101,7 @@ def mini_index(tmp_path_factory: pytest.TempPathFactory):
 
 
 def test_version_and_cli_help():
-    assert littoral.__version__ == "1.1.0"
+    assert littoral.__version__ == "1.2.0"
     p = subprocess.run([sys.executable, "-m", "littoral.cli", "--version"], capture_output=True, text=True)
     assert p.returncode == 0
     assert littoral.__version__ in p.stdout
@@ -465,7 +465,7 @@ def test_linux_binary_is_pie():
 
 
 def test_concatenated_gzip_and_unclassified_gz_roundtrip(mini_index, tmp_path: Path):
-    """Verify multi-member concatenated gzip input and StrictGzWriter unclassified.fastq.gz output."""
+    """Verify multi-member concatenated gzip input and unclassified.fastq.gz output."""
     idx = mini_index["idx"]
     m1 = gzip.compress(f"@a\n{mini_index['g1'][1000:1150]}\n+\n{'I'*150}\n".encode())
     u_seq = make_random_genome(160, seed=9911)

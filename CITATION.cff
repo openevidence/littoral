@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use LITTORAL in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "LITTORAL: Low-RAM, Zero-Tuning Clinical Metagenomics and Pathogen Detection"
 type: software
-version: "1.1.0"
+version: "1.2.0"
 date-released: "2026-12-29"
 license: Apache-2.0
 repository-code: "https://github.com/openevidence/littoral"

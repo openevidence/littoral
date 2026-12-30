@@ -77,7 +77,7 @@ struct ExtractedGenome {
 
 inline void extract_genome_landmarks(ExtractedGenome& out, uint32_t g,
                                      const detail::ManifestRow& row,
-                                     const GenomeDisk& meta,
+                                     GenomeDisk& meta,
                                      const BloomView& host) {
     lit::SeqReader sr;
     std::string err;
@@ -94,6 +94,7 @@ inline void extract_genome_landmarks(ExtractedGenome& out, uint32_t g,
     if (!sr.ok()) throw std::runtime_error(err);
     check(letters > 0ULL, "empty genome sequence during Format v4 build");
     out.actual_bp = letters;
+    if (row.genome_bp == 0ULL) meta.n_bins_total = compute_n_bins(letters);
     std::sort(contigs.begin(), contigs.end(), [](const Contig& a, const Contig& b) {
         if (a.seq.size() != b.seq.size()) return a.seq.size() < b.seq.size();
         if (a.hash != b.hash) return a.hash < b.hash;
@@ -265,6 +266,21 @@ inline int build_index_v4(const BuildConfig& cfg) {
         }
     }
     for (auto& sb : shard_bufs) std::vector<ShardLandmarkRec>().swap(sb);
+
+    // A species whose genome sizes were not given takes its median from the sizes just counted.
+    {
+        std::vector<std::vector<uint64_t>> sizes(species.size());
+        std::vector<uint8_t> counted(species.size(), 0U);
+        for (uint32_t g = 0; g < ng; ++g) {
+            sizes[genomes[g].species_idx].push_back(genomes[g].genome_bp);
+            if (rows[g].genome_bp == 0ULL) counted[genomes[g].species_idx] = 1U;
+        }
+        for (size_t i = 0; i < species.size(); ++i) {
+            if (!counted[i]) continue;
+            std::sort(sizes[i].begin(), sizes[i].end());
+            species[i].rep_bp = sizes[i][sizes[i].size() / 2];
+        }
+    }
 
     // Compute total_bp and front-end section layout for the single-file Format v4 archive.
     uint64_t total_bp = 0ULL;

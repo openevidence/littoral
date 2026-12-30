@@ -7,7 +7,7 @@
 6. Novel-relative 0.78..0.95 genus/family rank ascent (called_species=0, genus/family called in taxonomy.tsv).
 7. Strain calling (strains.tsv), live flanking-only AMR host-species linkage (host_linked),
    CLI --alpha-rank wiring, and summary.json amr_status.
-8. --emit-reads (reads.tsv), --emit-unclassified (unclassified.fastq.gz), and >4 MiB vendored zlib-ng async gzip exact 4-TSV parity.
+8. --emit-reads (reads.tsv), --emit-unclassified (unclassified_R1/_R2.fastq.gz), and >4 MiB vendored zlib-ng async gzip exact 4-TSV parity.
 9. Structureless random-DNA, homopolymer, and reversed-read nulls -> 0 FPs across ALL ranks (species/strains/genera/families/AMR).
 """
 from __future__ import annotations
@@ -170,7 +170,8 @@ def test_v100_format_v4_end_to_end_contracts_invariance_and_nulls(tmp_path: Path
     amr_rows = list(csv.DictReader((o_m4 / "amr.tsv").open(), delimiter="\t"))
     assert any(r["called"] == "1" and r["host_species_taxid"] == "100" and r["linkage_class"] == "host_linked" for r in amr_rows)
     assert (o_emit / "reads.tsv").stat().st_size > 1000
-    assert len(gzip.decompress((o_emit / "unclassified.fastq.gz").read_bytes())) > 100
+    mates = [gzip.decompress((o_emit / f"unclassified_R{m}.fastq.gz").read_bytes()) for m in (1, 2)]
+    assert min(map(len, mates)) > 100 and mates[0].count(b"\n") == mates[1].count(b"\n")
 
     # Exact 1x == 5x verbatim PCR-duplication invariance (species AND AMR!)
     p_base = _sample_pe(g100, 4_000, seed=55, prefix="pcr") + _sample_pe(g100[174_500:176_400], 40, seed=56, prefix="pcr_a", ins=420)

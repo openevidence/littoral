@@ -7,7 +7,9 @@
 #include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <algorithm>
 #include <new>
+#include <set>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -27,11 +29,20 @@ namespace {
 void print_usage(std::ostream& os) {
     os << "littoral " << litd::VERSION_STR << "\n"
        << "Usage:\n"
-       << "  littoral build --manifest <genomes.tsv> --taxonomy <taxonomy.tsv> --out <index_path>\n"
-       << "                 [--host <host1.fa.gz,host2.fa.gz>] [--amr <amr.fa>] [--query-side-decoys] [--threads N]\n"
-       << "  littoral profile --index <index_path> --r1 <reads1.fq[.gz]> [--r2 <reads2.fq[.gz]>]\n"
-       << "                   --out-dir <dir> [--threads N] [--alpha F] [--alpha-rank F] [--min-raw-uniformity F] [--index-mode auto|mmap|stream] [--emit-unclassified] [--emit-reads]\n"
-       << "Note: --query-side-decoys uses independent query-side complemented decoys; outputs are not\n"
+       << "  littoral build --out <index_path> [--host <host1.fa.gz,host2.fa.gz>] [--amr <amr.fa>]\n"
+       << "                 [--query-side-decoys] [--threads N]\n"
+       << "      genomes:   --genomes-dir <dir of .fna/.fa/.fasta[.gz]> | --manifest <genomes.tsv>\n"
+       << "      taxonomy:  --gtdb-taxonomy <bac120.tsv[,ar53.tsv]> | --taxonomy <taxonomy.tsv>\n"
+       << "                 | --ncbi-taxonomy-dir <dir with nodes.dmp, names.dmp> [--genome-taxids <genome_taxid.tsv>]\n"
+       << "  littoral profile --index <index_path> --out-dir <dir>\n"
+       << "                   (--r1 <reads1.fq[.gz][,lane2...]> [--r2 <reads2.fq[.gz][,lane2...]>] | --samples <samples.tsv>)\n"
+       << "                   [--threads N] [--format kreport,mpa,cami|all] [--emit-reads] [--emit-unclassified] [--emit-nonhost]\n"
+       << "                   [--alpha F] [--alpha-rank F] [--min-raw-uniformity F] [--index-mode auto|mmap|stream]\n"
+       << "Note: without --threads every thread OpenMP offers is used (OMP_NUM_THREADS if set).\n"
+       << "      --r1 - reads one single-end stream from standard input.\n"
+       << "      samples.tsv has the columns sample_id, r1, and optionally r2 and out_dir (default <out-dir>/<sample_id>);\n"
+       << "      all samples share each pass over the index.\n"
+       << "      --query-side-decoys uses independent query-side complemented decoys; outputs are not\n"
        << "      guaranteed byte-identical to stored-decoy indexes (mmap == stream remains byte-identical).\n";
 }
 
@@ -66,11 +77,14 @@ void split_comma(const std::string& s, std::vector<std::string>& out) {
     }
 }
 
-void apply_threads(int n) {
-    (void)n;
+// Fix the thread count of this process and return it. Without --threads that
+// is whatever the OpenMP runtime offers, which honors OMP_NUM_THREADS.
+int apply_threads(int requested) {
+    const int n = litd::resolve_threads(requested);
     #ifdef _OPENMP
     omp_set_num_threads(n);
     #endif
+    return n;
 }
 
 int cmd_build(int argc, char** argv) {
@@ -86,6 +100,14 @@ int cmd_build(int argc, char** argv) {
             return true;
         };
         if (arg == "--manifest") { if (!need_val(cfg.manifest_path)) return lit::EXIT_INPUT_ERR; }
+        else if (arg == "--genomes-dir") { if (!need_val(cfg.genomes_dir)) return lit::EXIT_INPUT_ERR; }
+        else if (arg == "--gtdb-taxonomy") {
+            std::string v;
+            if (!need_val(v)) return lit::EXIT_INPUT_ERR;
+            split_comma(v, cfg.gtdb_paths);
+        }
+        else if (arg == "--ncbi-taxonomy-dir") { if (!need_val(cfg.ncbi_dir)) return lit::EXIT_INPUT_ERR; }
+        else if (arg == "--genome-taxids") { if (!need_val(cfg.genome_taxids_path)) return lit::EXIT_INPUT_ERR; }
         else if (arg == "--taxonomy") { if (!need_val(cfg.taxonomy_path)) return lit::EXIT_INPUT_ERR; }
         else if (arg == "--out") { if (!need_val(cfg.out_path)) return lit::EXIT_INPUT_ERR; }
         else if (arg == "--host") {
@@ -108,16 +130,76 @@ int cmd_build(int argc, char** argv) {
             return lit::EXIT_INPUT_ERR;
         }
     }
-    if (cfg.manifest_path.empty() || cfg.taxonomy_path.empty() || cfg.out_path.empty()) {
-        std::cerr << "error: build requires --manifest, --taxonomy, and --out\n";
+    const int genome_sources = !cfg.manifest_path.empty() + !cfg.genomes_dir.empty();
+    const int taxonomies = !cfg.taxonomy_path.empty() + !cfg.gtdb_paths.empty() + !cfg.ncbi_dir.empty();
+    if (genome_sources != 1 || taxonomies != 1 || cfg.out_path.empty()) {
+        std::cerr << "error: build requires --out, one of --manifest or --genomes-dir, and one of --taxonomy, --gtdb-taxonomy or --ncbi-taxonomy-dir\n";
         return lit::EXIT_INPUT_ERR;
     }
-    apply_threads(cfg.threads);
+    if (!cfg.genomes_dir.empty() && !cfg.taxonomy_path.empty()) {
+        std::cerr << "error: --taxonomy needs the taxids in --manifest; with --genomes-dir use --gtdb-taxonomy or --ncbi-taxonomy-dir\n";
+        return lit::EXIT_INPUT_ERR;
+    }
+    if (!cfg.genome_taxids_path.empty() && cfg.ncbi_dir.empty()) {
+        std::cerr << "error: --genome-taxids is used with --ncbi-taxonomy-dir\n";
+        return lit::EXIT_INPUT_ERR;
+    }
+    cfg.threads = apply_threads(cfg.threads);
     return litd::linked::build_index_v4(cfg);
+}
+
+// One line per sample: sample_id, r1, and optionally r2 and out_dir, in that
+// order or as named by a header line.
+bool read_samples(const std::string& path, const litd::ProfileConfig& common, std::vector<litd::ProfileConfig>& out, std::string& err) {
+    lit::StrictLineReader lines;
+    std::string line;
+    if (!lines.open(path, err)) return false;
+    std::vector<std::string> names{"sample_id", "r1", "r2", "out_dir"};
+    std::set<std::string> ids, dirs;
+    for (bool first = true; lines.getline(line, err);) {
+        if (line.empty()) continue;
+        auto cells = lit::split_tab(line);
+        if (first) {
+            first = false;
+            if (cells[0] == "sample_id" || cells[0] == "#sample_id") {
+                cells[0] = "sample_id";
+                names = cells;
+                continue;
+            }
+        }
+        if (line[0] == '#') continue;
+        const auto cell = [&](const char* name) {
+            const auto k = static_cast<size_t>(std::find(names.begin(), names.end(), name) - names.begin());
+            const auto v = k < names.size() && k < cells.size() ? cells[k] : std::string();
+            return v == "." || v == "-" ? std::string() : v;
+        };
+        const auto id = cell("sample_id");
+        auto cfg = common;
+        cfg.r1_path = cell("r1");
+        cfg.r2_path = cell("r2");
+        cfg.out_dir = cell("out_dir");
+        if (id.empty() || id == ".." || id.find('/') != std::string::npos || cfg.r1_path.empty()) {
+            err = "each sample needs an id that can name a directory, and r1: " + line;
+            return false;
+        }
+        if (!ids.insert(id).second) { err = "sample_id appears twice: " + id; return false; }
+        if (cfg.out_dir.empty()) {
+            if (common.out_dir.empty()) { err = "no out_dir for sample " + id + " and no --out-dir"; return false; }
+            cfg.out_dir = common.out_dir + "/" + id;
+        }
+        auto dir = cfg.out_dir;
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        if (!dirs.insert(dir).second) { err = "two samples share the output directory " + cfg.out_dir; return false; }
+        out.push_back(std::move(cfg));
+    }
+    if (!lines.ok()) return false;
+    if (out.empty()) { err = "no samples in " + path; return false; }
+    return true;
 }
 
 int cmd_profile(int argc, char** argv) {
     litd::ProfileConfig cfg;
+    std::string samples_path;
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
         auto need_val = [&](std::string& dst) -> bool {
@@ -131,6 +213,15 @@ int cmd_profile(int argc, char** argv) {
         if (arg == "--index") { if (!need_val(cfg.index_path)) return lit::EXIT_INPUT_ERR; }
         else if (arg == "--r1") { if (!need_val(cfg.r1_path)) return lit::EXIT_INPUT_ERR; }
         else if (arg == "--r2") { if (!need_val(cfg.r2_path)) return lit::EXIT_INPUT_ERR; }
+        else if (arg == "--samples") { if (!need_val(samples_path)) return lit::EXIT_INPUT_ERR; }
+        else if (arg == "--format") {
+            std::string v, why;
+            if (!need_val(v)) return lit::EXIT_INPUT_ERR;
+            if (!cfg.formats.parse(v, why)) {
+                std::cerr << "error: --format: " << why << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        }
         else if (arg == "--out-dir") { if (!need_val(cfg.out_dir)) return lit::EXIT_INPUT_ERR; }
         else if (arg == "--threads") {
             std::string v;
@@ -177,18 +268,33 @@ int cmd_profile(int argc, char** argv) {
         }
         else if (arg == "--emit-unclassified") { cfg.emit_unclassified = true; }
         else if (arg == "--emit-reads") { cfg.emit_reads = true; }
+        else if (arg == "--emit-nonhost") { cfg.emit_nonhost = true; }
         else if (arg == "--help" || arg == "-h") { print_usage(std::cout); return lit::EXIT_OK; }
         else {
             std::cerr << "error: unknown option: " << arg << "\n";
             return lit::EXIT_INPUT_ERR;
         }
     }
+    if (!samples_path.empty()) {
+        if (cfg.index_path.empty() || !cfg.r1_path.empty() || !cfg.r2_path.empty()) {
+            std::cerr << "error: --samples requires --index and replaces --r1 and --r2\n";
+            return lit::EXIT_INPUT_ERR;
+        }
+        cfg.threads = apply_threads(cfg.threads);
+        std::vector<litd::ProfileConfig> samples;
+        std::string err;
+        if (!read_samples(samples_path, cfg, samples, err)) {
+            std::cerr << "error: " << err << "\n";
+            return lit::EXIT_INPUT_ERR;
+        }
+        return litd::profile_samples(std::move(samples));
+    }
     if (cfg.index_path.empty() || cfg.r1_path.empty() || cfg.out_dir.empty()) {
-        std::cerr << "error: profile requires --index, --r1, and --out-dir\n";
+        std::cerr << "error: profile requires --index, --out-dir, and --r1 or --samples\n";
         return lit::EXIT_INPUT_ERR;
     }
-    apply_threads(cfg.threads);
-    return litd::profile_reads(cfg);
+    cfg.threads = apply_threads(cfg.threads);
+    return litd::profile_samples({cfg});
 }
 
 } // namespace

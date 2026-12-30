@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <map>
 #include <random>
 #include <stdexcept>
 
@@ -13,24 +14,31 @@ namespace {
 void test_pages() {
     using litd::linked::IntegerPages;
     std::unordered_map<uint64_t, uint32_t> expected;
-    IntegerPages entries(7);
+    IntegerPages table(7);
+    IntegerPages::Reader entries(table);
     uint32_t value = 17;
     assert(!entries.find(0, value) && value == 17);
     const auto capacity = litd::linked::io_page_bytes() / sizeof(uint64_t);
+    // Partitions may be written by different threads at the same time.
+    std::mutex guard;
+    std::vector<std::thread> writers;
     for (uint64_t group : {0U, 2U, 3U, 6U}) {
-        std::unordered_map<uint64_t, uint32_t> input;
-        const auto high = group << 32;
-        const auto count = group ? capacity * group + 1 : capacity;
-        for (uint64_t i = 0; i < count; ++i) {
-            const uint64_t k = high | (2*i);
-            input.emplace(k, uint32_t(lit::splitmix64(k)));
-        }
-        input[high] = 0;
-        input[high | UINT32_MAX] = UINT32_MAX;
-        entries.write(group, input);
-        expected.insert(input.begin(), input.end());
+        writers.emplace_back([&, group] {
+            std::map<uint32_t, uint32_t> input;
+            const auto high = group << 32;
+            const auto count = group ? capacity * group + 1 : capacity;
+            for (uint64_t i = 0; i < count; ++i) input.emplace(uint32_t(2*i), uint32_t(lit::splitmix64(high | (2*i))));
+            input[0] = 0;
+            input[UINT32_MAX] = UINT32_MAX;
+            std::vector<IntegerPages::Pair> pairs;
+            for (const auto& [k, v] : input) pairs.push_back({k, v});
+            table.write(group, pairs);
+            std::lock_guard<std::mutex> lock(guard);
+            for (const auto& [k, v] : input) expected.emplace(high | k, v);
+        });
     }
-    assert(entries.spill().off == sizeof(uint64_t) * expected.size());
+    for (auto& t : writers) t.join();
+    assert(table.spill().off == sizeof(uint64_t) * expected.size());
     for (const auto& [k, v] : expected) assert(entries.find(k, value) && value == v);
     for (uint64_t g = 0; g <= 7; ++g) {
         for (uint64_t i = 0; i < 16 * capacity; ++i) {
@@ -45,11 +53,15 @@ void test_pages() {
         try { entries.find(0, value); } catch (const std::runtime_error&) { return true; }
         return false;
     };
-    const auto fd = entries.spill().fd;
-    // Displace any cached page before damaging the first one.
+    const auto fd = table.spill().fd;
+    // Displace any cached page before damaging every stored one.
     assert(entries.find(uint64_t(6) << 32, value));
-    const uint8_t wrong = 1;
-    assert(::pwrite(fd, &wrong, 1, 0) == 1);
+    for (uint64_t at = 0; at < table.spill().off; at += sizeof(uint64_t)) {
+        uint8_t byte;
+        assert(::pread(fd, &byte, 1, static_cast<off_t>(at)) == 1);
+        byte ^= 1;
+        assert(::pwrite(fd, &byte, 1, static_cast<off_t>(at)) == 1);
+    }
     assert(damaged());
     assert(::ftruncate(fd, 1) == 0);
     assert(damaged());
@@ -121,36 +133,41 @@ void test_reduction() {
     constexpr uint32_t lanes = 4;
     // More rows than fit in one tile, even if each row has no tag.
     constexpr uint32_t owners = litd::index_io_tile / sizeof(Row) + 1;
-    std::vector<Row> total(owners);
-    std::vector<std::mutex> locks(owners);
-    std::vector<std::thread> team;
-    for (uint32_t t = 0; t < lanes; ++t) {
-        team.emplace_back([&, t] {
-            ReductionTile<Row> cache;
-            cache.bind(total, locks);
-            for (uint32_t r = 0; r < 3; ++r) {
-                for (uint32_t j = 0; j < owners; ++j) {
-                    const auto i = (j + t + r) % owners;
-                    auto& row = cache[i];
-                    row.exclusive.matches += UINT64_MAX - i;
-                    row.all.color_pairs += i + 1;
-                    ++row.control_seen;
-                    row.overlap += t;
-                    row.occupied[r] |= 1ULL << t;
+    // A private row for every owner, or far fewer rows that must be shared.
+    for (const uint64_t budget : {uint64_t(owners + 1) * (sizeof(Row) + 64), uint64_t(0)}) {
+        std::vector<Row> total(owners);
+        std::vector<ReductionTile<Row>> caches(lanes);
+        std::vector<std::thread> team;
+        for (uint32_t t = 0; t < lanes; ++t) {
+            team.emplace_back([&, t] {
+                auto& cache = caches[t];
+                cache.bind(total, budget);
+                for (uint32_t r = 0; r < 3; ++r) {
+                    for (uint32_t j = 0; j < owners; ++j) {
+                        const auto i = (j + t + r) % owners;
+                        auto& row = cache[i];
+                        row.exclusive.matches += UINT64_MAX - i;
+                        row.all.color_pairs += i + 1;
+                        ++row.control_seen;
+                        row.overlap += t;
+                        row.occupied[r] |= 1ULL << t;
+                        ++cache[7].control_total; // one dominant owner on every lane
+                    }
                 }
-            }
-            cache.finish();
-        });
-    }
-    for (auto& t : team) t.join();
-    for (uint32_t i = 0; i < owners; ++i) {
-        const auto& row = total[i];
-        assert(row.exclusive.matches == (UINT64_MAX - i) * lanes * 3);
-        assert(row.all.color_pairs == (i + 1) * lanes * 3);
-        assert(row.control_seen == lanes * 3);
-        assert(row.overlap == lanes * (lanes - 1) / 2 * 3);
-        for (size_t w = 0; w < row.occupied.size(); ++w)
-            assert(row.occupied[w] == (w < 3 ? (1ULL << lanes) - 1 : 0));
+            });
+        }
+        for (auto& t : team) t.join();
+        for (auto& cache : caches) cache.finish();
+        for (uint32_t i = 0; i < owners; ++i) {
+            const auto& row = total[i];
+            assert(row.exclusive.matches == (UINT64_MAX - i) * lanes * 3);
+            assert(row.all.color_pairs == (i + 1) * lanes * 3);
+            assert(row.control_seen == lanes * 3);
+            assert(row.control_total == (i == 7 ? uint64_t(owners) * lanes * 3 : 0));
+            assert(row.overlap == lanes * (lanes - 1) / 2 * 3);
+            for (size_t w = 0; w < row.occupied.size(); ++w)
+                assert(row.occupied[w] == (w < 3 ? (1ULL << lanes) - 1 : 0));
+        }
     }
 }
 

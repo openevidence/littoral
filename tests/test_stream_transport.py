@@ -97,7 +97,7 @@ def test_gzip_transport(tmp_path: Path, probe: Path) -> None:
         stream.extend(encoder.flush())
         run(bytes(stream), raw, 32771)
     # An interval too large for a worker must be replayed, not dropped.
-    long_run = raw + bytes(4 << 20) + raw
+    long_run = raw + bytes(12 << 20) + raw
     run(gzip.compress(long_run), long_run)
     for cut in (1, 8, 4097):
         run(stored[:-cut], None)

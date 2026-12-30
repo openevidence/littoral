@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace lit::deflate {
 
@@ -246,17 +247,57 @@ inline bool decode_block(Bits& in, const Tables& t, Symbol* out, size_t cap, boo
     return false;
 }
 
-// Only accept an exact block end, never just a plausible start marker.
-// The first interval validates all distances from empty history. Later
-// intervals can assume a full history because every non-final interval
-// must provide at least one window. Final padding belongs only to BFINAL.
-inline bool decode(Bits in, Symbol* out, size_t cap, bool head, bool final, size_t& n) noexcept {
+// A gzip member that ends inside an interval: the output position just past
+// it and the checksum and length (mod 2^32) recorded in its trailer.
+struct MemberEnd {
+    size_t at;
+    uint32_t crc, size;
+};
+
+// RFC 1952 header of a following member. A header checksum is left to the
+// ordinary reader, which verifies it.
+inline bool next_member(Bits& in) noexcept {
+    const auto* p = in.src;
+    size_t i = in.pos >> 3;
+    const size_t n = in.end >> 3;
+    if (n - i < 10 || p[i] != 0x1f || p[i + 1] != 0x8b || p[i + 2] != 8 || (p[i + 3] & ~0x1dU)) return false;
+    const unsigned flags = p[i + 3];
+    i += 10;
+    if (flags & 4U) {
+        if (n - i < 2) return false;
+        const size_t extra = p[i] + (size_t(p[i + 1]) << 8);
+        i += 2;
+        if (n - i < extra) return false;
+        i += extra;
+    }
+    for (const unsigned text : {8U, 16U}) {
+        if (!(flags & text)) continue;
+        while (i < n && p[i]) ++i;
+        if (i++ >= n) return false;
+    }
+    in.pos = 8 * i;
+    return true;
+}
+
+// Decode whole blocks from in.pos up to the first block boundary for which
+// done(position) holds, continuing through any member that ends on the way. `head` says no
+// history precedes the output; otherwise the caller resolves references to
+// it. `final` is set when the last member ends exactly at the end of the
+// file. A caller learns the true boundary from in.pos: a plausible start
+// marker is never trusted, only compared with it.
+template <class Done>
+inline bool decode(Bits& in, Done done, Symbol* out, size_t cap, bool head, bool file_end,
+                   size_t& n, std::vector<MemberEnd>& members, bool& final) {
+    n = 0;
+    members.clear();
+    final = false;
     if constexpr (std::endian::native != std::endian::little) return false;
     Tables t;
-    n = 0;
-    while (in.pos < in.end) {
+    size_t base = 0;
+    while (!done(in.pos)) {
         const bool last = in.get(1) != 0;
         const unsigned type = in.get(2);
+        if (in.pos > in.end) return false;
         if (type == 0) {
             in.pos = (in.pos + 7) & ~size_t(7);
             const size_t len = in.get(16), check = in.get(16);
@@ -266,11 +307,26 @@ inline bool decode(Bits in, Symbol* out, size_t cap, bool head, bool final, size
             n += len;
         } else {
             if (type == 3 || !(type == 1 ? t.fixed() : t.dynamic(in))) return false;
-            if (!decode_block(in, t, out, cap, head, n)) return false;
+            size_t filled = n - base;
+            if (!decode_block(in, t, out + base, cap - base, head, filled)) return false;
+            n = base + filled;
         }
-        if (last) return final && ((in.pos + 7) & ~size_t(7)) == in.end;
+        if (!last) continue;
+        in.pos = (in.pos + 7) & ~size_t(7);
+        if (in.pos + 64 > in.end) return false;
+        uint32_t trailer[2];
+        std::memcpy(trailer, in.src + (in.pos >> 3), sizeof(trailer));
+        in.pos += 64;
+        members.push_back({n, trailer[0], trailer[1]});
+        base = n;
+        head = true;
+        if (file_end && in.pos == in.end) {
+            final = true;
+            return true;
+        }
+        if (!next_member(in)) return false;
     }
-    return !final && in.pos == in.end && n >= window;
+    return true;
 }
 
 } // namespace lit::deflate

@@ -1,18 +1,27 @@
 #pragma once
-// An immutable integer table built one ordered high-word partition at a
-// time. Retain page fences, not an allocator node for every key. The
-// original map decides the exact value of every key before it reaches us.
+// An immutable integer table built one high-word partition at a time, by any
+// number of threads, then read by any number of threads. Retain page fences,
+// not an allocator node for every key. The caller decides the exact value of
+// every key before it reaches us.
 #include "landmark_query.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <deque>
+#include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace litd::linked {
 class IntegerPages {
-    struct Pair { uint32_t key, value; };
+public:
+    struct Pair {
+        uint32_t key, value;
+        bool operator<(const Pair& b) const noexcept { return key < b.key; }
+    };
+
+private:
     struct Page {
         uint64_t offset, hash;
         uint32_t last, count;
@@ -27,10 +36,10 @@ class IntegerPages {
     std::vector<Range> bounds_;
     std::vector<uint64_t> present_;
     std::deque<Page> pages_;
-    std::vector<Pair> entries_, scratch_;
     Spool data_;
-    uint64_t loaded_ = UINT64_MAX;
+    std::mutex mutex_;
 
+    // With mutex_ held.
     void start() {
         std::string error;
         data_.fd = pdetail::open_unlinked_tmp("output", error);
@@ -38,7 +47,6 @@ class IntegerPages {
         check(rows_ <= UINT32_MAX && groups_ <= (SIZE_MAX - 63) / slots_, "output map size overflow");
         bounds_.resize(groups_);
         present_.resize((groups_ * slots_ + 63) / 64);
-        scratch_.reserve(rows_);
     }
     size_t slot(size_t group, uint32_t key) const noexcept {
         return group * slots_ + (key & (slots_ - 1));
@@ -50,64 +58,107 @@ public:
     IntegerPages& operator=(const IntegerPages&) = delete;
     const Spool& spill() const noexcept { return data_; }
 
-    template<class Map>
-    void write(size_t group, const Map& values) {
-        if (values.empty()) return;
-        if (data_.fd < 0) start();
-        check(group < groups_ && !bounds_[group].end, "invalid output map partition");
-        entries_.clear();
-        entries_.reserve(values.size());
-        for (const auto& [key, value] : values) {
-            check((key >> 32) == group, "misplaced output map entry");
-            const auto suffix = static_cast<uint32_t>(key);
-            const auto bit = slot(group, suffix);
-            present_[bit >> 6] |= uint64_t(1) << (bit & 63);
-            entries_.push_back({suffix, value});
+    // Store one partition: strictly increasing low words and their values.
+    // Different partitions may be written concurrently; only the file range
+    // and the page fences are allocated under the lock.
+    void write(size_t group, std::span<const Pair> entries) {
+        if (entries.empty()) return;
+        const uint64_t total = entries.size_bytes();
+        const size_t n_pages = (entries.size() + rows_ - 1) / rows_;
+        uint64_t base = 0;
+        std::vector<Page> local(n_pages);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (data_.fd < 0) start();
+            check(group < groups_ && !bounds_[group].end, "invalid output map partition");
+            check(total <= uint64_t(INT64_MAX) - data_.off, "output map too large");
+            base = data_.off;
+            data_.off += total;
         }
-        std::sort(entries_.begin(), entries_.end(), [](const Pair& a, const Pair& b) { return a.key < b.key; });
-        const auto total = entries_.size() * sizeof(Pair);
-        check(total <= uint64_t(INT64_MAX) - data_.off, "output map too large");
-        auto& range = bounds_[group];
-        range.begin = pages_.size();
-        for (size_t i = 0; i < entries_.size(); i += rows_) {
-            const auto n = std::min(rows_, entries_.size() - i);
-            const auto offset = data_.off + i * sizeof(Pair);
-            pages_.push_back({offset, digest(entries_.data() + i, n, offset),
-                              entries_[i + n - 1].key, static_cast<uint32_t>(n)});
+        for (size_t i = 0, p = 0; i < entries.size(); i += rows_, ++p) {
+            const auto n = std::min(rows_, entries.size() - i);
+            const auto offset = base + i * sizeof(Pair);
+            local[p] = {offset, digest(entries.data() + i, n, offset), entries[i + n - 1].key, static_cast<uint32_t>(n)};
         }
-        range.end = pages_.size();
-        check(lit::pwrite_exact(data_.fd, entries_.data(), total, data_.off), "cannot write output map");
-        data_.off += total;
+        check(lit::pwrite_exact(data_.fd, entries.data(), total, base), "cannot write output map");
+        for (const auto& e : entries) {
+            const auto bit = slot(group, e.key);
+            std::atomic_ref<uint64_t>(present_[bit >> 6]).fetch_or(uint64_t(1) << (bit & 63), std::memory_order_relaxed);
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        bounds_[group].begin = pages_.size();
+        pages_.insert(pages_.end(), local.begin(), local.end());
+        bounds_[group].end = pages_.size();
     }
 
-    bool find(uint64_t key, uint32_t& value) {
-        const auto group = key >> 32;
-        if (group >= bounds_.size()) return false;
-        const auto suffix = static_cast<uint32_t>(key);
-        const auto bit = slot(group, suffix);
-        if (!(present_[bit >> 6] & (uint64_t(1) << (bit & 63)))) return false;
-        const auto [begin, end] = bounds_[group];
-        size_t lo = begin, hi = end;
-        while (lo < hi) {
-            const auto mid = lo + (hi - lo) / 2;
-            if (pages_[mid].last < suffix) lo = mid + 1;
-            else hi = mid;
+    // The one page a reading thread keeps.
+    class Reader {
+        const IntegerPages& map_;
+        std::vector<Pair> page_;
+        uint64_t loaded_ = UINT64_MAX;
+    public:
+        explicit Reader(const IntegerPages& map) : map_(map) {}
+        bool find(uint64_t key, uint32_t& value) {
+            const auto& m = map_;
+            const auto group = key >> 32;
+            if (group >= m.bounds_.size()) return false;
+            const auto suffix = static_cast<uint32_t>(key);
+            const auto bit = m.slot(group, suffix);
+            if (!(m.present_[bit >> 6] & (uint64_t(1) << (bit & 63)))) return false;
+            const auto [begin, end] = m.bounds_[group];
+            size_t lo = begin, hi = end;
+            while (lo < hi) {
+                const auto mid = lo + (hi - lo) / 2;
+                if (m.pages_[mid].last < suffix) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo == end) return false;
+            const auto& page = m.pages_[lo];
+            if (loaded_ != page.offset) {
+                loaded_ = UINT64_MAX;
+                page_.resize(page.count);
+                check(lit::pread_exact(m.data_.fd, page_.data(), page.count * sizeof(Pair), page.offset) &&
+                      digest(page_.data(), page.count, page.offset) == page.hash,
+                      "unreadable or corrupt temporary output map");
+                loaded_ = page.offset;
+            }
+            const auto it = std::lower_bound(page_.begin(), page_.end(), Pair{suffix, 0});
+            if (it == page_.end() || it->key != suffix) return false;
+            value = it->value;
+            return true;
         }
-        if (lo == end) return false;
-        const auto& page = pages_[lo];
-        if (loaded_ != page.offset) {
-            loaded_ = UINT64_MAX;
-            scratch_.resize(page.count);
-            check(lit::pread_exact(data_.fd, scratch_.data(), page.count * sizeof(Pair), page.offset) &&
-                  digest(scratch_.data(), page.count, page.offset) == page.hash,
-                  "unreadable or corrupt temporary output map");
-            loaded_ = page.offset;
-        }
-        const auto it = std::lower_bound(scratch_.begin(), scratch_.end(), suffix,
-            [](const Pair& r, uint32_t x) { return r.key < x; });
-        if (it == scratch_.end() || it->key != suffix) return false;
-        value = it->value;
-        return true;
-    }
+    };
 };
+
+// For one bucket, the owner of every center found in a marked genome: that
+// genome (the first in file order) when all marked owners are of one species,
+// or UINT32_MAX. Both sections are sorted by the low word of the center.
+inline void bucket_owners(const uint64_t* payload, const Directory& d, const MappedIndex& front,
+                          const std::vector<uint8_t>& marked, std::vector<IntegerPages::Pair>& out) {
+    out.clear();
+    const auto ng = front.hdr.n_genomes;
+    const uint64_t* sh = payload + uint64_t(d.detail) * 2ULL;
+    const auto locus = [](const uint64_t* p) { Short x; std::memcpy(&x, p, sizeof(x)); return x; };
+    uint32_t i = 0, j = 0;
+    const auto add = [&](uint32_t key, uint32_t g) {
+        if (g >= ng || !marked[g]) return;
+        if (out.empty() || out.back().key != key) out.push_back({key, g});
+        else if (auto& v = out.back().value; v != UINT32_MAX && front.genomes[v].species_idx != front.genomes[g].species_idx) v = UINT32_MAX;
+    };
+    while (i < d.detail || j < d.shared) {
+        const uint32_t a = i < d.detail ? locus(payload + 2ULL * i).suffix : UINT32_MAX;
+        const uint32_t b = j < d.shared ? locus(sh + j).suffix : UINT32_MAX;
+        const uint32_t key = std::min(a, b);
+        for (; i < d.detail; ++i) {
+            const auto x = locus(payload + 2ULL * i);
+            if (x.suffix != key) break;
+            add(key, x.locus & id_mask);
+        }
+        for (; j < d.shared; ++j) {
+            const auto x = locus(sh + j);
+            if (x.suffix != key) break;
+            add(key, x.locus & id_mask);
+        }
+    }
+}
 } // namespace litd::linked

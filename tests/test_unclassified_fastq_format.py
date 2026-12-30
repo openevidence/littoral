@@ -1,4 +1,4 @@
-"""Regression tests for preserving FASTQ format in unclassified.fastq.gz on empty mates."""
+"""Regression tests for preserving FASTQ format in the unclassified reads on empty mates."""
 from __future__ import annotations
 
 import gzip
@@ -15,7 +15,7 @@ def _make_seq(n: int, seed: int) -> str:
 
 
 def test_unclassified_fastq_preserves_format_for_empty_mate(tmp_path: Path):
-    """When a paired-end FASTQ read has an empty mate, unclassified.fastq.gz must stay valid FASTQ."""
+    """When a paired-end FASTQ read has an empty mate, both unclassified files must stay valid FASTQ."""
     bin_p = str(littoral.get_binary())
     g1 = _make_seq(40_000, 51)
     (tmp_path / "g1.fa").write_text(f">g1\n{g1}\n")
@@ -46,25 +46,22 @@ def test_unclassified_fastq_preserves_format_for_empty_mate(tmp_path: Path):
         od = tmp_path / f"out_t{threads}"
         sm = littoral.profile(idx, r1, od, r2=r2, threads=threads, emit_unclassified=True)
         assert sm["n_reads_unclassified"] == 2
-        uncls = od / "unclassified.fastq.gz"
-        dec = gzip.decompress(uncls.read_bytes()).decode("ascii")
-        lines = dec.splitlines()
-        assert len(lines) == 16, f"Expected 4 FASTQ records (16 lines), got {len(lines)}: {dec!r}"
-        for k in range(0, 16, 4):
-            assert lines[k].startswith("@"), f"Record {k//4} header corrupted: {lines[k]!r}"
-            assert lines[k + 2] == "+"
-            assert len(lines[k + 1]) == len(lines[k + 3])
+        for m, reads in ((1, r1), (2, r2)):
+            uncls = od / f"unclassified_R{m}.fastq.gz"
+            # Both records of each mate, the empty one included, exactly as they came in.
+            assert gzip.decompress(uncls.read_bytes()).decode("ascii") == reads.read_text()
 
-        # Downstream round-trip: littoral itself must parse unclassified.fastq.gz cleanly.
-        re_sm = littoral.profile(idx, uncls, tmp_path / f"re_t{threads}", threads=1)
-        assert re_sm["n_reads_input"] == 4
+            # Downstream round-trip: littoral itself must parse the extracted reads cleanly.
+            re_sm = littoral.profile(idx, uncls, tmp_path / f"re_t{threads}_{m}", threads=1)
+            assert re_sm["n_reads_input"] == 2
+        assert not (od / "unclassified.fastq.gz").exists()
 
-    # Positive control: FASTA input still emits valid FASTA records.
+    # Positive control: FASTA input emits FASTA records in files that say so.
     fa1 = tmp_path / "u1.fa"
     fa2 = tmp_path / "u2.fa"
     fa1.write_text(f">f1/1\n{u1}\n")
     fa2.write_text(">f1/2\n\n")
     od_fa = tmp_path / "out_fa"
     littoral.profile(idx, fa1, od_fa, r2=fa2, threads=1, emit_unclassified=True)
-    dec_fa = gzip.decompress((od_fa / "unclassified.fastq.gz").read_bytes()).decode("ascii")
-    assert dec_fa.startswith(">f1/1\n") and "\n>f1/2\n" in dec_fa
+    for m, reads in ((1, fa1), (2, fa2)):
+        assert gzip.decompress((od_fa / f"unclassified_R{m}.fasta.gz").read_bytes()).decode("ascii") == reads.read_text()

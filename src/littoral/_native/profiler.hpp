@@ -1,7 +1,8 @@
 #pragma once
 // LITTORAL: deterministic batched read profiler, EC EM, reverse-decoy FDR,
 // Lander-Waterman occupancy uniformity, ANI-calibrated taxonomic ascent, AMR profiling,
-// and atomic TSV/JSON/unclassified-FASTQ.GZ output.
+// parallel per-read output, and atomic TSV/JSON/read-file output, for one sample or a
+// cohort that shares each pass over the index.
 // Apache-2.0.
 
 #include <algorithm>
@@ -52,6 +53,8 @@
 #include <tuple>
 #include "types.hpp"
 #include "resist.hpp"
+#include "read_output.hpp"
+#include "taxonomy_report.hpp"
 
 namespace litd {
 
@@ -69,23 +72,37 @@ inline const char* index_mode_name(IndexMode m) noexcept {
     }
 }
 
+// A thread count of zero means every thread the OpenMP runtime offers: the
+// OMP_NUM_THREADS of a scheduler or workflow engine, else the usable processors.
+inline int resolve_threads(int requested) noexcept {
+    if (requested > 0) return requested;
+    #ifdef _OPENMP
+    return std::clamp(omp_get_max_threads(), 1, 1024);
+    #else
+    return 1;
+    #endif
+}
+
 struct ProfileConfig {
     std::string index_path;
-    std::string r1_path;
+    std::string r1_path; // one file, or the lanes of one sample separated by commas
     std::string r2_path;
     std::string out_dir;
-    int threads = 1;
+    int threads = 0; // 0 = automatic, see resolve_threads()
     double alpha = ALPHA_FDR;
     double alpha_rank = ALPHA_RANK;
     double min_raw_uniformity = 0.0;
     bool emit_unclassified = false;
     bool emit_reads = false;
+    bool emit_nonhost = false;
+    report::Formats formats;
     IndexMode index_mode = IndexMode::AUTO;
     // Pure runtime/memory scaling knobs (100% mathematically bit-identical outputs):
     // 0 = auto power-of-2 stripe count from main_tbl size (<= 192 MiB/stripe);
     // 1 = force inline random-mmap; 16..256 = force striped lookup (for unit testing).
     uint32_t stripe_count_override = 0;
-    size_t stripe_ram_budget = 256ULL << 20;
+    size_t stripe_ram_budget = 256ULL << 20; // query pages of this sample
+    uint64_t shared_ram_budget = 256ULL << 20; // accumulators and index pages of a pass
     uint64_t stream_window_units = 0;
 };
 
@@ -149,6 +166,48 @@ struct AmrHostEcVal {
     uint64_t count = 0;
     uint64_t flank_count = 0;
     uint64_t mate_count = 0;
+};
+
+struct ChimProbeRec {
+    uint64_t hk = 0ULL;
+    std::vector<uint64_t> k1, k2;
+    bool operator<(const ChimProbeRec& o) const {
+        if (hk != o.hk) return hk < o.hk;
+        if (k1 != o.k1) return k1 < o.k1;
+        return k2 < o.k2;
+    }
+};
+static constexpr size_t MAX_CHIM_PROBES = 4096U;
+
+struct SpEval {
+    uint32_t sp = 0, best_g = 0;
+    bool present = false, called_species = false, occ_ok = false;
+    uint8_t ascent_rank = 1;
+    double uniq_sp = 0.0, uniq_best = 0.0;
+    uint32_t n_bins_obs = 0, n_bins_tot = 1;
+    double breadth_obs = 0.0, breadth_exp = 0.0, unif_u = 0.0;
+    double ani = 0.0, ani_se = 0.01, log10_bf = 0.0, p_val = 1.0, q_val = 1.0;
+    double seq_abund = 0.0, tax_abund = 0.0;
+};
+
+// When a fragment counts as host, from hh filter hits among he words.
+struct HostRule {
+    bool active = false;
+    double fpr = 0.0, p0 = 0.0, min_frac = 0.0, p0_slow = 0.0;
+    HostRule() = default;
+    HostRule(bool valid, double host_fpr)
+        : active(valid), fpr(host_fpr), p0(std::clamp(host_fpr, 1e-6, 0.20)),
+          min_frac(std::max(0.05, 5.0 * p0)), p0_slow(std::max(host_fpr, 0.002)) {}
+    bool fast(uint32_t hh_v, uint32_t he_v) const noexcept {
+        if (!active || hh_v < 2U || he_v == 0U) return false;
+        const double frac = static_cast<double>(hh_v) / static_cast<double>(he_v);
+        return frac >= min_frac && log_binom_sf(hh_v, he_v, p0) < -11.5129;
+    }
+    bool soft(uint32_t hh_v, uint32_t he_v) const noexcept {
+        if (!active || hh_v < 1U || he_v == 0U) return false;
+        return host_llr(hh_v, he_v, fpr, 0.25) > 2.0 ||
+               (hh_v >= 2U && log_binom_sf(hh_v, he_v, p0_slow) < -6.9078);
+    }
 };
 
 inline uint64_t get_available_ram_bytes(uint64_t* capacity = nullptr) noexcept {
@@ -336,7 +395,10 @@ struct AsyncArenaStream {
     std::unique_ptr<lit::ParallelGzip> parallel;
     int threads() const { return int(th.joinable()) + int(inf_th.joinable()); }
 
-    void start(lit::SeqReader* reader, size_t mr, size_t mb, bool kn, bool abc, bool split, lit::InputTeam& team) {
+    // `inflate` bounds the compressed intervals in flight; they are decoded
+    // by whichever members of the team are idle.
+    void start(lit::SeqReader* reader, size_t mr, size_t mb, bool kn, bool abc, bool split, lit::InputTeam& team,
+               size_t inflate) {
         sr = reader;
         max_recs = mr; max_bases = mb; keep_name = kn; allow_base_cap = abc;
         bufs[0].recs.reserve(mr);
@@ -362,7 +424,7 @@ struct AsyncArenaStream {
         lit::GzCheckpointGrid* const def_grid = (use_inf && peek_ok) ? sr->cp_grid() : nullptr;
         if (def_grid) sr->set_defer_cp_digest(true);
         if (use_inf && peek_ok && !def_grid && lit::ParallelGzip::eligible(sr->fd())) {
-            parallel = std::make_unique<lit::ParallelGzip>(team);
+            parallel = std::make_unique<lit::ParallelGzip>(team, inflate);
             uint64_t bound = UINT64_MAX;
             (void)get_available_ram_bytes(&bound);
             if (!parallel->open(sr->fd(), bound)) parallel.reset();
@@ -618,10 +680,392 @@ inline double get_peak_rss_mb() noexcept {
 
 } // namespace pdetail
 
-inline int profile_reads(const ProfileConfig& cfg) {
-    const auto t_start = std::chrono::steady_clock::now();
+namespace pdetail {
+
+inline std::vector<std::string> split_lanes(const std::string& list) {
+    // A comma normally separates lanes, but an existing file may have one in its name.
+    if (list.find(',') == std::string::npos || lit::path_exists(list)) return {list};
+    std::vector<std::string> out;
+    for (size_t at = 0; at <= list.size();) {
+        const auto end = std::min(list.find(',', at), list.size());
+        out.push_back(list.substr(at, end - at));
+        at = end + 1;
+    }
+    return out;
+}
+
+// Extracted reads keep the format and the pairing of the input.
+inline std::string read_file_name(const char* kind, bool paired, int mate, bool fastq) {
+    return std::string(kind) + (paired ? (mate ? "_R2" : "_R1") : "") + (fastq ? ".fastq.gz" : ".fasta.gz");
+}
+
+// The fewest threads with which decompression, parsing and record work overlap for one sample.
+inline int reading_threads(const std::vector<ProfileConfig>& samples) {
+    const bool paired = std::any_of(samples.begin(), samples.end(), [](const auto& s) { return !s.r2_path.empty(); });
+    return 1 + 2 * (paired ? 2 : 1);
+}
+
+// Reference genomes in an index, or zero if it cannot be read (opening it properly reports why).
+inline uint64_t genome_count(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat st {};
+    ParsedIndexHeader header;
+    std::string err;
+    const bool ok = fd >= 0 && ::fstat(fd, &st) == 0 &&
+                    parse_and_validate_index_header(fd, static_cast<uint64_t>(st.st_size), path, false, header, err);
+    if (fd >= 0) ::close(fd);
+    return ok ? header.hdr.n_genomes : 0ULL;
+}
+
+// Run fn(0) .. fn(n - 1) on up to `threads` threads and rethrow the first failure.
+template<class Fn>
+inline void for_each_index(size_t n, int threads, Fn fn) {
+    if (n <= 1 || threads <= 1) {
+        for (size_t i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    std::exception_ptr error;
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic) num_threads(threads)
+    #endif
+    for (size_t i = 0; i < n; ++i) {
+        try {
+            fn(i);
+        } catch (...) {
+            #ifdef _OPENMP
+            #pragma omp critical(indexed_error)
+            #endif
+            { if (!error) error = std::current_exception(); }
+        }
+    }
+    if (error) std::rethrow_exception(error);
+}
+
+// One complete pass over the reads of a sample, lane after lane, in batches
+// that a team of threads works on while the next batch is read.
+class ReadPass {
+public:
+    ReadPass(const std::vector<std::string>& r1, const std::vector<std::string>& r2, int threads, bool compact, bool names)
+        : r1_(r1), r2_(r2), pe_(!r2.empty()), names_(names),
+          compact_(compact), batch_(compact ? 16384U : 65536U), bases_(compact ? (16ULL << 20) : (64ULL << 20)), threads_(std::max(1, threads)) {}
+    ReadPass(const ReadPass&) = delete;
+    ReadPass& operator=(const ReadPass&) = delete;
+    ~ReadPass() { close(); }
+
+    // Logical lanes of record work, including the small thread-count case.
+    // Actual participants are capped separately below.
+    size_t workers() const noexcept {
+        #ifdef _OPENMP
+        return static_cast<size_t>((threads_ >= 4) ? std::max(1, threads_ - (pe_ ? 2 : 1)) : threads_);
+        #else
+        return 1;
+        #endif
+    }
+    bool open(std::string& err) { return open_lane(0, err); }
+    lit::InputTeam& team() noexcept { return executor_; }
+    // Both mates of a sample share one format per file; see fastq().
+    bool fastq(int mate) const noexcept { return fastq_[mate]; }
+
+    // Optionally warm the page cache with the index section that is needed next.
+    void warm_next(int fd, uint64_t offset, uint64_t bytes) { warm_fd_ = fd; warm_offset_ = offset; warm_bytes_ = bytes; }
+
+    // fn(mate 1 reads, mate 2 reads or null, count) for every batch. The lane
+    // opened by open() is read first. Returns false with a message on bad input.
+    template<class Fn>
+    bool each_batch(Fn fn, std::string& err) {
+        for (size_t lane = 0; lane < r1_.size(); ++lane) {
+            if (lane && !open_lane(lane, err)) return false;
+            start();
+            for (int turn = 0;;) {
+                const lit::SeqArena* a = nullptr;
+                const lit::SeqArena* b = nullptr;
+                const int state = acquire(turn, a, b, err);
+                if (state < 0) return false;
+                if (state == 0) break;
+                if (!formats(*a, b, err)) return false;
+                fn(*a, b, a->recs.size());
+                release(turn);
+            }
+            finish_lane();
+        }
+        return true;
+    }
+    void close() {
+        warm_.cancel.store(true, std::memory_order_relaxed);
+        finish_lane();
+        executor_.close();
+    }
+
+private:
+    const std::vector<std::string>& r1_;
+    const std::vector<std::string>& r2_;
+    const bool pe_, names_, compact_;
+    const size_t batch_, bases_;
+    const int threads_;
+    bool fastq_[2] = {true, true};
+    bool seen_ = false, started_ = false;
+    int warm_fd_ = -1;
+    uint64_t warm_offset_ = 0, warm_bytes_ = 0;
+    // Lifetime order: producers, worker team, then its optional cache task.
+    ReadAhead warm_;
+    lit::InputTeam executor_;
+    std::unique_ptr<lit::SeqReader> reader_[2];
+    std::unique_ptr<AsyncArenaStream> stream_[2];
+    lit::SeqArena arena_[2];
+
+    int sources() const noexcept { return pe_ ? 2 : 1; }
+    const std::string& path(size_t lane, int mate) const { return mate ? r2_[lane] : r1_[lane]; }
+
+    bool open_lane(size_t lane, std::string& err) {
+        for (int m = 0; m < sources(); ++m) {
+            reader_[m] = std::make_unique<lit::SeqReader>();
+            if (!reader_[m]->open(path(lane, m), err)) return false;
+        }
+        return true;
+    }
+    void start() {
+        // Count the coordinator: give each stream a parser only if one thread
+        // remains for record work. A second thread per stream permits overlap
+        // between standard (non-split) decompression and parsing.
+        if (threads_ > sources()) {
+            const bool split = threads_ > 2 * sources();
+            // Splitting gzip costs about as much work as the reads themselves,
+            // so at most half the threads can usefully decompress at once.
+            // A streamed run also bounds their number: an interval of reads takes a few MiB.
+            const int share = threads_ / (2 * sources());
+            const size_t inflate = 1 + static_cast<size_t>(compact_ ? std::clamp(share / 2, 3, 8) : std::max(share, 3));
+            for (int m = 0; m < sources(); ++m) {
+                stream_[m] = std::make_unique<AsyncArenaStream>();
+                stream_[m]->start(reader_[m].get(), batch_, bases_, names_, !pe_, split, executor_, inflate);
+            }
+        } else {
+            for (int m = 0; m < sources(); ++m) arena_[m].recs.reserve(batch_);
+        }
+        if (started_) return;
+        started_ = true;
+        #ifdef _OPENMP
+        int producers = 0;
+        for (const auto& s : stream_) if (s) producers += s->threads();
+        executor_.start(std::max(1, threads_ - producers));
+        if (warm_fd_ >= 0) {
+            warm_.start(executor_, warm_fd_, warm_offset_, warm_bytes_, reader_[0]->fd(), pe_ ? reader_[1]->fd() : -1, pe_);
+        }
+        #endif
+    }
+    void finish_lane() {
+        for (auto& s : stream_) s.reset();
+        for (auto& a : arena_) a.release();
+        for (auto& r : reader_) r.reset();
+    }
+    int acquire(int turn, const lit::SeqArena*& a, const lit::SeqArena*& b, std::string& err) {
+        bool ok[2] = {true, true};
+        std::string why[2];
+        const lit::SeqArena* got[2] = {nullptr, nullptr};
+        for (int m = 0; m < sources(); ++m) {
+            if (stream_[m]) {
+                got[m] = &stream_[m]->acquire(turn, ok[m], why[m]);
+            } else {
+                ok[m] = reader_[m]->fill_arena(arena_[m], batch_, bases_, names_, !pe_, why[m]);
+                arena_[m].is_fastq = reader_[m]->is_fastq();
+                got[m] = &arena_[m];
+            }
+        }
+        a = got[0];
+        b = got[1];
+        if (!ok[0] || !ok[1]) { err = !ok[0] ? why[0] : why[1]; return -1; }
+        if (pe_ && a->recs.size() != b->recs.size()) { err = "mismatched R1/R2 read counts"; return -1; }
+        return a->recs.empty() ? 0 : 1;
+    }
+    void release(int& turn) {
+        if (stream_[0]) {
+            for (int m = 0; m < sources(); ++m) stream_[m]->release(turn);
+            turn ^= 1;
+            return;
+        }
+        constexpr size_t MAX_KEEP_BYTES = 64ULL << 20;
+        for (int m = 0; m < sources(); ++m) {
+            if (arena_[m].data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(arena_[m].data); arena_[m].data_len = 0; }
+        }
+    }
+    bool formats(const lit::SeqArena& a, const lit::SeqArena* b, std::string& err) {
+        const bool now[2] = {a.is_fastq, b ? b->is_fastq : a.is_fastq};
+        if (seen_ && names_ && (now[0] != fastq_[0] || now[1] != fastq_[1])) { err = "lanes of one sample mix FASTQ and FASTA"; return false; }
+        fastq_[0] = now[0];
+        fastq_[1] = now[1];
+        seen_ = true;
+        return true;
+    }
+};
+
+} // namespace pdetail
+
+// The open index and what every sample of a run shares.
+struct IndexSession {
+    IndexMode active_mode = IndexMode::AUTO;
+    bool stream_compact = false;
+    MappedIndex idx;
+    std::unique_ptr<linked::LinkedIndex> markers;
+    rx::Catalogue rx_cat;
+    size_t samples = 1; // in this run
+    std::string amr_status = "no_amr_in_index";
+    std::string amr_warning;
+
+    // Resolve mmap vs stream mode from available RAM vs index size, then validate & open the
+    // Format v4 index BEFORE touching any reads (so empty FASTQ + missing/corrupt/legacy index -> clean exit 2!).
+    int open(const ProfileConfig& cfg) {
+        active_mode = cfg.index_mode;
+        {
+            struct stat idx_st {};
+            const uint64_t idx_fsize = (::stat(cfg.index_path.c_str(), &idx_st) == 0 && S_ISREG(idx_st.st_mode))
+                ? static_cast<uint64_t>(idx_st.st_size) : 0ULL;
+            if (active_mode == IndexMode::AUTO) {
+                if (cfg.stripe_count_override == 1U) {
+                    active_mode = IndexMode::MMAP;
+                } else if (cfg.stripe_count_override >= 16U) {
+                    active_mode = IndexMode::STREAM;
+                } else {
+                    const uint64_t avail_ram = pdetail::get_available_ram_bytes();
+                    if (avail_ram > 0ULL) {
+                        active_mode = (idx_fsize <= avail_ram / 2ULL) ? IndexMode::MMAP : IndexMode::STREAM;
+                    } else {
+                        active_mode = (idx_fsize <= (256ULL << 20)) ? IndexMode::MMAP : IndexMode::STREAM;
+                    }
+                }
+            }
+        }
+        stream_compact = (active_mode == IndexMode::STREAM);
+        if (stream_compact) {
+        #if defined(__GLIBC__) && defined(M_ARENA_MAX)
+            if (std::getenv("MALLOC_ARENA_MAX") == nullptr) (void)::mallopt(M_ARENA_MAX, 4);
+        #endif
+        }
+
+        std::string err;
+        if (!idx.open(cfg.index_path, err, /*map_main_body=*/false, /*copy_host=*/stream_compact)) {
+            std::cerr << "error: " << err << "\n";
+            return lit::EXIT_INPUT_ERR;
+        }
+        markers = std::make_unique<linked::LinkedIndex>(idx);
+        const uint32_t na = idx.hdr.n_amr;
+        if (idx.hdr.has_amr && na > 0U) {
+            std::string rx_err;
+            if (!rx_cat.load_from_index(idx.amr_tail_ptr, idx.amr_tail_len, na, idx.amr,
+                                        idx.str_pool, static_cast<size_t>(idx.hdr.str_pool_bytes), amr_warning, rx_err)) {
+                std::cerr << "error: " << rx_err << "\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+            if (!amr_warning.empty()) {
+                std::cerr << "warning: " << amr_warning << "\n";
+                amr_status = "skipped_legacy_unmatched";
+            } else {
+                amr_status = "ok";
+            }
+        }
+        return lit::EXIT_OK;
+    }
+};
+
+// One sample on its way through a run. The stages are called in the order in
+// which they are declared; between them the caller joins the queries of all
+// samples against the index.
+class SampleRun {
+public:
+    SampleRun(const ProfileConfig& config, IndexSession& index)
+        : cfg(config), session(index), idx(index.idx), rx_cat(index.rx_cat), rx_readout(index.rx_cat) {}
+    SampleRun(const SampleRun&) = delete;
+    SampleRun& operator=(const SampleRun&) = delete;
+
+    // Refuse unsafe output paths and malformed lane lists before any work starts.
+    int prepare();
+    // First pass over the reads: host filter, landmark queries, AMR windows.
+    int ingest(int threads);
+    linked::Source source() { return {&observations, any_multi_sp}; }
+    // Presence and identity from the joined evidence; decides which species need strain resolution.
+    void analyze(linked::Evidence&& evidence);
+    struct StrainTask { uint32_t sp; double landmarks; };
+    std::vector<StrainTask> strain_tasks() const;
+    linked::StrainRequest strain_request(const std::vector<uint32_t>& batch, bool last);
+    void solve_strains(const std::vector<uint32_t>& batch, std::vector<linked::MultiStrainPage>& ms_pages, int threads);
+    // Attribution among relatives that stay above species rank.
+    void settle();
+    // Second pass over the reads, with the owner of every center of a found genome.
+    bool wants_reads() const noexcept { return need_emit; }
+    std::vector<uint8_t> found_genomes() const;
+    linked::IntegerPages& owner_map() noexcept { return owners; }
+    int emit_reads(int threads);
+    // Taxonomy, AMR and all files.
+    int report(int threads);
+
+    uint64_t input_bytes() const;
+    static constexpr uint64_t bytes_per_genome = 2 * sizeof(linked::Row) + 2 * sizeof(linked::Observation);
+
+    const ProfileConfig cfg;
+
+private:
+    IndexSession& session;
+    const MappedIndex& idx;
+    const rx::Catalogue& rx_cat;
+    const std::chrono::steady_clock::time_point t_start = std::chrono::steady_clock::now();
+    std::vector<std::string> r1, r2;
     const bool is_pe = !cfg.r2_path.empty();
+    const bool need_emit = cfg.emit_unclassified || cfg.emit_reads || cfg.emit_nonhost;
     const double alpha_fdr = cfg.alpha;
+    uint32_t ng = 0, ns = 0, na = 0;
+    bool has_host = false, has_amr = false;
+    pdetail::HostRule host_rule;
+
+    std::string path(const char* name) const { return cfg.out_dir + "/" + name; }
+
+    // First pass.
+    uint64_t n_reads_input = 0ULL, n_bases_input = 0ULL;
+    uint64_t n_reads_host = 0ULL, n_reads_lc = 0ULL;
+    uint64_t n_reads_micro = 0ULL, n_reads_uncls = 0ULL;
+    uint64_t global_qerr_fp = 0ULL, global_qerr_cnt = 0ULL;
+    uint64_t stat_spill_bytes = 0ULL;
+    std::vector<linked::Queries> observations;
+    bool any_multi_sp = false;
+    rx::Readout rx_readout;
+    // Bounded sparse (aid, score) -> count histogram (O(active_genes * distinct_scores) RAM, never O(n_reads)!)
+    std::unordered_map<uint64_t, uint32_t> rx_raw_hist;
+    std::vector<std::vector<std::pair<int, std::vector<uint32_t>>>> th_amr_frags;
+    uint32_t amr_ids_per_lane = 1; // fragment ids are divided evenly among the lanes
+    std::array<uint8_t, pdetail::ThreadScratch::MIC_HLL_M> tot_mic_hll{};
+
+    // Evidence.
+    linked::Evidence ev;
+    linked::Inference fit;
+    std::vector<uint64_t> s_raw_best, a_raw_best;
+    std::unordered_map<pdetail::AmrHostEcKey, pdetail::AmrHostEcVal, pdetail::AmrHostEcKeyHash> amr_host_ec_map;
+    uint64_t pe_both_sp = 0ULL, pe_diff_sp = 0ULL;
+    std::vector<uint64_t> pe_sp_cnt;
+    double eps_hat = 0.0, eps_lo = 0.0, eps_hi = 0.0;
+    EmResult em;
+    std::vector<double> sp_em_reads, sp_em_bases;
+    std::vector<std::vector<uint32_t>> sp_members;
+    std::vector<AniEstimate> g_ani;
+    std::vector<double> g_uniq_best, g_uniq_st;
+    std::vector<uint32_t> g_obs_bins_best;
+    double total_decoy_uniq = 0.0, r_bg_decoy = 0.0;
+    double tot_mic_em_xtalk = 0.0, amr_q_bp_eff = 0.0, mu_xtalk = 0.0;
+    std::vector<pdetail::SpEval> sp_eval;
+    std::vector<uint64_t> lof_filtered_taxids;
+    std::vector<double> sp_abund_scale;
+    std::vector<uint8_t> g_called;
+    std::vector<double> g_qval;
+    std::vector<uint8_t> sp_strain_unresolved;
+
+    // Strain resolution.
+    std::vector<uint32_t> need_ms_sp;
+    std::vector<uint32_t> sp_cand_cnt;
+    std::vector<uint8_t> g_is_cand, batch_mask, g_active;
+
+    // Second pass.
+    linked::IntegerPages owners{linked::buckets};
+    lit::StagedFile reads_file;
+    std::array<lit::BlockGzip, 2> unclassified_files, nonhost_files;
+};
+
+inline int SampleRun::prepare() {
     if (!std::isfinite(alpha_fdr) || alpha_fdr <= 0.0 || alpha_fdr >= 0.5) {
         std::cerr << "error: invalid --alpha value (expected finite float in (0, 0.5))\n";
         return lit::EXIT_INPUT_ERR;
@@ -634,6 +1078,21 @@ inline int profile_reads(const ProfileConfig& cfg) {
         std::cerr << "error: invalid --min-raw-uniformity value (expected finite float in [0, 1])\n";
         return lit::EXIT_INPUT_ERR;
     }
+    r1 = pdetail::split_lanes(cfg.r1_path);
+    if (is_pe) r2 = pdetail::split_lanes(cfg.r2_path);
+    if (is_pe && r1.size() != r2.size()) {
+        std::cerr << "error: --r1 lists " << r1.size() << " lane(s) but --r2 lists " << r2.size() << "\n";
+        return lit::EXIT_INPUT_ERR;
+    }
+    for (const auto* list : {&r1, &r2}) {
+        for (const auto& p : *list) {
+            if (p.empty()) { std::cerr << "error: empty path in a list of lanes\n"; return lit::EXIT_INPUT_ERR; }
+            if (p == "-" && (is_pe || r1.size() > 1U)) {
+                std::cerr << "error: standard input ('-') holds one single-end stream\n";
+                return lit::EXIT_INPUT_ERR;
+            }
+        }
+    }
 
     // 1. Validate output safety FIRST (strip trailing slashes so POSIX lstat("symlink/") cannot bypass -> exit 3).
     std::string out_dir_chk = cfg.out_dir;
@@ -642,104 +1101,74 @@ inline int profile_reads(const ProfileConfig& cfg) {
         std::cerr << "error: refusing symlink out-dir: " << cfg.out_dir << "\n";
         return lit::EXIT_SAFETY_ERR;
     }
-    std::string p_species = cfg.out_dir + "/species.tsv";
-    std::string p_strains = cfg.out_dir + "/strains.tsv";
-    std::string p_tax = cfg.out_dir + "/taxonomy.tsv";
-    std::string p_amr = cfg.out_dir + "/amr.tsv";
-    std::string p_sum = cfg.out_dir + "/summary.json";
-    std::string p_uncls = cfg.out_dir + "/unclassified.fastq.gz";
-    std::string p_reads = cfg.out_dir + "/reads.tsv";
-    for (const auto& p : {p_species, p_strains, p_tax, p_amr, p_sum}) {
-        if (lit::is_symlink_path(p)) {
-            std::cerr << "error: refusing symlink output file: " << p << "\n";
+    std::vector<std::string> outputs{"species.tsv", "strains.tsv", "taxonomy.tsv", "amr.tsv", "summary.json"};
+    if (cfg.formats.kreport) outputs.push_back("report.kreport");
+    if (cfg.formats.mpa) outputs.push_back("profile.mpa");
+    if (cfg.formats.cami) outputs.push_back("profile.cami");
+    if (cfg.emit_reads) outputs.push_back("reads.tsv");
+    for (const bool fastq : {true, false}) {
+        for (int m = 0; m < (is_pe ? 2 : 1); ++m) {
+            if (cfg.emit_unclassified) outputs.push_back(pdetail::read_file_name("unclassified", is_pe, m, fastq));
+            if (cfg.emit_nonhost) outputs.push_back(pdetail::read_file_name("nonhost", is_pe, m, fastq));
+        }
+    }
+    for (const auto& name : outputs) {
+        if (lit::is_symlink_path(path(name.c_str()))) {
+            std::cerr << "error: refusing symlink output file: " << path(name.c_str()) << "\n";
             return lit::EXIT_SAFETY_ERR;
         }
     }
-    if ((cfg.emit_unclassified && lit::is_symlink_path(p_uncls)) ||
-        (cfg.emit_reads && lit::is_symlink_path(p_reads))) {
-        std::cerr << "error: refusing symlink optional output file\n";
-        return lit::EXIT_SAFETY_ERR;
-    }
 
-    // 2. Resolve mmap vs stream mode from available RAM vs index size, then validate & open Format v4 index
-    //    BEFORE touching FASTQ (so empty FASTQ + missing/corrupt/legacy index -> clean exit 2!).
-    const bool need_emit = (cfg.emit_unclassified || cfg.emit_reads);
-    IndexMode active_mode = cfg.index_mode;
-    {
-        struct stat idx_st {};
-        const uint64_t idx_fsize = (::stat(cfg.index_path.c_str(), &idx_st) == 0 && S_ISREG(idx_st.st_mode))
-            ? static_cast<uint64_t>(idx_st.st_size) : 0ULL;
-        if (active_mode == IndexMode::AUTO) {
-            if (cfg.stripe_count_override == 1U) {
-                active_mode = IndexMode::MMAP;
-            } else if (cfg.stripe_count_override >= 16U) {
-                active_mode = IndexMode::STREAM;
-            } else {
-                const uint64_t avail_ram = pdetail::get_available_ram_bytes();
-                if (avail_ram > 0ULL) {
-                    active_mode = (idx_fsize <= avail_ram / 2ULL) ? IndexMode::MMAP : IndexMode::STREAM;
-                } else {
-                    active_mode = (idx_fsize <= (256ULL << 20)) ? IndexMode::MMAP : IndexMode::STREAM;
+    if (need_emit) {
+        for (const auto* list : {&r1, &r2}) {
+            for (const auto& p : *list) {
+                if (!pdetail::is_regular_input_file(p)) {
+                    std::cerr << "error: per-read output (--emit-reads, --emit-unclassified, --emit-nonhost) reads the input twice and requires regular seekable input files\n";
+                    return lit::EXIT_INPUT_ERR;
                 }
             }
         }
-        if (need_emit) {
-            if (!pdetail::is_regular_input_file(cfg.r1_path) ||
-                (is_pe && !pdetail::is_regular_input_file(cfg.r2_path))) {
-                std::cerr << "error: --emit-reads/--emit-unclassified requires regular seekable input files\n";
-                return lit::EXIT_INPUT_ERR;
-            }
+    }
+    return lit::EXIT_OK;
+}
+
+inline uint64_t SampleRun::input_bytes() const {
+    uint64_t total = 0;
+    for (const auto* list : {&r1, &r2}) {
+        for (const auto& p : *list) {
+            struct stat st {};
+            if (::stat(p.c_str(), &st) == 0) total += static_cast<uint64_t>(st.st_size);
         }
     }
-    const bool stream_compact = (active_mode == IndexMode::STREAM);
-    if (stream_compact) {
-        #if defined(__GLIBC__) && defined(M_ARENA_MAX)
-        if (std::getenv("MALLOC_ARENA_MAX") == nullptr) (void)::mallopt(M_ARENA_MAX, 4);
-        #endif
-    }
+    return total;
+}
 
-    MappedIndex idx;
+inline int SampleRun::ingest(int threads) {
+    ng = idx.hdr.n_genomes;
+    ns = idx.hdr.n_species;
+    na = idx.hdr.n_amr;
+    has_host = idx.host_bloom.valid;
+    has_amr = !rx_cat.genes.empty();
+    host_rule = pdetail::HostRule(has_host, idx.hdr.host_fpr);
+    if (cfg.emit_nonhost && !has_host) {
+        std::cerr << "error: --emit-nonhost needs an index built with --host\n";
+        return lit::EXIT_INPUT_ERR;
+    }
     std::string err;
-    if (!idx.open(cfg.index_path, err, /*map_main_body=*/false, /*copy_host=*/stream_compact)) {
+    pdetail::ReadPass pass(r1, r2, threads, session.stream_compact, false);
+    if (!pass.open(err)) {
         std::cerr << "error: " << err << "\n";
         return lit::EXIT_INPUT_ERR;
     }
-    auto markers = std::make_unique<linked::LinkedIndex>(idx);
-
-    // 3. Open input FASTQ/FASTA reader(s).
-    lit::SeqReader sr1, sr2;
-    if (!sr1.open(cfg.r1_path, err)) {
-        std::cerr << "error: " << err << "\n";
-        return lit::EXIT_INPUT_ERR;
+    const int drc = lit::ensure_dir_no_symlink(cfg.out_dir);
+    if (drc != lit::EXIT_OK) {
+        std::cerr << "error: cannot prepare out-dir: " << cfg.out_dir << "\n";
+        return drc;
     }
-    if (is_pe && !sr2.open(cfg.r2_path, err)) {
-        std::cerr << "error: " << err << "\n";
-        return lit::EXIT_INPUT_ERR;
+    if (session.samples == 1U && r1.size() == 1U) {
+        pass.warm_next(session.markers->fd, session.markers->base_off + linked::data_offset,
+                       session.markers->head.words * sizeof(uint64_t));
     }
-
-    // 4. Prepare per-entity metadata, AMR catalogue, and optional output guards.
-    const uint32_t ng = idx.hdr.n_genomes;
-    const uint32_t ns = idx.hdr.n_species;
-    const uint32_t na = idx.hdr.n_amr;
-    rx::Catalogue rx_cat;
-    std::string amr_status = "no_amr_in_index";
-    std::string amr_warning;
-    if (idx.hdr.has_amr && na > 0U) {
-        std::string rx_err;
-        if (!rx_cat.load_from_index(idx.amr_tail_ptr, idx.amr_tail_len, na, idx.amr,
-                                    idx.str_pool, static_cast<size_t>(idx.hdr.str_pool_bytes), amr_warning, rx_err)) {
-            std::cerr << "error: " << rx_err << "\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        if (!amr_warning.empty()) {
-            std::cerr << "warning: " << amr_warning << "\n";
-            amr_status = "skipped_legacy_unmatched";
-        } else {
-            amr_status = "ok";
-        }
-    }
-    rx::Readout rx_readout(rx_cat);
-    uint64_t rx_frag_base = 0ULL;
 
     uint64_t neg_log1mp_fp[256];
     for (int i = 0; i < 256; ++i) {
@@ -748,126 +1177,22 @@ inline int profile_reads(const ProfileConfig& cfg) {
         neg_log1mp_fp[i] = static_cast<uint64_t>(std::llround(-std::log1p(-pq) * 1e9));
     }
 
-    std::vector<uint64_t> s_raw_best(ns, 0ULL);
-    std::vector<uint64_t> a_raw_best(na, 0ULL);
-    std::array<uint8_t, pdetail::ThreadScratch::MIC_HLL_M> tot_mic_hll{};
-    std::unordered_map<pdetail::AmrHostEcKey, pdetail::AmrHostEcVal, pdetail::AmrHostEcKeyHash> amr_host_ec_map;
-    uint64_t pe_both_sp = 0ULL, pe_diff_sp = 0ULL;
-    std::vector<uint64_t> pe_sp_cnt(ns, 0ULL);
-
-    uint64_t n_reads_input = 0ULL, n_bases_input = 0ULL;
-    uint64_t n_reads_host = 0ULL, n_reads_lc = 0ULL;
-    uint64_t n_reads_micro = 0ULL, n_reads_uncls = 0ULL;
-    uint64_t global_qerr_fp = 0ULL, global_qerr_cnt = 0ULL;
-
-    int drc = lit::ensure_dir_no_symlink(cfg.out_dir);
-    if (drc != lit::EXIT_OK) {
-        std::cerr << "error: cannot prepare out-dir: " << cfg.out_dir << "\n";
-        return drc;
-    }
-    std::string pid_s = std::to_string(static_cast<long long>(getpid()));
-    std::string uncls_tmp = p_uncls + ".tmp." + pid_s;
-    std::string reads_tmp = p_reads + ".tmp." + pid_s;
-    lit::StrictGzWriter gz_uncls;
-    FILE* fp_reads = nullptr;
-    auto cleanup_opt = [&]() {
-        if (gz_uncls.is_open()) gz_uncls.abort_close();
-        if (fp_reads) { std::fclose(fp_reads); fp_reads = nullptr; }
-        if (cfg.emit_unclassified) ::unlink(uncls_tmp.c_str());
-        if (cfg.emit_reads) ::unlink(reads_tmp.c_str());
-    };
-    auto open_opt_outputs = [&]() -> int {
-        if (cfg.emit_unclassified && !gz_uncls.is_open()) {
-            if (lit::is_symlink_path(uncls_tmp)) return lit::EXIT_SAFETY_ERR;
-            if (!gz_uncls.open(uncls_tmp, 1)) { std::cerr << "error: cannot open unclassified.fastq.gz tmp\n"; return lit::EXIT_INPUT_ERR; }
-        }
-        if (cfg.emit_reads && !fp_reads) {
-            if (lit::is_symlink_path(reads_tmp)) { cleanup_opt(); return lit::EXIT_SAFETY_ERR; }
-            fp_reads = std::fopen(reads_tmp.c_str(), "wb");
-            if (!fp_reads) { cleanup_opt(); std::cerr << "error: cannot open reads.tsv tmp\n"; return lit::EXIT_INPUT_ERR; }
-            std::fputs("read_id\tstatus\ttop_species_taxid\ttop_genome_id\tn_seeds\n", fp_reads);
-        }
-        return lit::EXIT_OK;
-    };
-
-    // 5. Batched Pass-1 streaming loop with persistent arena readers.
-    const size_t batch_cap = stream_compact ? 16384U : 65536U;
-    const size_t BATCH_MAX_BASES = stream_compact ? (16ULL << 20) : (64ULL << 20);
-    const int nthreads = std::max(1, cfg.threads);
-    #ifdef _OPENMP
-    // Retain the established number of logical lanes, including the small
-    // thread-count case. Cap actual participants separately below.
-    const int nworkers = (nthreads >= 4) ? std::max(1, nthreads - (is_pe ? 2 : 1)) : nthreads;
-    #else
-    const int nworkers = 1;
-    #endif
-    // Count the coordinator: give each stream a parser only if one thread
-    // remains for record work. A second thread per stream permits overlap
-    // between standard (non-split) decompression and parsing.
-    const int sources = is_pe ? 2 : 1;
-    const bool use_async_io = nthreads > sources;
-    const bool split = nthreads > 2 * sources;
-
-    // Lifetime order: producers, worker team, then its optional cache task.
-    pdetail::ReadAhead next_pass;
-    lit::InputTeam executor;
-    pdetail::AsyncArenaStream async_r1, async_r2;
-    lit::SeqArena sync_a1, sync_a2;
-    if (use_async_io) {
-        async_r1.start(&sr1, batch_cap, BATCH_MAX_BASES, false, !is_pe, split, executor);
-        if (is_pe) async_r2.start(&sr2, batch_cap, BATCH_MAX_BASES, false, false, split, executor);
-    } else {
-        sync_a1.recs.reserve(batch_cap);
-        if (is_pe) sync_a2.recs.reserve(batch_cap);
-    }
-
-    #ifdef _OPENMP
-    executor.start(std::max(1, nthreads - async_r1.threads() - async_r2.threads()));
-    next_pass.start(executor, markers->fd, markers->base_off + linked::data_offset,
-                    markers->head.words * sizeof(uint64_t), sr1.fd(), sr2.fd(), is_pe);
-    #endif
-    std::vector<linked::Queries> observations(static_cast<size_t>(nworkers));
-    for (auto& q : observations) q.words.init(static_cast<size_t>(nworkers), cfg.stripe_ram_budget, stream_compact);
-    std::vector<std::vector<std::pair<int, std::vector<uint32_t>>>> th_amr_frags(static_cast<size_t>(nworkers));
-    struct ChimProbeRec {
-        uint64_t hk = 0ULL;
-        std::vector<uint64_t> k1, k2;
-        bool operator<(const ChimProbeRec& o) const {
-            if (hk != o.hk) return hk < o.hk;
-            if (k1 != o.k1) return k1 < o.k1;
-            return k2 < o.k2;
-        }
-    };
-    static constexpr size_t MAX_CHIM_PROBES = 4096U;
-    std::vector<std::vector<ChimProbeRec>> th_chim_heap(static_cast<size_t>(nworkers));
-    std::vector<pdetail::ThreadScratch> tscratch(static_cast<size_t>(nworkers));
+    const size_t nworkers = pass.workers();
+    observations = std::vector<linked::Queries>(nworkers);
+    for (auto& q : observations) q.words.init(nworkers, cfg.stripe_ram_budget, session.stream_compact);
+    th_amr_frags.resize(nworkers);
+    amr_ids_per_lane = (1U << 30U) / static_cast<uint32_t>(nworkers);
+    std::vector<std::vector<pdetail::ChimProbeRec>> th_chim_heap(nworkers);
+    std::vector<pdetail::ThreadScratch> tscratch(nworkers);
     for (auto& ts : tscratch) ts.bloom_q.reserve(1024);
+    uint64_t rx_frag_base = 0ULL;
 
-    const double host_fpr = idx.hdr.host_fpr;
-    const bool has_host = idx.host_bloom.valid;
-    const bool has_amr = !rx_cat.genes.empty();
     // B2-safe 2-stage Karlin-Altschul pre-filter: minimum possible threshold (q_bp = rx::WIN <= q_bp_eff)
     const int min_amr_score_pre = has_amr
         ? rx_cat.ka_min_score(static_cast<double>(rx::WIN), alpha_fdr)
         : rx::K;
-    // Bounded sparse (aid, score) -> count histogram (O(active_genes * distinct_scores) RAM, never O(n_reads)!)
-    std::unordered_map<uint64_t, uint32_t> rx_raw_hist;
-    const double host_p0 = std::clamp(host_fpr, 1e-6, 0.20);
-    const double host_min_frac = std::max(0.05, 5.0 * host_p0);
-    const double host_p0_slow = std::max(host_fpr, 0.002);
-    auto is_fast_host = [&](uint32_t hh_v, uint32_t he_v) noexcept -> bool {
-        if (!has_host || hh_v < 2U || he_v == 0U) return false;
-        const double frac = static_cast<double>(hh_v) / static_cast<double>(he_v);
-        return frac >= host_min_frac && log_binom_sf(hh_v, he_v, host_p0) < -11.5129;
-    };
-    auto is_soft_host = [&](uint32_t hh_v, uint32_t he_v) noexcept -> bool {
-        if (!has_host || hh_v < 1U || he_v == 0U) return false;
-        return host_llr(hh_v, he_v, host_fpr, 0.25) > 2.0 ||
-               (hh_v >= 2U && log_binom_sf(hh_v, he_v, host_p0_slow) < -6.9078);
-    };
-
-    uint64_t stat_spill_bytes = 0ULL;
-    const uint64_t stat_projected_bytes = 0ULL;
+    const auto is_fast_host = [this](uint32_t hits, uint32_t words) noexcept { return host_rule.fast(hits, words); };
+    const auto is_soft_host = [this](uint32_t hits, uint32_t words) noexcept { return host_rule.soft(hits, words); };
 
     struct TileState {
         std::array<uint8_t, pdetail::CLS_TILE> alive{};
@@ -878,54 +1203,6 @@ inline int profile_reads(const ProfileConfig& cfg) {
         std::array<pdetail::AmrFragLink, pdetail::CLS_TILE> amr_link{};
         uint32_t amr_link_mask = 0U;
         bool any_micro = false;
-    };
-
-    auto acquire_batch = [&](int cur_b, const lit::SeqArena*& pa1, const lit::SeqArena*& pa2,
-                             size_t& got1, std::string& rerr) -> int {
-        bool ok1 = true, ok2 = true;
-        std::string err1, err2;
-        if (use_async_io) {
-            pa1 = &async_r1.acquire(cur_b, ok1, err1);
-            if (is_pe) pa2 = &async_r2.acquire(cur_b, ok2, err2);
-        } else {
-            ok1 = sr1.fill_arena(sync_a1, batch_cap, BATCH_MAX_BASES, false, !is_pe, err1);
-            sync_a1.is_fastq = sr1.is_fastq();
-            pa1 = &sync_a1;
-            if (is_pe) {
-                ok2 = sr2.fill_arena(sync_a2, batch_cap, BATCH_MAX_BASES, false, false, err2);
-                sync_a2.is_fastq = sr2.is_fastq();
-                pa2 = &sync_a2;
-            }
-        }
-        got1 = pa1->recs.size();
-        const size_t got2 = is_pe ? pa2->recs.size() : 0;
-        if (!ok1 || (is_pe && !ok2)) { rerr = !ok1 ? err1 : err2; return -1; }
-        if (is_pe && got1 != got2) { rerr = "mismatched R1/R2 read counts"; return -1; }
-        return (got1 == 0) ? 0 : 1;
-    };
-    auto release_batch = [&](int& cur_b) {
-        if (use_async_io) {
-            async_r1.release(cur_b);
-            if (is_pe) async_r2.release(cur_b);
-            cur_b ^= 1;
-        } else {
-            constexpr size_t MAX_KEEP_BYTES = 64ULL << 20;
-            if (sync_a1.data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(sync_a1.data); sync_a1.data_len = 0; }
-            if (is_pe && sync_a2.data.capacity() > MAX_KEEP_BYTES) { std::vector<char>().swap(sync_a2.data); sync_a2.data_len = 0; }
-        }
-    };
-    auto close_readers = [&]() {
-        next_pass.cancel.store(true, std::memory_order_relaxed);
-        if (use_async_io) {
-            async_r1.shutdown();
-            if (is_pe) async_r2.shutdown();
-        } else {
-            sync_a1.release();
-            sync_a2.release();
-        }
-        executor.close();
-        sr1.close();
-        if (is_pe) sr2.close();
     };
 
     constexpr uint32_t min_eligible = 2U;
@@ -1103,27 +1380,13 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
     };
 
-    int cur_buf = 0;
-    while (true) {
-        const lit::SeqArena* pa1 = nullptr;
-        const lit::SeqArena* pa2 = nullptr;
-        size_t got1 = 0;
-        std::string rerr;
-        const int brc = acquire_batch(cur_buf, pa1, pa2, got1, rerr);
-        if (brc < 0) {
-            close_readers();
-            cleanup_opt();
-            std::cerr << "error reading input: " << rerr << "\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        if (brc == 0) break;
-        const lit::SeqArena& a1 = *pa1;
+    const bool read = pass.each_batch([&](const lit::SeqArena& a1, const lit::SeqArena* pa2, size_t got1) {
         const size_t n_tiles = (got1 + pdetail::CLS_TILE - 1) / pdetail::CLS_TILE;
 
         // Logical lanes retain the original static, round-robin chunk order;
         // no two workers can concurrently edit one lane's scratch or spool.
         auto chunk = [&](size_t start) {
-            const size_t tid = (start / lit::InputTeam::chunk) % static_cast<size_t>(nworkers);
+            const size_t tid = (start / lit::InputTeam::chunk) % nworkers;
             auto& ts = tscratch[static_cast<size_t>(tid)];
             auto& q = observations[static_cast<size_t>(tid)];
             auto& afrags = th_amr_frags[static_cast<size_t>(tid)];
@@ -1154,11 +1417,11 @@ inline int profile_reads(const ProfileConfig& cfg) {
                     if (has_amr && ((st.amr_link_mask >> k) & 1ULL) != 0ULL && st.amr_link[k].a_len > 0U) {
                         const auto& fl = st.amr_link[k];
                         const uint32_t local_id = static_cast<uint32_t>(afrags.size());
-                        if (local_id < (1U << 20U) && static_cast<uint32_t>(tid) < (1U << 10U)) {
+                        if (local_id < amr_ids_per_lane) {
                             afrags.emplace_back(fl.top_sc, std::vector<uint32_t>(
                                 ts.tile_amr_alleles.begin() + fl.a_off,
                                 ts.tile_amr_alleles.begin() + fl.a_off + fl.a_len));
-                            afid = (static_cast<uint32_t>(tid) << 20) | local_id;
+                            afid = static_cast<uint32_t>(tid) * amr_ids_per_lane + local_id;
                         }
                     }
                     const uint32_t qlo0 = (afid != UINT32_MAX) ? st.amr_link[k].q_lo[0] : UINT32_MAX;
@@ -1168,8 +1431,8 @@ inline int profile_reads(const ProfileConfig& cfg) {
                     if (afid == UINT32_MAX && has_amr && is_pe && (st.mate_ok[k] == 3U) && mh != 0ULL) {
                         const uint64_t hk_ch = lit::splitmix64(mh);
                         auto& heap = th_chim_heap[static_cast<size_t>(tid)];
-                        if (heap.size() < MAX_CHIM_PROBES || hk_ch <= heap.front().hk) {
-                            ChimProbeRec rec;
+                        if (heap.size() < pdetail::MAX_CHIM_PROBES || hk_ch <= heap.front().hk) {
+                            pdetail::ChimProbeRec rec;
                             rec.hk = hk_ch;
                             for (size_t j = 0; j < ts.s1[k].size(); ++j) {
                                 const uint64_t kk = ts.s1[k][j].hash >> KEY54_SHIFT;
@@ -1183,7 +1446,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                                 std::sort(rec.k1.begin(), rec.k1.end());
                                 std::sort(rec.k2.begin(), rec.k2.end());
                                 if (rec.k2 < rec.k1) std::swap(rec.k1, rec.k2);
-                                if (heap.size() < MAX_CHIM_PROBES) {
+                                if (heap.size() < pdetail::MAX_CHIM_PROBES) {
                                     heap.push_back(std::move(rec));
                                     std::push_heap(heap.begin(), heap.end());
                                 } else if (rec < heap.front()) {
@@ -1199,14 +1462,8 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 }
             }
         };
-        executor.run(n_tiles, static_cast<size_t>(nworkers), chunk);
-        if (!idx.host_bloom.readable()) {
-            close_readers();
-            cleanup_opt();
-            std::cerr << "error: cannot read host bitmap confirmation words\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        release_batch(cur_buf);
+        pass.team().run(n_tiles, nworkers, chunk);
+        if (!idx.host_bloom.readable()) throw std::runtime_error("cannot read host bitmap confirmation words");
         for (auto& ts : tscratch) {
             if (!ts.rx_wins.empty()) {
                 for (const auto& [fid, w] : ts.rx_wins) rx_readout.hold(fid, w);
@@ -1224,10 +1481,14 @@ inline int profile_reads(const ProfileConfig& cfg) {
             }
         }
         rx_frag_base += static_cast<uint64_t>(got1);
+    }, err);
+    pass.close();
+    if (!read) {
+        std::cerr << "error reading input: " << err << "\n";
+        return lit::EXIT_INPUT_ERR;
     }
-    close_readers();
 
-    // 6. Merge associative Pass-1 thread sums & release Pass-1 scratch + 512 MiB host Bloom before Pass 2!
+    // 6. Merge associative Pass-1 thread sums & release Pass-1 scratch before Pass 2.
     for (auto& ts : tscratch) {
         ts.release_scratch();
         n_reads_input += ts.n_reads_input;
@@ -1243,29 +1504,25 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
     }
     std::vector<pdetail::ThreadScratch>().swap(tscratch);
-    if (!need_emit) idx.release_host_and_amr();
     pdetail::trim_heap();
-
-    // 7. Pass 2: single-pass landmark join + censored-extension inference + AMR host linkage + strains + emit.
-    linked::Experiment sample{n_reads_input, n_bases_input, n_reads_micro, n_reads_host, n_reads_lc,
-        global_qerr_fp, global_qerr_cnt, 0ULL, 0ULL, 0ULL, is_pe ? 2ULL : 1ULL};
+    for (const auto& q : observations) if (!q.words.error.empty()) throw std::runtime_error(q.words.error);
     for (const auto& q : observations) if (q.words.spill) stat_spill_bytes += q.words.spill->off;
     if (has_amr && is_pe && !observations.empty()) {
-        std::vector<ChimProbeRec> all_chim;
+        std::vector<pdetail::ChimProbeRec> all_chim;
         for (auto& h : th_chim_heap) {
             for (auto& r : h) all_chim.push_back(std::move(r));
-            std::vector<ChimProbeRec>().swap(h);
+            std::vector<pdetail::ChimProbeRec>().swap(h);
         }
         if (!all_chim.empty()) {
             std::sort(all_chim.begin(), all_chim.end());
-            if (all_chim.size() > MAX_CHIM_PROBES) all_chim.resize(MAX_CHIM_PROBES);
+            if (all_chim.size() > pdetail::MAX_CHIM_PROBES) all_chim.resize(pdetail::MAX_CHIM_PROBES);
             for (uint32_t ci = 0; ci < static_cast<uint32_t>(all_chim.size()); ++ci) {
                 for (uint64_t kk : all_chim[ci].k1) observations[0].amr_probes.push_back({kk, linked::CHIM_PROBE_BIT | ci});
                 for (uint64_t kk : all_chim[ci].k2) observations[0].amr_probes.push_back({kk, linked::CHIM_PROBE_BIT | linked::CHIM_MATE1_BIT | ci});
             }
         }
     }
-    bool any_multi_sp = false;
+    any_multi_sp = false;
     {
         std::vector<uint32_t> sp_cnt_chk(ns, 0U);
         for (uint32_t g = 0; g < ng; ++g) {
@@ -1273,43 +1530,50 @@ inline int profile_reads(const ProfileConfig& cfg) {
             if (s < ns && ++sp_cnt_chk[s] >= 2U) { any_multi_sp = true; break; }
         }
     }
-    const auto ev = linked::collect(idx, *markers, observations, stream_compact, any_multi_sp);
+    return lit::EXIT_OK;
+}
+
+inline void SampleRun::analyze(linked::Evidence&& evidence) {
+    ev = std::move(evidence);
     stat_spill_bytes += ev.window_spill_bytes;
     std::vector<linked::Reference> reference(ng);
     for (uint32_t g = 0; g < ng; ++g) reference[g] = {idx.genomes[g].genome_bp, idx.genomes[g].species_idx};
-    const auto fit = linked::infer(sample, ev, reference, ns, alpha_fdr);
+    linked::Experiment sample{n_reads_input, n_bases_input, n_reads_micro, n_reads_host, n_reads_lc,
+        global_qerr_fp, global_qerr_cnt, 0ULL, 0ULL, 0ULL, is_pe ? 2ULL : 1ULL};
+    fit = linked::infer(sample, ev, reference, ns, alpha_fdr);
 
-    const double eps_hat = std::clamp(1.0 - fit.quality, 0.0, MAX_DNA_ERR_RATE);
-    const double eps_lo = eps_hat, eps_hi = eps_hat, eps_se = 0.0;
-    const char* eps_source = "molecule_overlap_phred";
-    EmResult em;
+    eps_hat = std::clamp(1.0 - fit.quality, 0.0, MAX_DNA_ERR_RATE);
+    eps_lo = eps_hi = eps_hat;
     em.est_bases.assign(ng, 0.0);
     em.est_reads.assign(ng, 0.0);
     em.converged = true;
 
-    std::vector<double> sp_em_reads(ns, 0.0), sp_em_bases(ns, 0.0);
-    std::vector<std::vector<uint32_t>> sp_members(ns);
-    std::vector<AniEstimate> g_ani(ng);
-    std::vector<double> g_uniq_best(ng, 0.0), g_uniq_sp(ng, 0.0), g_uniq_st(ng, 0.0);
-    std::vector<uint32_t> g_obs_bins_sp(ng, 0), g_obs_bins_best(ng, 0), g_obs_bins_st(ng, 0);
-    double total_decoy_uniq = 0.0;
+    sp_em_reads.assign(ns, 0.0);
+    sp_em_bases.assign(ns, 0.0);
+    sp_members.resize(ns);
+    g_ani.resize(ng);
+    g_uniq_best.assign(ng, 0.0);
+    g_uniq_st.assign(ng, 0.0);
+    g_obs_bins_best.assign(ng, 0);
+    s_raw_best.assign(ns, 0ULL);
+    a_raw_best.assign(na, 0ULL);
+    pe_sp_cnt.assign(ns, 0ULL);
     double neg_sites = 0.0, neg_hits = 0.0;
     for (uint32_t g = 0; g < ng; ++g) {
         sp_members[idx.genomes[g].species_idx].push_back(g);
         neg_sites += ev.values[g].negn; neg_hits += ev.values[g].negd;
         total_decoy_uniq += ev.values[g].negd;
         g_ani[g].ani = fit.genomes[g].identity;
-        g_uniq_best[g] = g_uniq_sp[g] = g_uniq_st[g] = ev.values[g].div;
-        g_obs_bins_sp[g] = g_obs_bins_best[g] = g_obs_bins_st[g] = static_cast<uint32_t>(ev.values[g].bins);
+        g_uniq_best[g] = g_uniq_st[g] = ev.values[g].div;
+        g_obs_bins_best[g] = static_cast<uint32_t>(ev.values[g].bins);
     }
     double tot_idx_bp = 0.0;
     for (uint32_t g = 0; g < ng; ++g) tot_idx_bp += static_cast<double>(idx.genomes[g].genome_bp);
-    const double r_bg_decoy = linked::quotient(
+    r_bg_decoy = linked::quotient(
         neg_hits + 1.0,
         std::max(tot_idx_bp, (neg_sites + 1.0) * linked::footprint));
 
     // Exact HLL-14 distinct microbial fragment count (100% invariant to verbatim PCR duplication).
-    double tot_mic_em_xtalk = 0.0;
     {
         constexpr double HLL_M = static_cast<double>(pdetail::ThreadScratch::MIC_HLL_M);
         constexpr double HLL_ALPHA = 0.7213 / (1.0 + 1.079 / HLL_M);
@@ -1325,7 +1589,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
     const double tot_mic_unique_bp = tot_mic_em_xtalk * mean_frag_bp;
     // Align q_bp_eff identically with rx_readout.run() (prepare_windows() runs dedup once and caches win_bp_sum)!
     const double rx_win_bp_sum = has_amr ? rx_readout.prepare_windows() : 0.0;
-    const double amr_q_bp_eff = std::max(tot_mic_unique_bp, rx_win_bp_sum);
+    amr_q_bp_eff = std::max(tot_mic_unique_bp, rx_win_bp_sum);
     const int min_amr_score_final = has_amr ? rx_cat.ka_min_score(amr_q_bp_eff, alpha_fdr) : rx::K;
     for (const auto& [hk, cnt] : rx_raw_hist) {
         const uint32_t aid = static_cast<uint32_t>(hk >> 16);
@@ -1355,8 +1619,8 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 hi = hj;
                 continue;
             }
-            const uint32_t tid_f = (afid >> 20) & 0x3FFU;
-            const uint32_t loc_f = afid & 0xFFFFFU;
+            const uint32_t tid_f = afid / amr_ids_per_lane;
+            const uint32_t loc_f = afid % amr_ids_per_lane;
             if (tid_f < th_amr_frags.size() && loc_f < th_amr_frags[tid_f].size() &&
                 th_amr_frags[tid_f][loc_f].first >= min_amr_score_final) {
                 pdetail::AmrHostEcKey hkey;
@@ -1386,22 +1650,11 @@ inline int profile_reads(const ProfileConfig& cfg) {
     }
     std::vector<std::vector<std::pair<int, std::vector<uint32_t>>>>().swap(th_amr_frags);
 
-    struct SpEval {
-        uint32_t sp = 0, best_g = 0;
-        bool present = false, called_species = false, occ_ok = false;
-        uint8_t ascent_rank = 1;
-        double uniq_sp = 0.0, uniq_best = 0.0;
-        uint32_t n_bins_obs = 0, n_bins_tot = 1;
-        double breadth_obs = 0.0, breadth_exp = 0.0, unif_u = 0.0;
-        double ani = 0.0, ani_se = 0.01, log10_bf = 0.0, p_val = 1.0, q_val = 1.0;
-        double seq_abund = 0.0, tax_abund = 0.0;
-    };
-    std::vector<SpEval> sp_eval(ns);
-    std::vector<uint64_t> lof_filtered_taxids;
-    std::vector<double> sp_abund_scale(ns, 1.0);
-    std::vector<uint8_t> g_called(ng, 0U);
-    std::vector<double> g_qval(ng, 1.0);
-    std::vector<uint8_t> sp_strain_unresolved(ns, 0U);
+    sp_eval.resize(ns);
+    sp_abund_scale.assign(ns, 1.0);
+    g_called.assign(ng, 0U);
+    g_qval.assign(ng, 1.0);
+    sp_strain_unresolved.assign(ns, 0U);
 
     const double opportunities = linked::quotient(double(ev.query_centers) * linked::footprint, double(sample.candidate_fragments));
     const double qk = std::pow(fit.quality, K_MER);
@@ -1458,9 +1711,9 @@ inline int profile_reads(const ProfileConfig& cfg) {
     // Intra-species 53-bp diagnostic-locus strain deconvolution & collapsed self-stopping SQUAREM EM
     // for called multi-assembly species (O(1)-RAM post-infer() streaming sweep; 0 bytes on nulls!).
     if (any_multi_sp) {
-        std::vector<uint32_t> need_ms_sp;
-        std::vector<uint32_t> sp_cand_cnt(ns, 0U);
-        std::vector<uint8_t> g_is_cand(ng, 0U);
+        sp_cand_cnt.assign(ns, 0U);
+        g_is_cand.assign(ng, 0U);
+        g_active.assign(ng, 0U);
         for (uint32_t sp = 0; sp < ns; ++sp) {
             if (!sp_eval[sp].called_species || sp_members[sp].size() < 2U) continue;
             uint32_t nc = 0U;
@@ -1475,691 +1728,661 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 }
             }
         }
-        if (need_ms_sp.empty()) {
-            observations.clear();
-            std::vector<linked::Queries>().swap(observations);
-        } else {
-            // Partition need_ms_sp into landmark-bounded streaming micro-batches (<= 2^20 candidate
-            // landmarks per batch -> bounded < 32 MiB peak RAM even when hundreds of multi-strain
-            // species are called simultaneously!).
-            constexpr double BATCH_LM_CAP = static_cast<double>(1ULL << 20);
-            std::vector<std::vector<uint32_t>> sp_batches;
-            {
-                std::vector<uint32_t> cur;
-                double cur_lm = 0.0;
-                for (uint32_t sp : need_ms_sp) {
-                    double sp_lm = 0.0;
-                    for (uint32_t gm : sp_members[sp]) {
-                        if (g_is_cand[gm]) sp_lm += std::max(1.0, ev.values[gm].n);
-                    }
-                    if (!cur.empty() && cur_lm + sp_lm > BATCH_LM_CAP) {
-                        sp_batches.push_back(std::move(cur));
-                        cur.clear();
-                        cur_lm = 0.0;
-                    }
-                    cur.push_back(sp);
-                    cur_lm += sp_lm;
-                }
-                if (!cur.empty()) sp_batches.push_back(std::move(cur));
+    }
+    if (need_ms_sp.empty()) std::vector<linked::Queries>().swap(observations);
+}
+
+inline std::vector<SampleRun::StrainTask> SampleRun::strain_tasks() const {
+    std::vector<StrainTask> tasks;
+    for (uint32_t sp : need_ms_sp) {
+        double sp_lm = 0.0;
+        for (uint32_t gm : sp_members[sp]) {
+            if (g_is_cand[gm]) sp_lm += std::max(1.0, ev.values[gm].n);
+        }
+        tasks.push_back({sp, sp_lm});
+    }
+    return tasks;
+}
+
+inline linked::StrainRequest SampleRun::strain_request(const std::vector<uint32_t>& batch, bool last) {
+    batch_mask.assign(ns, 0U);
+    for (uint32_t sp : batch) batch_mask[sp] = 1U;
+    return {&observations, &batch_mask, &sp_cand_cnt, &g_is_cand, last, {}};
+}
+
+inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::vector<linked::MultiStrainPage>& ms_pages, int threads) {
+    auto wing_mm = [](uint32_t aL, uint32_t aR, uint32_t bL, uint32_t bR, uint32_t& tested) noexcept -> uint32_t {
+        uint32_t mm = 0U;
+        if ((aL & bL & linked::valid) != 0U) {
+            tested += linked::ext;
+            const uint32_t df = (aL ^ bL) & linked::bases;
+            mm += static_cast<uint32_t>(std::popcount(((df | (df >> 1U)) & 0x15555555U)));
+        }
+        if ((aR & bR & linked::valid) != 0U) {
+            tested += linked::ext;
+            const uint32_t df = (aR ^ bR) & linked::bases;
+            mm += static_cast<uint32_t>(std::popcount(((df | (df >> 1U)) & 0x15555555U)));
+        }
+        return mm;
+    };
+    constexpr double UNIFORM_DNA_MM = 3.0 / 4.0;
+    const double eps_floor = std::numeric_limits<double>::epsilon();
+    const double eps_seq = std::max(eps_floor, eps_hat);
+    const double cut_sp = std::pow(SPECIES_ANI_CUTOFF, K_MER);
+    const double cut_fam = std::pow(FAMILY_ANI_CUTOFF, K_MER);
+    const double alpha_rk = (std::isfinite(cfg.alpha_rank) && cfg.alpha_rank > 0.0 && cfg.alpha_rank < 0.5)
+        ? cfg.alpha_rank : ALPHA_RANK;
+
+    struct SpLocusRef { uint32_t page = 0, loc_idx = 0; };
+    std::vector<std::vector<SpLocusRef>> sp_loci(ns);
+    for (uint32_t pi = 0; pi < static_cast<uint32_t>(ms_pages.size()); ++pi) {
+        const auto& pg = ms_pages[pi];
+        for (uint32_t li = 0; li < static_cast<uint32_t>(pg.loci.size()); ++li) {
+            const uint32_t sp = pg.loci[li].sp;
+            if (sp < ns && batch_mask[sp] != 0U) sp_loci[sp].push_back({pi, li});
+        }
+    }
+    // Species are independent: their candidates, loci and results never overlap.
+    std::vector<std::pair<int, double>> em_steps(b_sps.size(), {0, 0.0});
+    pdetail::for_each_index(b_sps.size(), threads, [&](size_t slot) {
+        const uint32_t sp = b_sps[slot];
+        std::vector<uint8_t> bin_poss, bin_obs;
+        std::vector<uint32_t> cands;
+        for (uint32_t gm : sp_members[sp]) {
+            if (g_is_cand[gm]) cands.push_back(gm);
+        }
+        const uint32_t best_g = sp_eval[sp].best_g;
+        std::vector<uint32_t> active = {best_g};
+        g_active[best_g] = 1U;
+        // Shared zero-constant diagnostic-locus evaluator used identically for forward
+        // selection AND backward pruning of superseded RefSeq twins (0 new constants, 0 B3):
+        auto eval_cand_net = [&](uint32_t gm) -> double {
+            double mean_act_depth = 0.0;
+            double p_act_det = 0.0;
+            for (uint32_t ag : active) {
+                if (g_active[ag] == 0U) continue;
+                mean_act_depth += std::max(
+                    fit.genomes[ag].dose,
+                    linked::quotient(ev.values[ag].m, std::max(1.0, ev.values[ag].d)));
+                p_act_det = std::max(
+                    p_act_det,
+                    linked::quotient(ev.values[ag].d, std::max(1.0, ev.values[ag].n)));
             }
-
-            auto wing_mm = [](uint32_t aL, uint32_t aR, uint32_t bL, uint32_t bR, uint32_t& tested) noexcept -> uint32_t {
-                uint32_t mm = 0U;
-                if ((aL & bL & linked::valid) != 0U) {
-                    tested += linked::ext;
-                    const uint32_t df = (aL ^ bL) & linked::bases;
-                    mm += static_cast<uint32_t>(std::popcount(((df | (df >> 1U)) & 0x15555555U)));
+            const double mu_center_err = mean_act_depth * (eps_seq / 3.0);
+            const uint32_t n_bins_gm = std::max<uint32_t>(1U, idx.genomes[gm].n_bins_total);
+            bin_poss.assign(n_bins_gm, 0U);
+            bin_obs.assign(n_bins_gm, 0U);
+            const double eta_gm = std::clamp(1.0 - fit.quality * fit.genomes[gm].identity, eps_floor, UNIFORM_DNA_MM);
+            const double log_m_ok = std::log(4.0 * (1.0 - eta_gm));
+            const double log_m_er = std::log(4.0 * eta_gm / 3.0);
+            double n_diag = 0.0, d_diag = 0.0, m_diag = 0.0, pairs_diag = 0.0;
+            double m_raw_diag = 0.0, mu_tot_err = 0.0;
+            double n_shared_poly = 0.0, d_shared_gm = 0.0, d_bial = 0.0;
+            double m_bial_gm = 0.0, mu_shared_gm_err = 0.0;
+            double m_bial_act = 0.0, mu_bial_act_err = 0.0;
+            double d_poly_act = 0.0, m_poly_act_hi = 0.0, mu_poly_act_err = 0.0;
+            std::vector<double> bial_mu_err;
+            for (const auto& lr : sp_loci[sp]) {
+                const auto& pg = ms_pages[lr.page];
+                const auto& loc = pg.loci[lr.loc_idx];
+                const auto* ow_beg = pg.owners.data() + loc.owner_off;
+                const auto* ow_end = ow_beg + loc.owner_cnt;
+                const linked::MsOwner* ow_gm = nullptr;
+                uint32_t d_min_ref = UINT32_MAX;
+                bool has_active_owner = false;
+                bool identical_active = false;
+                for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
+                    const uint32_t og = ow->locus & linked::id_mask;
+                    if (og == gm) ow_gm = ow;
                 }
-                if ((aR & bR & linked::valid) != 0U) {
-                    tested += linked::ext;
-                    const uint32_t df = (aR ^ bR) & linked::bases;
-                    mm += static_cast<uint32_t>(std::popcount(((df | (df >> 1U)) & 0x15555555U)));
+                if (!ow_gm) continue;
+                for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
+                    const uint32_t og = ow->locus & linked::id_mask;
+                    if (g_active[og] == 0U) continue;
+                    has_active_owner = true;
+                    uint32_t tr = 0U;
+                    const uint32_t dr = wing_mm(ow_gm->left, ow_gm->right, ow->left, ow->right, tr);
+                    if (tr == 0U || dr == 0U) { identical_active = true; break; }
+                    if (dr < d_min_ref) d_min_ref = dr;
                 }
-                return mm;
-            };
-            constexpr double UNIFORM_DNA_MM = 3.0 / 4.0;
-            const double eps_floor = std::numeric_limits<double>::epsilon();
-            const double eps_seq = std::max(eps_floor, eps_hat);
-            const double cut_sp = std::pow(SPECIES_ANI_CUTOFF, K_MER);
-            const double cut_fam = std::pow(FAMILY_ANI_CUTOFF, K_MER);
-            const double alpha_rk = (std::isfinite(cfg.alpha_rank) && cfg.alpha_rank > 0.0 && cfg.alpha_rank < 0.5)
-                ? cfg.alpha_rank : ALPHA_RANK;
-            std::vector<uint8_t> g_active(ng, 0U);
-            std::vector<uint8_t> bin_poss, bin_obs;
-
-            for (size_t bi = 0; bi < sp_batches.size(); ++bi) {
-                const auto& b_sps = sp_batches[bi];
-                std::vector<uint8_t> batch_mask(ns, 0U);
-                for (uint32_t sp : b_sps) batch_mask[sp] = 1U;
-                const bool is_last_batch = (bi + 1U == sp_batches.size());
-                auto ms_pages = linked::collect_multistrain(
-                    idx, *markers, observations, stream_compact,
-                    batch_mask, sp_cand_cnt, g_is_cand, is_last_batch);
-
-                struct SpLocusRef { uint32_t page = 0, loc_idx = 0; };
-                std::vector<std::vector<SpLocusRef>> sp_loci(ns);
-                for (uint32_t pi = 0; pi < static_cast<uint32_t>(ms_pages.size()); ++pi) {
-                    const auto& pg = ms_pages[pi];
-                    for (uint32_t li = 0; li < static_cast<uint32_t>(pg.loci.size()); ++li) {
-                        const uint32_t sp = pg.loci[li].sp;
-                        if (sp < ns && batch_mask[sp] != 0U) sp_loci[sp].push_back({pi, li});
-                    }
+                if (identical_active) continue;
+                const uint32_t bin_g = std::min<uint32_t>(ow_gm->locus >> 20U, n_bins_gm - 1U);
+                n_diag += 1.0;
+                bin_poss[bin_g] = 1U;
+                if (has_active_owner) {
+                    n_shared_poly += 1.0;
+                } else {
+                    mu_tot_err += mu_center_err;
                 }
-
-                for (uint32_t sp : b_sps) {
-                    std::vector<uint32_t> cands;
-                    for (uint32_t gm : sp_members[sp]) {
-                        if (g_is_cand[gm]) cands.push_back(gm);
-                    }
-                    const uint32_t best_g = sp_eval[sp].best_g;
-                    std::vector<uint32_t> active = {best_g};
-                    g_active[best_g] = 1U;
-
-                    // Shared zero-constant diagnostic-locus evaluator used identically for forward
-                    // selection AND backward pruning of superseded RefSeq twins (0 new constants, 0 B3):
-                    auto eval_cand_net = [&](uint32_t gm) -> double {
-                        double mean_act_depth = 0.0;
-                        double p_act_det = 0.0;
-                        for (uint32_t ag : active) {
-                            if (g_active[ag] == 0U) continue;
-                            mean_act_depth += std::max(
-                                fit.genomes[ag].dose,
-                                linked::quotient(ev.values[ag].m, std::max(1.0, ev.values[ag].d)));
-                            p_act_det = std::max(
-                                p_act_det,
-                                linked::quotient(ev.values[ag].d, std::max(1.0, ev.values[ag].n)));
+                if (loc.obs_cnt == 0U) continue;
+                const auto* ob_beg = pg.obs.data() + loc.obs_off;
+                const auto* ob_end = ob_beg + loc.obs_cnt;
+                if (!has_active_owner) {
+                    uint64_t ml = 0ULL;
+                    for (const auto* w = ob_beg; w != ob_end; ++w) {
+                        uint32_t tw = 0U;
+                        const uint32_t hw = wing_mm(w->left, w->right, ow_gm->left, ow_gm->right, tw);
+                        if (tw == 0U || (static_cast<double>(tw - hw) * log_m_ok + static_cast<double>(hw) * log_m_er) >= 0.0) {
+                            ml += w->count;
                         }
-                        const double mu_center_err = mean_act_depth * (eps_seq / 3.0);
-
-                        const uint32_t n_bins_gm = std::max<uint32_t>(1U, idx.genomes[gm].n_bins_total);
-                        bin_poss.assign(n_bins_gm, 0U);
-                        bin_obs.assign(n_bins_gm, 0U);
-                        const double eta_gm = std::clamp(1.0 - fit.quality * fit.genomes[gm].identity, eps_floor, UNIFORM_DNA_MM);
-                        const double log_m_ok = std::log(4.0 * (1.0 - eta_gm));
-                        const double log_m_er = std::log(4.0 * eta_gm / 3.0);
-
-                        double n_diag = 0.0, d_diag = 0.0, m_diag = 0.0, pairs_diag = 0.0;
-                        double m_raw_diag = 0.0, mu_tot_err = 0.0;
-                        double n_shared_poly = 0.0, d_shared_gm = 0.0, d_bial = 0.0;
-                        double m_bial_gm = 0.0, mu_shared_gm_err = 0.0;
-                        double m_bial_act = 0.0, mu_bial_act_err = 0.0;
-                        double d_poly_act = 0.0, m_poly_act_hi = 0.0, mu_poly_act_err = 0.0;
-                        std::vector<double> bial_mu_err;
-
-                        for (const auto& lr : sp_loci[sp]) {
-                            const auto& pg = ms_pages[lr.page];
-                            const auto& loc = pg.loci[lr.loc_idx];
-                            const auto* ow_beg = pg.owners.data() + loc.owner_off;
-                            const auto* ow_end = ow_beg + loc.owner_cnt;
-
-                            const linked::MsOwner* ow_gm = nullptr;
-                            uint32_t d_min_ref = UINT32_MAX;
-                            bool has_active_owner = false;
-                            bool identical_active = false;
-                            for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
-                                const uint32_t og = ow->locus & linked::id_mask;
-                                if (og == gm) ow_gm = ow;
-                            }
-                            if (!ow_gm) continue;
-                            for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
-                                const uint32_t og = ow->locus & linked::id_mask;
-                                if (g_active[og] == 0U) continue;
-                                has_active_owner = true;
-                                uint32_t tr = 0U;
-                                const uint32_t dr = wing_mm(ow_gm->left, ow_gm->right, ow->left, ow->right, tr);
-                                if (tr == 0U || dr == 0U) { identical_active = true; break; }
-                                if (dr < d_min_ref) d_min_ref = dr;
-                            }
-                            if (identical_active) continue;
-
-                            const uint32_t bin_g = std::min<uint32_t>(ow_gm->locus >> 20U, n_bins_gm - 1U);
-                            n_diag += 1.0;
-                            bin_poss[bin_g] = 1U;
-                            if (has_active_owner) {
-                                n_shared_poly += 1.0;
-                            } else {
-                                mu_tot_err += mu_center_err;
-                            }
-                            if (loc.obs_cnt == 0U) continue;
-
-                            const auto* ob_beg = pg.obs.data() + loc.obs_off;
-                            const auto* ob_end = ob_beg + loc.obs_cnt;
-                            if (!has_active_owner) {
-                                uint64_t ml = 0ULL;
-                                for (const auto* w = ob_beg; w != ob_end; ++w) {
-                                    uint32_t tw = 0U;
-                                    const uint32_t hw = wing_mm(w->left, w->right, ow_gm->left, ow_gm->right, tw);
-                                    if (tw == 0U || (static_cast<double>(tw - hw) * log_m_ok + static_cast<double>(hw) * log_m_er) >= 0.0) {
-                                        ml += w->count;
-                                    }
-                                }
-                                m_raw_diag += static_cast<double>(ml);
-                                if (ml > 0ULL && poisson_sf(ml, mu_center_err) <= alpha_rk) {
-                                    d_diag += 1.0;
-                                    m_diag += static_cast<double>(ml);
-                                    pairs_diag += static_cast<double>(ml * (ml - 1ULL));
-                                    bin_obs[bin_g] = 1U;
-                                }
-                            } else {
-                                uint64_t ml_gm = 0ULL, ml_act = 0ULL;
-                                for (const auto* w = ob_beg; w != ob_end; ++w) {
-                                    uint32_t tw_g = 0U;
-                                    const uint32_t hw_g = wing_mm(w->left, w->right, ow_gm->left, ow_gm->right, tw_g);
-                                    const double llr_g = (tw_g > 0U)
-                                        ? (static_cast<double>(tw_g - hw_g) * log_m_ok + static_cast<double>(hw_g) * log_m_er)
-                                        : -std::numeric_limits<double>::infinity();
-                                    double best_act_llr = -std::numeric_limits<double>::infinity();
-                                    for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
-                                        const uint32_t og = ow->locus & linked::id_mask;
-                                        if (g_active[og] == 0U) continue;
-                                        uint32_t tw_a = 0U;
-                                        const uint32_t hw_a = wing_mm(w->left, w->right, ow->left, ow->right, tw_a);
-                                        if (tw_a > 0U) {
-                                            const double llr_a = static_cast<double>(tw_a - hw_a) * log_m_ok + static_cast<double>(hw_a) * log_m_er;
-                                            if (llr_a > best_act_llr) best_act_llr = llr_a;
-                                        }
-                                    }
-                                    if (llr_g >= 0.0 && llr_g > best_act_llr) {
-                                        ml_gm += w->count;
-                                    } else if (best_act_llr >= 0.0 && best_act_llr > llr_g) {
-                                        ml_act += w->count;
-                                    }
-                                }
-                                const double p_flip = std::pow(eps_seq / 3.0, static_cast<double>(d_min_ref));
-                                const double mu_gm_err = static_cast<double>(ml_act) * p_flip;
-                                const double mu_act_err_all = static_cast<double>(ml_gm) * p_flip;
-                                if (ml_act > 0ULL && poisson_sf(ml_act, mu_act_err_all) <= alpha_rk) {
-                                    d_poly_act += 1.0;
-                                    mu_poly_act_err += mu_act_err_all;
-                                    if (ml_act > 1ULL && poisson_sf(ml_act - 1ULL, mu_act_err_all) <= alpha_rk) {
-                                        m_poly_act_hi += static_cast<double>(ml_act);
-                                    }
-                                }
-                                m_raw_diag += static_cast<double>(ml_gm);
-                                mu_tot_err += mu_gm_err;
-                                mu_shared_gm_err += mu_gm_err;
-                                if (ml_gm > 0ULL && poisson_sf(ml_gm, mu_gm_err) <= alpha_rk) {
-                                    d_diag += 1.0;
-                                    m_diag += static_cast<double>(ml_gm);
-                                    pairs_diag += static_cast<double>(ml_gm * (ml_gm - 1ULL));
-                                    bin_obs[bin_g] = 1U;
-                                    d_shared_gm += 1.0;
-                                    bial_mu_err.push_back(mu_act_err_all);
-                                    m_bial_act += static_cast<double>(ml_act);
-                                    mu_bial_act_err += mu_act_err_all;
-                                    if (ml_act > 0ULL && poisson_sf(ml_act, mu_act_err_all) <= alpha_rk) {
-                                        d_bial += 1.0;
-                                        m_bial_gm += static_cast<double>(ml_gm);
-                                    }
-                                }
+                    }
+                    m_raw_diag += static_cast<double>(ml);
+                    if (ml > 0ULL && poisson_sf(ml, mu_center_err) <= alpha_rk) {
+                        d_diag += 1.0;
+                        m_diag += static_cast<double>(ml);
+                        pairs_diag += static_cast<double>(ml * (ml - 1ULL));
+                        bin_obs[bin_g] = 1U;
+                    }
+                } else {
+                    uint64_t ml_gm = 0ULL, ml_act = 0ULL;
+                    for (const auto* w = ob_beg; w != ob_end; ++w) {
+                        uint32_t tw_g = 0U;
+                        const uint32_t hw_g = wing_mm(w->left, w->right, ow_gm->left, ow_gm->right, tw_g);
+                        const double llr_g = (tw_g > 0U)
+                            ? (static_cast<double>(tw_g - hw_g) * log_m_ok + static_cast<double>(hw_g) * log_m_er)
+                            : -std::numeric_limits<double>::infinity();
+                        double best_act_llr = -std::numeric_limits<double>::infinity();
+                        for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
+                            const uint32_t og = ow->locus & linked::id_mask;
+                            if (g_active[og] == 0U) continue;
+                            uint32_t tw_a = 0U;
+                            const uint32_t hw_a = wing_mm(w->left, w->right, ow->left, ow->right, tw_a);
+                            if (tw_a > 0U) {
+                                const double llr_a = static_cast<double>(tw_a - hw_a) * log_m_ok + static_cast<double>(hw_a) * log_m_er;
+                                if (llr_a > best_act_llr) best_act_llr = llr_a;
                             }
                         }
-
-                        const double n_tot_gm = std::max(1.0, ev.values[gm].n);
-                        if (n_diag <= 0.0 || d_diag <= 0.0) return -1.0;
-                        if (linked::quotient(d_diag, n_tot_gm) < cut_fam || linked::quotient(d_diag, n_diag) < cut_fam) return -1.0;
-                        const double fdr_cut = alpha_fdr / static_cast<double>(cands.size());
-                        if (mu_tot_err > 0.0 &&
-                            poisson_sf(static_cast<uint64_t>(std::llround(m_raw_diag)), mu_tot_err) > fdr_cut) {
+                        if (llr_g >= 0.0 && llr_g > best_act_llr) {
+                            ml_gm += w->count;
+                        } else if (best_act_llr >= 0.0 && best_act_llr > llr_g) {
+                            ml_act += w->count;
+                        }
+                    }
+                    const double p_flip = std::pow(eps_seq / 3.0, static_cast<double>(d_min_ref));
+                    const double mu_gm_err = static_cast<double>(ml_act) * p_flip;
+                    const double mu_act_err_all = static_cast<double>(ml_gm) * p_flip;
+                    if (ml_act > 0ULL && poisson_sf(ml_act, mu_act_err_all) <= alpha_rk) {
+                        d_poly_act += 1.0;
+                        mu_poly_act_err += mu_act_err_all;
+                        if (ml_act > 1ULL && poisson_sf(ml_act - 1ULL, mu_act_err_all) <= alpha_rk) {
+                            m_poly_act_hi += static_cast<double>(ml_act);
+                        }
+                    }
+                    m_raw_diag += static_cast<double>(ml_gm);
+                    mu_tot_err += mu_gm_err;
+                    mu_shared_gm_err += mu_gm_err;
+                    if (ml_gm > 0ULL && poisson_sf(ml_gm, mu_gm_err) <= alpha_rk) {
+                        d_diag += 1.0;
+                        m_diag += static_cast<double>(ml_gm);
+                        pairs_diag += static_cast<double>(ml_gm * (ml_gm - 1ULL));
+                        bin_obs[bin_g] = 1U;
+                        d_shared_gm += 1.0;
+                        bial_mu_err.push_back(mu_act_err_all);
+                        m_bial_act += static_cast<double>(ml_act);
+                        mu_bial_act_err += mu_act_err_all;
+                        if (ml_act > 0ULL && poisson_sf(ml_act, mu_act_err_all) <= alpha_rk) {
+                            d_bial += 1.0;
+                            m_bial_gm += static_cast<double>(ml_gm);
+                        }
+                    }
+                }
+            }
+            const double n_tot_gm = std::max(1.0, ev.values[gm].n);
+            if (n_diag <= 0.0 || d_diag <= 0.0) return -1.0;
+            if (linked::quotient(d_diag, n_tot_gm) < cut_fam || linked::quotient(d_diag, n_diag) < cut_fam) return -1.0;
+            const double fdr_cut = alpha_fdr / static_cast<double>(cands.size());
+            if (mu_tot_err > 0.0 &&
+                poisson_sf(static_cast<uint64_t>(std::llround(m_raw_diag)), mu_tot_err) > fdr_cut) {
+                return -1.0;
+            }
+            if (n_shared_poly > 0.0) {
+                if (d_shared_gm > 0.0) {
+                    // Enforce biallelic co-occurrence identically in forward & backward passes via the exact
+                    // zero-constant Poisson Stein/Robbins identity E[X I(X>k_min) - mu I(X>=k_min)] =
+                    // c_act * E[I(X>=k_min)] and per-locus k_min(mu_e) tail across all depths 0.1x..500x:
+                        if (m_bial_act <= 0.0 || m_bial_gm <= 0.0) return -1.0;
+                        if (mu_shared_gm_err > 0.0 &&
+                            poisson_sf(static_cast<uint64_t>(std::llround(m_bial_gm)), mu_shared_gm_err) > fdr_cut) {
                             return -1.0;
                         }
-                        if (n_shared_poly > 0.0) {
-                            if (d_shared_gm > 0.0) {
-                                // Enforce biallelic co-occurrence identically in forward & backward passes via the exact
-                                // zero-constant Poisson Stein/Robbins identity E[X I(X>k_min) - mu I(X>=k_min)] =
-                                // c_act * E[I(X>=k_min)] and per-locus k_min(mu_e) tail across all depths 0.1x..500x:
-                                    if (m_bial_act <= 0.0 || m_bial_gm <= 0.0) return -1.0;
-                                    if (mu_shared_gm_err > 0.0 &&
-                                        poisson_sf(static_cast<uint64_t>(std::llround(m_bial_gm)), mu_shared_gm_err) > fdr_cut) {
-                                        return -1.0;
-                                    }
-                                    if (mu_bial_act_err > 0.0 &&
-                                        poisson_sf(static_cast<uint64_t>(std::llround(m_bial_act)), mu_bial_act_err) > fdr_cut) {
-                                        return -1.0;
-                                    }
-                                    const double c_act_own = std::max(0.0, linked::quotient(m_poly_act_hi - mu_poly_act_err, d_poly_act));
-                                    double exp_bial = 0.0;
-                                    for (double mu_e : bial_mu_err) {
-                                        uint64_t k_min = 1ULL;
-                                        if (mu_e > 0.0 && poisson_sf(1ULL, mu_e) > alpha_rk) {
-                                            uint64_t lo = 1ULL;
-                                            uint64_t hi = std::max<uint64_t>(2ULL, static_cast<uint64_t>(std::ceil(mu_e)) + 1ULL);
-                                            while (hi < (1ULL << 60) && poisson_sf(hi, mu_e) > alpha_rk) {
-                                                lo = hi;
-                                                hi <<= 1U;
-                                            }
-                                            while (lo + 1ULL < hi) {
-                                                const uint64_t mid = lo + ((hi - lo) >> 1U);
-                                                if (poisson_sf(mid, mu_e) > alpha_rk) lo = mid;
-                                                else hi = mid;
-                                            }
-                                            k_min = hi;
-                                        }
-                                        exp_bial += poisson_sf(k_min, c_act_own + mu_e);
-                                    }
-                                    const double p_act_own = (d_poly_act > 0.0)
-                                        ? std::min(p_act_det, linked::quotient(exp_bial, d_shared_gm))
-                                        : 0.0;
-                                    if (linked::quotient(d_bial, d_shared_gm) < cut_sp * p_act_own) return -1.0;
-                            } else {
-                                const double exp_sh = linked::quotient(d_diag, n_diag) * n_shared_poly;
-                                if (std::exp(-exp_sh) <= alpha_fdr) return -1.0;
+                        if (mu_bial_act_err > 0.0 &&
+                            poisson_sf(static_cast<uint64_t>(std::llround(m_bial_act)), mu_bial_act_err) > fdr_cut) {
+                            return -1.0;
+                        }
+                        const double c_act_own = std::max(0.0, linked::quotient(m_poly_act_hi - mu_poly_act_err, d_poly_act));
+                        double exp_bial = 0.0;
+                        for (double mu_e : bial_mu_err) {
+                            uint64_t k_min = 1ULL;
+                            if (mu_e > 0.0 && poisson_sf(1ULL, mu_e) > alpha_rk) {
+                                uint64_t lo = 1ULL;
+                                uint64_t hi = std::max<uint64_t>(2ULL, static_cast<uint64_t>(std::ceil(mu_e)) + 1ULL);
+                                while (hi < (1ULL << 60) && poisson_sf(hi, mu_e) > alpha_rk) {
+                                    lo = hi;
+                                    hi <<= 1U;
+                                }
+                                while (lo + 1ULL < hi) {
+                                    const uint64_t mid = lo + ((hi - lo) >> 1U);
+                                    if (poisson_sf(mid, mu_e) > alpha_rk) lo = mid;
+                                    else hi = mid;
+                                }
+                                k_min = hi;
                             }
+                            exp_bial += poisson_sf(k_min, c_act_own + mu_e);
                         }
-                        const double r_diag = (pairs_diag > 0.0)
-                            ? linked::retention(m_diag, d_diag, n_diag, pairs_diag)
-                            : linked::quotient(d_diag, n_diag);
-                        uint32_t nb_p = 0U, nb_o = 0U;
-                        for (uint32_t b = 0; b < n_bins_gm; ++b) {
-                            nb_p += bin_poss[b];
-                            nb_o += bin_obs[b];
-                        }
-                        double amp_diag = 0.0;
-                        if (nb_p > 0U) {
-                            const double exp_b = static_cast<double>(nb_p) * (-std::expm1(-d_diag / static_cast<double>(nb_p)));
-                            if (exp_b > static_cast<double>(nb_o)) {
-                                amp_diag = static_cast<double>(nb_p) * linked::binary_kl(
-                                    static_cast<double>(nb_o) / static_cast<double>(nb_p),
-                                    exp_b / static_cast<double>(nb_p));
+                        const double p_act_own = (d_poly_act > 0.0)
+                            ? std::min(p_act_det, linked::quotient(exp_bial, d_shared_gm))
+                            : 0.0;
+                        if (linked::quotient(d_bial, d_shared_gm) < cut_sp * p_act_own) return -1.0;
+                } else {
+                    const double exp_sh = linked::quotient(d_diag, n_diag) * n_shared_poly;
+                    if (std::exp(-exp_sh) <= alpha_fdr) return -1.0;
+                }
+            }
+            const double r_diag = (pairs_diag > 0.0)
+                ? linked::retention(m_diag, d_diag, n_diag, pairs_diag)
+                : linked::quotient(d_diag, n_diag);
+            uint32_t nb_p = 0U, nb_o = 0U;
+            for (uint32_t b = 0; b < n_bins_gm; ++b) {
+                nb_p += bin_poss[b];
+                nb_o += bin_obs[b];
+            }
+            double amp_diag = 0.0;
+            if (nb_p > 0U) {
+                const double exp_b = static_cast<double>(nb_p) * (-std::expm1(-d_diag / static_cast<double>(nb_p)));
+                if (exp_b > static_cast<double>(nb_o)) {
+                    amp_diag = static_cast<double>(nb_p) * linked::binary_kl(
+                        static_cast<double>(nb_o) / static_cast<double>(nb_p),
+                        exp_b / static_cast<double>(nb_p));
+                }
+            }
+            const double sg = (r_diag > cut_sp ? 1.0 : -1.0) * linked::quotient(linked::binary_kl(r_diag, cut_sp), r_diag);
+            return sg * d_diag - amp_diag;
+        };
+        // Forward selection: iteratively add highest-net supported strain.
+        for (;;) {
+            uint32_t best_next = UINT32_MAX;
+            double best_net = 0.0;
+            for (uint32_t gm : cands) {
+                if (g_active[gm] != 0U) continue;
+                const double net_diag = eval_cand_net(gm);
+                if (net_diag > best_net) {
+                    best_net = net_diag;
+                    best_next = gm;
+                }
+            }
+            if (best_next == UINT32_MAX) break;
+            active.push_back(best_next);
+            g_active[best_next] = 1U;
+        }
+        // Pairwise backward pruning (zero new constants): drop gm only if a single active
+        // comparator ag individually dominates gm (eval_cand_net(gm) <= 0 with only ag active).
+        // Eliminates superseded 2-/3-twin RefSeq duplicates while preserving dominant WT founders
+        // alongside >= 2 derived sublineages; absent convex-hull ancestors are pruned by KKT EM.
+        while (active.size() >= 2U) {
+            size_t drop_idx = active.size();
+            double worst_net = 0.0;
+            for (uint32_t ag : active) g_active[ag] = 0U;
+            for (size_t ai = 0; ai < active.size(); ++ai) {
+                const uint32_t gm = active[ai];
+                double min_pair_net = std::numeric_limits<double>::infinity();
+                for (size_t bi = 0; bi < active.size(); ++bi) {
+                    if (bi == ai) continue;
+                    const uint32_t ag = active[bi];
+                    g_active[ag] = 1U;
+                    const double net_pair = eval_cand_net(gm);
+                    g_active[ag] = 0U;
+                    if (net_pair < min_pair_net) min_pair_net = net_pair;
+                }
+                if (min_pair_net <= 0.0) {
+                    if (drop_idx == active.size() || min_pair_net < worst_net ||
+                        (min_pair_net == worst_net && fit.genomes[gm].identity < fit.genomes[active[drop_idx]].identity)) {
+                        drop_idx = ai;
+                        worst_net = min_pair_net;
+                    }
+                }
+            }
+            for (uint32_t ag : active) g_active[ag] = 1U;
+            if (drop_idx == active.size()) break;
+            g_active[active[drop_idx]] = 0U;
+            active.erase(active.begin() + static_cast<std::ptrdiff_t>(drop_idx));
+        }
+        // Apportion species mass via collapsed open-simplex self-stopping SQUAREM EM with KKT stopping!
+        const size_t ka = active.size();
+        if (ka == 1U) {
+            const uint32_t g0 = active[0];
+            g_called[g0] = 1U;
+            g_qval[g0] = fit.genomes[g0].adjusted;
+            em.est_bases[g0] = sp_em_bases[sp];
+            em.est_reads[g0] = sp_em_reads[sp];
+            if (g0 != sp_eval[sp].best_g) {
+                g_called[sp_eval[sp].best_g] = 0U;
+                em.est_bases[sp_eval[sp].best_g] = 0.0;
+                em.est_reads[sp_eval[sp].best_g] = 0.0;
+                sp_eval[sp].best_g = g0;
+            }
+        } else if (ka >= 2U) {
+            std::unordered_map<uint32_t, uint32_t> act_slot;
+            std::vector<double> log_inv_n(ka);
+            double eta_sum = 0.0;
+            for (size_t u = 0; u < ka; ++u) {
+                const uint32_t gu = active[u];
+                act_slot[gu] = static_cast<uint32_t>(u);
+                log_inv_n[u] = -std::log(std::max(1.0, ev.values[gu].n));
+                eta_sum += std::clamp(1.0 - fit.quality * fit.genomes[gu].identity, eps_floor, UNIFORM_DNA_MM);
+            }
+            const double eta_em = std::clamp(eta_sum / static_cast<double>(ka), eps_floor, UNIFORM_DNA_MM);
+            const double log_1m_eta = std::log(4.0 * (1.0 - eta_em));
+            const double log_eta3 = std::log(4.0 * eta_em / 3.0);
+            struct EmTerm { uint32_t off = 0, cnt = 0; double weight = 0.0; };
+            std::vector<EmTerm> terms;
+            std::vector<std::pair<uint32_t, double>> lik_pool;
+            std::vector<std::pair<uint32_t, double>> tmp_lik;
+            for (const auto& lr : sp_loci[sp]) {
+                const auto& pg = ms_pages[lr.page];
+                const auto& loc = pg.loci[lr.loc_idx];
+                if (loc.obs_cnt == 0U) continue;
+                const auto* ow_beg = pg.owners.data() + loc.owner_off;
+                const auto* ow_end = ow_beg + loc.owner_cnt;
+                const auto* ob_beg = pg.obs.data() + loc.obs_off;
+                const auto* ob_end = ob_beg + loc.obs_cnt;
+                for (const auto* w = ob_beg; w != ob_end; ++w) {
+                    tmp_lik.clear();
+                    double max_ll = -std::numeric_limits<double>::infinity();
+                    double min_ll = std::numeric_limits<double>::infinity();
+                    for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
+                        const uint32_t og = ow->locus & linked::id_mask;
+                        auto it = act_slot.find(og);
+                        if (it == act_slot.end()) continue;
+                        const uint32_t u = it->second;
+                        uint32_t tw = 0U;
+                        const uint32_t hw = wing_mm(w->left, w->right, ow->left, ow->right, tw);
+                        const double ll = log_inv_n[u] + static_cast<double>(tw - hw) * log_1m_eta
+                                        + static_cast<double>(hw) * log_eta3;
+                        if (ll > max_ll) max_ll = ll;
+                        if (ll < min_ll) min_ll = ll;
+                        tmp_lik.emplace_back(u, ll);
+                    }
+                    if (tmp_lik.empty()) continue;
+                    if (tmp_lik.size() == ka && (max_ll - min_ll) <= std::sqrt(eps_floor)) continue;
+                    const uint32_t p_off = static_cast<uint32_t>(lik_pool.size());
+                    for (const auto& [u, ll] : tmp_lik) {
+                        lik_pool.emplace_back(u, std::exp(ll - max_ll));
+                    }
+                    terms.push_back({p_off, static_cast<uint32_t>(tmp_lik.size()), static_cast<double>(w->count)});
+                }
+            }
+            std::vector<double> pi(ka, 1.0 / static_cast<double>(ka));
+            const double em_tol = std::sqrt(eps_floor);
+            if (!terms.empty()) {
+                auto solve_em = [&](const std::vector<uint8_t>& mask, std::vector<double>& cur_pi,
+                                    double& ll_best, int& iters_out, double& delta_out) -> bool {
+                    size_t n_on = 0U;
+                    for (size_t u = 0; u < ka; ++u) if (mask[u]) ++n_on;
+                    if (n_on == 0U) return false;
+                    cur_pi.assign(ka, 0.0);
+                    for (size_t u = 0; u < ka; ++u) if (mask[u]) cur_pi[u] = 1.0 / static_cast<double>(n_on);
+                    auto eval_ll = [&](const std::vector<double>& cur) -> double {
+                        double ll = 0.0;
+                        for (const auto& tm : terms) {
+                            double denom = 0.0;
+                            for (uint32_t k = 0; k < tm.cnt; ++k) {
+                                const auto& [u, lv] = lik_pool[tm.off + k];
+                                if (mask[u]) denom += cur[u] * lv;
                             }
+                            if (!(denom > 0.0)) return -std::numeric_limits<double>::infinity();
+                            ll += tm.weight * std::log(denom);
                         }
-                        const double sg = (r_diag > cut_sp ? 1.0 : -1.0) * linked::quotient(linked::binary_kl(r_diag, cut_sp), r_diag);
-                        return sg * d_diag - amp_diag;
+                        return ll;
                     };
-
-                    // Forward selection: iteratively add highest-net supported strain.
-                    for (;;) {
-                        uint32_t best_next = UINT32_MAX;
-                        double best_net = 0.0;
-                        for (uint32_t gm : cands) {
-                            if (g_active[gm] != 0U) continue;
-                            const double net_diag = eval_cand_net(gm);
-                            if (net_diag > best_net) {
-                                best_net = net_diag;
-                                best_next = gm;
-                            }
-                        }
-                        if (best_next == UINT32_MAX) break;
-                        active.push_back(best_next);
-                        g_active[best_next] = 1U;
+                    if (n_on == 1U) {
+                        ll_best = eval_ll(cur_pi);
+                        iters_out = 0;
+                        delta_out = 0.0;
+                        return std::isfinite(ll_best);
                     }
-
-                    // Pairwise backward pruning (zero new constants): drop gm only if a single active
-                    // comparator ag individually dominates gm (eval_cand_net(gm) <= 0 with only ag active).
-                    // Eliminates superseded 2-/3-twin RefSeq duplicates while preserving dominant WT founders
-                    // alongside >= 2 derived sublineages; absent convex-hull ancestors are pruned by KKT EM.
-                    while (active.size() >= 2U) {
-                        size_t drop_idx = active.size();
-                        double worst_net = 0.0;
-                        for (uint32_t ag : active) g_active[ag] = 0U;
-                        for (size_t ai = 0; ai < active.size(); ++ai) {
-                            const uint32_t gm = active[ai];
-                            double min_pair_net = std::numeric_limits<double>::infinity();
-                            for (size_t bi = 0; bi < active.size(); ++bi) {
-                                if (bi == ai) continue;
-                                const uint32_t ag = active[bi];
-                                g_active[ag] = 1U;
-                                const double net_pair = eval_cand_net(gm);
-                                g_active[ag] = 0U;
-                                if (net_pair < min_pair_net) min_pair_net = net_pair;
+                    std::vector<double> grad_buf(ka, 0.0);
+                    auto kkt_gap = [&](const std::vector<double>& cur) -> double {
+                        std::fill(grad_buf.begin(), grad_buf.end(), 0.0);
+                        double tot_w = 0.0;
+                        for (const auto& tm : terms) {
+                            double denom = 0.0;
+                            for (uint32_t k = 0; k < tm.cnt; ++k) {
+                                const auto& [u, lv] = lik_pool[tm.off + k];
+                                if (mask[u]) denom += cur[u] * lv;
                             }
-                            if (min_pair_net <= 0.0) {
-                                if (drop_idx == active.size() || min_pair_net < worst_net ||
-                                    (min_pair_net == worst_net && fit.genomes[gm].identity < fit.genomes[active[drop_idx]].identity)) {
-                                    drop_idx = ai;
-                                    worst_net = min_pair_net;
-                                }
+                            if (!(denom > 0.0)) return std::numeric_limits<double>::infinity();
+                            const double sc_w = tm.weight / denom;
+                            for (uint32_t k = 0; k < tm.cnt; ++k) {
+                                const auto& [u, lv] = lik_pool[tm.off + k];
+                                if (mask[u]) grad_buf[u] += sc_w * lv;
                             }
+                            tot_w += tm.weight;
                         }
-                        for (uint32_t ag : active) g_active[ag] = 1U;
-                        if (drop_idx == active.size()) break;
-                        g_active[active[drop_idx]] = 0U;
-                        active.erase(active.begin() + static_cast<std::ptrdiff_t>(drop_idx));
-                    }
-
-                    // Apportion species mass via collapsed open-simplex self-stopping SQUAREM EM with KKT stopping!
-                    const size_t ka = active.size();
-                    if (ka == 1U) {
-                        const uint32_t g0 = active[0];
-                        g_called[g0] = 1U;
-                        g_qval[g0] = fit.genomes[g0].adjusted;
-                        em.est_bases[g0] = sp_em_bases[sp];
-                        em.est_reads[g0] = sp_em_reads[sp];
-                        if (g0 != sp_eval[sp].best_g) {
-                            g_called[sp_eval[sp].best_g] = 0U;
-                            em.est_bases[sp_eval[sp].best_g] = 0.0;
-                            em.est_reads[sp_eval[sp].best_g] = 0.0;
-                            sp_eval[sp].best_g = g0;
-                        }
-                    } else if (ka >= 2U) {
-                        std::unordered_map<uint32_t, uint32_t> act_slot;
-                        std::vector<double> log_inv_n(ka);
-                        double eta_sum = 0.0;
+                        if (!(tot_w > 0.0)) return 0.0;
+                        double max_viol = 0.0;
                         for (size_t u = 0; u < ka; ++u) {
-                            const uint32_t gu = active[u];
-                            act_slot[gu] = static_cast<uint32_t>(u);
-                            log_inv_n[u] = -std::log(std::max(1.0, ev.values[gu].n));
-                            eta_sum += std::clamp(1.0 - fit.quality * fit.genomes[gu].identity, eps_floor, UNIFORM_DNA_MM);
+                            if (mask[u]) max_viol = std::max(max_viol, (grad_buf[u] / tot_w) - 1.0);
                         }
-                        const double eta_em = std::clamp(eta_sum / static_cast<double>(ka), eps_floor, UNIFORM_DNA_MM);
-                        const double log_1m_eta = std::log(4.0 * (1.0 - eta_em));
-                        const double log_eta3 = std::log(4.0 * eta_em / 3.0);
-                        struct EmTerm { uint32_t off = 0, cnt = 0; double weight = 0.0; };
-                        std::vector<EmTerm> terms;
-                        std::vector<std::pair<uint32_t, double>> lik_pool;
-                        std::vector<std::pair<uint32_t, double>> tmp_lik;
-                        for (const auto& lr : sp_loci[sp]) {
-                            const auto& pg = ms_pages[lr.page];
-                            const auto& loc = pg.loci[lr.loc_idx];
-                            if (loc.obs_cnt == 0U) continue;
-                            const auto* ow_beg = pg.owners.data() + loc.owner_off;
-                            const auto* ow_end = ow_beg + loc.owner_cnt;
-                            const auto* ob_beg = pg.obs.data() + loc.obs_off;
-                            const auto* ob_end = ob_beg + loc.obs_cnt;
-                            for (const auto* w = ob_beg; w != ob_end; ++w) {
-                                tmp_lik.clear();
-                                double max_ll = -std::numeric_limits<double>::infinity();
-                                double min_ll = std::numeric_limits<double>::infinity();
-                                for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
-                                    const uint32_t og = ow->locus & linked::id_mask;
-                                    auto it = act_slot.find(og);
-                                    if (it == act_slot.end()) continue;
-                                    const uint32_t u = it->second;
-                                    uint32_t tw = 0U;
-                                    const uint32_t hw = wing_mm(w->left, w->right, ow->left, ow->right, tw);
-                                    const double ll = log_inv_n[u] + static_cast<double>(tw - hw) * log_1m_eta
-                                                    + static_cast<double>(hw) * log_eta3;
-                                    if (ll > max_ll) max_ll = ll;
-                                    if (ll < min_ll) min_ll = ll;
-                                    tmp_lik.emplace_back(u, ll);
-                                }
-                                if (tmp_lik.empty()) continue;
-                                if (tmp_lik.size() == ka && (max_ll - min_ll) <= std::sqrt(eps_floor)) continue;
-                                const uint32_t p_off = static_cast<uint32_t>(lik_pool.size());
-                                for (const auto& [u, ll] : tmp_lik) {
-                                    lik_pool.emplace_back(u, std::exp(ll - max_ll));
-                                }
-                                terms.push_back({p_off, static_cast<uint32_t>(tmp_lik.size()), static_cast<double>(w->count)});
+                        return max_viol;
+                    };
+                    auto em_step = [&](const std::vector<double>& cur, std::vector<double>& nxt, double& ll_out) -> void {
+                        std::fill(nxt.begin(), nxt.end(), 0.0);
+                        double tot_w = 0.0, ll = 0.0;
+                        for (const auto& tm : terms) {
+                            double denom = 0.0;
+                            for (uint32_t k = 0; k < tm.cnt; ++k) {
+                                const auto& [u, lv] = lik_pool[tm.off + k];
+                                if (mask[u]) denom += cur[u] * lv;
                             }
+                            if (!(denom > 0.0)) { ll_out = -std::numeric_limits<double>::infinity(); nxt = cur; return; }
+                            ll += tm.weight * std::log(denom);
+                            const double sc_w = tm.weight / denom;
+                            for (uint32_t k = 0; k < tm.cnt; ++k) {
+                                const auto& [u, lv] = lik_pool[tm.off + k];
+                                if (mask[u]) nxt[u] += sc_w * cur[u] * lv;
+                            }
+                            tot_w += tm.weight;
                         }
-
-                        std::vector<double> pi(ka, 1.0 / static_cast<double>(ka));
-                        const double em_tol = std::sqrt(eps_floor);
-                        if (!terms.empty()) {
-                            auto solve_em = [&](const std::vector<uint8_t>& mask, std::vector<double>& cur_pi,
-                                                double& ll_best, int& iters_out, double& delta_out) -> bool {
-                                size_t n_on = 0U;
-                                for (size_t u = 0; u < ka; ++u) if (mask[u]) ++n_on;
-                                if (n_on == 0U) return false;
-                                cur_pi.assign(ka, 0.0);
-                                for (size_t u = 0; u < ka; ++u) if (mask[u]) cur_pi[u] = 1.0 / static_cast<double>(n_on);
-                                auto eval_ll = [&](const std::vector<double>& cur) -> double {
-                                    double ll = 0.0;
-                                    for (const auto& tm : terms) {
-                                        double denom = 0.0;
-                                        for (uint32_t k = 0; k < tm.cnt; ++k) {
-                                            const auto& [u, lv] = lik_pool[tm.off + k];
-                                            if (mask[u]) denom += cur[u] * lv;
-                                        }
-                                        if (!(denom > 0.0)) return -std::numeric_limits<double>::infinity();
-                                        ll += tm.weight * std::log(denom);
-                                    }
-                                    return ll;
-                                };
-                                if (n_on == 1U) {
-                                    ll_best = eval_ll(cur_pi);
-                                    iters_out = 0;
-                                    delta_out = 0.0;
-                                    return std::isfinite(ll_best);
+                        ll_out = ll;
+                        if (tot_w > 0.0) {
+                            for (size_t u = 0; u < ka; ++u) if (mask[u]) nxt[u] /= tot_w;
+                        } else {
+                            nxt = cur;
+                        }
+                    };
+                    std::vector<double> p1(ka), p2(ka), psq(ka), pnext(ka);
+                    int sp_it = 0;
+                    double sp_delta = 1.0;
+                    // Open-simplex Varadhan-Roland SQUAREM with positivity/monotonicity backtracking
+                    // toward step = -1.0 (p2 > 0) and exact simplex KKT stopping (0 new constants):
+                    for (;;) {
+                        double ll0 = 0.0, ll1 = 0.0;
+                        em_step(cur_pi, p1, ll0);
+                        if (!std::isfinite(ll0)) return false;
+                        ++sp_it;
+                        double d1 = 0.0;
+                        for (size_t u = 0; u < ka; ++u) if (mask[u]) d1 = std::max(d1, std::abs(p1[u] - cur_pi[u]));
+                        if (d1 <= em_tol && kkt_gap(p1) <= em_tol) { cur_pi = p1; sp_delta = d1; break; }
+                        em_step(p1, p2, ll1);
+                        ++sp_it;
+                        double d2 = 0.0, r2 = 0.0, v2 = 0.0;
+                        for (size_t u = 0; u < ka; ++u) {
+                            if (!mask[u]) continue;
+                            const double ru = p1[u] - cur_pi[u];
+                            const double vu = (p2[u] - p1[u]) - ru;
+                            r2 += ru * ru;
+                            v2 += vu * vu;
+                            d2 = std::max(d2, std::abs(p2[u] - p1[u]));
+                        }
+                        if (d2 <= em_tol && kkt_gap(p2) <= em_tol) { cur_pi = p2; sp_delta = d2; break; }
+                        std::vector<double> chosen = p2;
+                        double ll_chosen = eval_ll(p2);
+                        if (v2 > eps_floor * eps_floor && r2 > eps_floor * eps_floor) {
+                            double step = -std::max(1.0, std::sqrt(r2 / v2));
+                            while (step < -1.0 - eps_floor) {
+                                bool interior = true;
+                                double ssum = 0.0;
+                                psq.assign(ka, 0.0);
+                                for (size_t u = 0; u < ka; ++u) {
+                                    if (!mask[u]) continue;
+                                    const double ru = p1[u] - cur_pi[u];
+                                    const double vu = (p2[u] - p1[u]) - ru;
+                                    const double val = cur_pi[u] - 2.0 * step * ru + step * step * vu;
+                                    if (!(val > eps_floor) || !std::isfinite(val)) { interior = false; break; }
+                                    psq[u] = val;
+                                    ssum += val;
                                 }
-                                std::vector<double> grad_buf(ka, 0.0);
-                                auto kkt_gap = [&](const std::vector<double>& cur) -> double {
-                                    std::fill(grad_buf.begin(), grad_buf.end(), 0.0);
-                                    double tot_w = 0.0;
-                                    for (const auto& tm : terms) {
-                                        double denom = 0.0;
-                                        for (uint32_t k = 0; k < tm.cnt; ++k) {
-                                            const auto& [u, lv] = lik_pool[tm.off + k];
-                                            if (mask[u]) denom += cur[u] * lv;
-                                        }
-                                        if (!(denom > 0.0)) return std::numeric_limits<double>::infinity();
-                                        const double sc_w = tm.weight / denom;
-                                        for (uint32_t k = 0; k < tm.cnt; ++k) {
-                                            const auto& [u, lv] = lik_pool[tm.off + k];
-                                            if (mask[u]) grad_buf[u] += sc_w * lv;
-                                        }
-                                        tot_w += tm.weight;
-                                    }
-                                    if (!(tot_w > 0.0)) return 0.0;
-                                    double max_viol = 0.0;
-                                    for (size_t u = 0; u < ka; ++u) {
-                                        if (mask[u]) max_viol = std::max(max_viol, (grad_buf[u] / tot_w) - 1.0);
-                                    }
-                                    return max_viol;
-                                };
-                                auto em_step = [&](const std::vector<double>& cur, std::vector<double>& nxt, double& ll_out) -> void {
-                                    std::fill(nxt.begin(), nxt.end(), 0.0);
-                                    double tot_w = 0.0, ll = 0.0;
-                                    for (const auto& tm : terms) {
-                                        double denom = 0.0;
-                                        for (uint32_t k = 0; k < tm.cnt; ++k) {
-                                            const auto& [u, lv] = lik_pool[tm.off + k];
-                                            if (mask[u]) denom += cur[u] * lv;
-                                        }
-                                        if (!(denom > 0.0)) { ll_out = -std::numeric_limits<double>::infinity(); nxt = cur; return; }
-                                        ll += tm.weight * std::log(denom);
-                                        const double sc_w = tm.weight / denom;
-                                        for (uint32_t k = 0; k < tm.cnt; ++k) {
-                                            const auto& [u, lv] = lik_pool[tm.off + k];
-                                            if (mask[u]) nxt[u] += sc_w * cur[u] * lv;
-                                        }
-                                        tot_w += tm.weight;
-                                    }
-                                    ll_out = ll;
-                                    if (tot_w > 0.0) {
-                                        for (size_t u = 0; u < ka; ++u) if (mask[u]) nxt[u] /= tot_w;
-                                    } else {
-                                        nxt = cur;
-                                    }
-                                };
-                                std::vector<double> p1(ka), p2(ka), psq(ka), pnext(ka);
-                                int sp_it = 0;
-                                double sp_delta = 1.0;
-                                // Open-simplex Varadhan-Roland SQUAREM with positivity/monotonicity backtracking
-                                // toward step = -1.0 (p2 > 0) and exact simplex KKT stopping (0 new constants):
-                                for (;;) {
-                                    double ll0 = 0.0, ll1 = 0.0;
-                                    em_step(cur_pi, p1, ll0);
-                                    if (!std::isfinite(ll0)) return false;
+                                if (interior && ssum > 0.0 && std::isfinite(ssum)) {
+                                    for (size_t u = 0; u < ka; ++u) if (mask[u]) psq[u] /= ssum;
+                                    double ll_sq_in = 0.0;
+                                    em_step(psq, pnext, ll_sq_in);
                                     ++sp_it;
-                                    double d1 = 0.0;
-                                    for (size_t u = 0; u < ka; ++u) if (mask[u]) d1 = std::max(d1, std::abs(p1[u] - cur_pi[u]));
-                                    if (d1 <= em_tol && kkt_gap(p1) <= em_tol) { cur_pi = p1; sp_delta = d1; break; }
-
-                                    em_step(p1, p2, ll1);
-                                    ++sp_it;
-                                    double d2 = 0.0, r2 = 0.0, v2 = 0.0;
-                                    for (size_t u = 0; u < ka; ++u) {
-                                        if (!mask[u]) continue;
-                                        const double ru = p1[u] - cur_pi[u];
-                                        const double vu = (p2[u] - p1[u]) - ru;
-                                        r2 += ru * ru;
-                                        v2 += vu * vu;
-                                        d2 = std::max(d2, std::abs(p2[u] - p1[u]));
-                                    }
-                                    if (d2 <= em_tol && kkt_gap(p2) <= em_tol) { cur_pi = p2; sp_delta = d2; break; }
-
-                                    std::vector<double> chosen = p2;
-                                    double ll_chosen = eval_ll(p2);
-                                    if (v2 > eps_floor * eps_floor && r2 > eps_floor * eps_floor) {
-                                        double step = -std::max(1.0, std::sqrt(r2 / v2));
-                                        while (step < -1.0 - eps_floor) {
-                                            bool interior = true;
-                                            double ssum = 0.0;
-                                            psq.assign(ka, 0.0);
-                                            for (size_t u = 0; u < ka; ++u) {
-                                                if (!mask[u]) continue;
-                                                const double ru = p1[u] - cur_pi[u];
-                                                const double vu = (p2[u] - p1[u]) - ru;
-                                                const double val = cur_pi[u] - 2.0 * step * ru + step * step * vu;
-                                                if (!(val > eps_floor) || !std::isfinite(val)) { interior = false; break; }
-                                                psq[u] = val;
-                                                ssum += val;
-                                            }
-                                            if (interior && ssum > 0.0 && std::isfinite(ssum)) {
-                                                for (size_t u = 0; u < ka; ++u) if (mask[u]) psq[u] /= ssum;
-                                                double ll_sq_in = 0.0;
-                                                em_step(psq, pnext, ll_sq_in);
-                                                ++sp_it;
-                                                const double ll_sq_out = eval_ll(pnext);
-                                                if (std::isfinite(ll_sq_out) && ll_sq_out >= ll_chosen) {
-                                                    chosen = pnext;
-                                                    ll_chosen = ll_sq_out;
-                                                    break;
-                                                }
-                                            }
-                                            step = 0.5 * (step - 1.0);
-                                        }
-                                    }
-                                    sp_delta = 0.0;
-                                    for (size_t u = 0; u < ka; ++u) if (mask[u]) sp_delta = std::max(sp_delta, std::abs(chosen[u] - cur_pi[u]));
-                                    cur_pi = chosen;
-                                    const double kg = kkt_gap(cur_pi);
-                                    if ((sp_delta <= em_tol && kg <= em_tol) ||
-                                        (sp_delta <= eps_floor) ||
-                                        (kg <= em_tol && (ll_chosen - ll0) <= eps_floor * (1.0 + std::abs(ll_chosen)))) {
+                                    const double ll_sq_out = eval_ll(pnext);
+                                    if (std::isfinite(ll_sq_out) && ll_sq_out >= ll_chosen) {
+                                        chosen = pnext;
+                                        ll_chosen = ll_sq_out;
                                         break;
                                     }
                                 }
-                                ll_best = eval_ll(cur_pi);
-                                iters_out = sp_it;
-                                delta_out = sp_delta;
-                                return std::isfinite(ll_best);
-                            };
-
-                            std::vector<uint8_t> alive(ka, 1U);
-                            double ll_full = -std::numeric_limits<double>::infinity();
-                            int sp_it = 0;
-                            double sp_delta = 0.0;
-                            (void)solve_em(alive, pi, ll_full, sp_it, sp_delta);
-                            em.iterations += sp_it;
-                            em.delta = std::max(em.delta, sp_delta);
-
-                            // Post-EM 1-sided boundary Wilks LRT (0 new constants): strictly test active components
-                            // whose removal leaves every EM term covered (no private EM terms, e.g., an absent
-                            // ancestral WT inside the convex hull of >= 2 derived sublineages). Under H0: pi_u = 0
-                            // on the simplex boundary, 2*(LL_full - LL_drop) ~ 0.5*chi2_0 + 0.5*chi2_1 with 1-sided
-                            // p = 0.5 * erfc(sqrt(max(0, lrt) / 2)). Prunes boundary 0.00-read stops and 1-2 sigma
-                            // phantom ancestors while preserving true 5%-98% WT founders!
-                            for (;;) {
-                                size_t n_alive = 0U;
-                                for (size_t u = 0; u < ka; ++u) if (alive[u]) ++n_alive;
-                                if (n_alive <= 1U) break;
-                                // Identify components with at least one private EM term among currently alive strains.
-                                std::vector<uint8_t> has_priv_term(ka, 0U);
-                                for (const auto& tm : terms) {
-                                    uint32_t alive_cnt = 0U;
-                                    uint32_t sole_u = 0U;
-                                    for (uint32_t k = 0; k < tm.cnt; ++k) {
-                                        const uint32_t u = lik_pool[tm.off + k].first;
-                                        if (alive[u]) { ++alive_cnt; sole_u = u; }
-                                    }
-                                    if (alive_cnt == 1U) has_priv_term[sole_u] = 1U;
-                                }
-                                size_t drop_u = ka;
-                                double worst_lrt = std::numeric_limits<double>::infinity();
-                                std::vector<double> best_drop_pi;
-                                double best_drop_ll = -std::numeric_limits<double>::infinity();
-                                for (size_t u = 0; u < ka; ++u) {
-                                    if (!alive[u] || has_priv_term[u]) continue;
-                                    alive[u] = 0U;
-                                    std::vector<double> pi_d;
-                                    double ll_d = -std::numeric_limits<double>::infinity();
-                                    int it_d = 0;
-                                    double del_d = 0.0;
-                                    const bool ok_d = solve_em(alive, pi_d, ll_d, it_d, del_d);
-                                    alive[u] = 1U;
-                                    if (!ok_d) continue;
-                                    const double lrt = 2.0 * (ll_full - ll_d);
-                                    const double p_one = (lrt <= 0.0) ? 1.0 : (0.5 * std::erfc(std::sqrt(lrt * 0.5)));
-                                    if (p_one > alpha_fdr / static_cast<double>(n_alive) || pi[u] <= em_tol) {
-                                        if (drop_u == ka || lrt < worst_lrt) {
-                                            drop_u = u;
-                                            worst_lrt = lrt;
-                                            best_drop_pi = std::move(pi_d);
-                                            best_drop_ll = ll_d;
-                                        }
-                                    }
-                                }
-                                if (drop_u == ka) break;
-                                alive[drop_u] = 0U;
-                                pi = std::move(best_drop_pi);
-                                ll_full = best_drop_ll;
+                                step = 0.5 * (step - 1.0);
                             }
                         }
-
-                        // Exact dimensional conversion: pi[u] is landmark/DNA mass share (since ll includes -log(n_u)),
-                        // so cell copy weight is pi[u] / n_u and DNA base mass weight is (pi[u] / n_u) * genome_bp[u].
-                        double mass_den = 0.0;
-                        for (size_t u = 0; u < ka; ++u) {
-                            const uint32_t gu = active[u];
-                            const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
-                            mass_den += copy_u * static_cast<double>(idx.genomes[gu].genome_bp);
-                        }
-                        const double sp_mass = sp_em_bases[sp];
-                        const double sp_rds = sp_em_reads[sp];
-                        if (mass_den > 0.0) {
-                            g_called[sp_eval[sp].best_g] = 0U;
-                            em.est_bases[sp_eval[sp].best_g] = 0.0;
-                            em.est_reads[sp_eval[sp].best_g] = 0.0;
-                            // Re-normalize strictly over surviving called components (r_u >= 0.5 & pi[u] > em_tol)
-                            // so zero 0.00-read called=1 strains are ever emitted and abundances sum cleanly to 1.0!
-                            std::vector<uint8_t> keep_u(ka, 0U);
-                            double keep_den = 0.0;
-                            for (size_t u = 0; u < ka; ++u) {
-                                const uint32_t gu = active[u];
-                                const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
-                                const double wu = (copy_u * static_cast<double>(idx.genomes[gu].genome_bp)) / mass_den;
-                                if (pi[u] > em_tol && sp_rds * wu >= 0.5) {
-                                    keep_u[u] = 1U;
-                                    keep_den += copy_u * static_cast<double>(idx.genomes[gu].genome_bp);
-                                }
-                            }
-                            if (!(keep_den > 0.0)) {
-                                // Fallback: keep single highest-weight active component
-                                size_t best_u = 0U;
-                                for (size_t u = 1; u < ka; ++u) if (pi[u] > pi[best_u]) best_u = u;
-                                keep_u[best_u] = 1U;
-                                const uint32_t gu = active[best_u];
-                                keep_den = (pi[best_u] / std::max(1.0, ev.values[gu].n)) * static_cast<double>(idx.genomes[gu].genome_bp);
-                            }
-                            uint32_t top_gu = active[0];
-                            double top_mass = -1.0;
-                            for (size_t u = 0; u < ka; ++u) {
-                                if (!keep_u[u]) continue;
-                                const uint32_t gu = active[u];
-                                const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
-                                const double wu = (copy_u * static_cast<double>(idx.genomes[gu].genome_bp)) / keep_den;
-                                const double b_u = sp_mass * wu;
-                                const double r_u = sp_rds * wu;
-                                g_called[gu] = 1U;
-                                g_qval[gu] = fit.genomes[gu].adjusted;
-                                em.est_bases[gu] = b_u;
-                                em.est_reads[gu] = r_u;
-                                if (b_u > top_mass) { top_mass = b_u; top_gu = gu; }
-                            }
-                            if (top_mass > 0.0) sp_eval[sp].best_g = top_gu;
+                        sp_delta = 0.0;
+                        for (size_t u = 0; u < ka; ++u) if (mask[u]) sp_delta = std::max(sp_delta, std::abs(chosen[u] - cur_pi[u]));
+                        cur_pi = chosen;
+                        const double kg = kkt_gap(cur_pi);
+                        if ((sp_delta <= em_tol && kg <= em_tol) ||
+                            (sp_delta <= eps_floor) ||
+                            (kg <= em_tol && (ll_chosen - ll0) <= eps_floor * (1.0 + std::abs(ll_chosen)))) {
+                            break;
                         }
                     }
-                    for (uint32_t gm : active) g_active[gm] = 0U;
+                    ll_best = eval_ll(cur_pi);
+                    iters_out = sp_it;
+                    delta_out = sp_delta;
+                    return std::isfinite(ll_best);
+                };
+                std::vector<uint8_t> alive(ka, 1U);
+                double ll_full = -std::numeric_limits<double>::infinity();
+                int sp_it = 0;
+                double sp_delta = 0.0;
+                (void)solve_em(alive, pi, ll_full, sp_it, sp_delta);
+                em_steps[slot].first += sp_it;
+                em_steps[slot].second = std::max(em_steps[slot].second, sp_delta);
+                // Post-EM 1-sided boundary Wilks LRT (0 new constants): strictly test active components
+                // whose removal leaves every EM term covered (no private EM terms, e.g., an absent
+                // ancestral WT inside the convex hull of >= 2 derived sublineages). Under H0: pi_u = 0
+                // on the simplex boundary, 2*(LL_full - LL_drop) ~ 0.5*chi2_0 + 0.5*chi2_1 with 1-sided
+                // p = 0.5 * erfc(sqrt(max(0, lrt) / 2)). Prunes boundary 0.00-read stops and 1-2 sigma
+                // phantom ancestors while preserving true 5%-98% WT founders!
+                for (;;) {
+                    size_t n_alive = 0U;
+                    for (size_t u = 0; u < ka; ++u) if (alive[u]) ++n_alive;
+                    if (n_alive <= 1U) break;
+                    // Identify components with at least one private EM term among currently alive strains.
+                    std::vector<uint8_t> has_priv_term(ka, 0U);
+                    for (const auto& tm : terms) {
+                        uint32_t alive_cnt = 0U;
+                        uint32_t sole_u = 0U;
+                        for (uint32_t k = 0; k < tm.cnt; ++k) {
+                            const uint32_t u = lik_pool[tm.off + k].first;
+                            if (alive[u]) { ++alive_cnt; sole_u = u; }
+                        }
+                        if (alive_cnt == 1U) has_priv_term[sole_u] = 1U;
+                    }
+                    size_t drop_u = ka;
+                    double worst_lrt = std::numeric_limits<double>::infinity();
+                    std::vector<double> best_drop_pi;
+                    double best_drop_ll = -std::numeric_limits<double>::infinity();
+                    for (size_t u = 0; u < ka; ++u) {
+                        if (!alive[u] || has_priv_term[u]) continue;
+                        alive[u] = 0U;
+                        std::vector<double> pi_d;
+                        double ll_d = -std::numeric_limits<double>::infinity();
+                        int it_d = 0;
+                        double del_d = 0.0;
+                        const bool ok_d = solve_em(alive, pi_d, ll_d, it_d, del_d);
+                        alive[u] = 1U;
+                        if (!ok_d) continue;
+                        const double lrt = 2.0 * (ll_full - ll_d);
+                        const double p_one = (lrt <= 0.0) ? 1.0 : (0.5 * std::erfc(std::sqrt(lrt * 0.5)));
+                        if (p_one > alpha_fdr / static_cast<double>(n_alive) || pi[u] <= em_tol) {
+                            if (drop_u == ka || lrt < worst_lrt) {
+                                drop_u = u;
+                                worst_lrt = lrt;
+                                best_drop_pi = std::move(pi_d);
+                                best_drop_ll = ll_d;
+                            }
+                        }
+                    }
+                    if (drop_u == ka) break;
+                    alive[drop_u] = 0U;
+                    pi = std::move(best_drop_pi);
+                    ll_full = best_drop_ll;
                 }
-                // Immediately release batch MultiStrainPage buffers!
-                std::vector<linked::MultiStrainPage>().swap(ms_pages);
             }
-            observations.clear();
-            std::vector<linked::Queries>().swap(observations);
+            // Exact dimensional conversion: pi[u] is landmark/DNA mass share (since ll includes -log(n_u)),
+            // so cell copy weight is pi[u] / n_u and DNA base mass weight is (pi[u] / n_u) * genome_bp[u].
+            double mass_den = 0.0;
+            for (size_t u = 0; u < ka; ++u) {
+                const uint32_t gu = active[u];
+                const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
+                mass_den += copy_u * static_cast<double>(idx.genomes[gu].genome_bp);
+            }
+            const double sp_mass = sp_em_bases[sp];
+            const double sp_rds = sp_em_reads[sp];
+            if (mass_den > 0.0) {
+                g_called[sp_eval[sp].best_g] = 0U;
+                em.est_bases[sp_eval[sp].best_g] = 0.0;
+                em.est_reads[sp_eval[sp].best_g] = 0.0;
+                // Re-normalize strictly over surviving called components (r_u >= 0.5 & pi[u] > em_tol)
+                // so zero 0.00-read called=1 strains are ever emitted and abundances sum cleanly to 1.0!
+                std::vector<uint8_t> keep_u(ka, 0U);
+                double keep_den = 0.0;
+                for (size_t u = 0; u < ka; ++u) {
+                    const uint32_t gu = active[u];
+                    const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
+                    const double wu = (copy_u * static_cast<double>(idx.genomes[gu].genome_bp)) / mass_den;
+                    if (pi[u] > em_tol && sp_rds * wu >= 0.5) {
+                        keep_u[u] = 1U;
+                        keep_den += copy_u * static_cast<double>(idx.genomes[gu].genome_bp);
+                    }
+                }
+                if (!(keep_den > 0.0)) {
+                    // Fallback: keep single highest-weight active component
+                    size_t best_u = 0U;
+                    for (size_t u = 1; u < ka; ++u) if (pi[u] > pi[best_u]) best_u = u;
+                    keep_u[best_u] = 1U;
+                    const uint32_t gu = active[best_u];
+                    keep_den = (pi[best_u] / std::max(1.0, ev.values[gu].n)) * static_cast<double>(idx.genomes[gu].genome_bp);
+                }
+                uint32_t top_gu = active[0];
+                double top_mass = -1.0;
+                for (size_t u = 0; u < ka; ++u) {
+                    if (!keep_u[u]) continue;
+                    const uint32_t gu = active[u];
+                    const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
+                    const double wu = (copy_u * static_cast<double>(idx.genomes[gu].genome_bp)) / keep_den;
+                    const double b_u = sp_mass * wu;
+                    const double r_u = sp_rds * wu;
+                    g_called[gu] = 1U;
+                    g_qval[gu] = fit.genomes[gu].adjusted;
+                    em.est_bases[gu] = b_u;
+                    em.est_reads[gu] = r_u;
+                    if (b_u > top_mass) { top_mass = b_u; top_gu = gu; }
+                }
+                if (top_mass > 0.0) sp_eval[sp].best_g = top_gu;
+            }
         }
+        for (uint32_t gm : active) g_active[gm] = 0U;
+    });
+    for (const auto& [steps, delta] : em_steps) {
+        em.iterations += steps;
+        em.delta = std::max(em.delta, delta);
     }
+}
+
+inline void SampleRun::settle() {
     // Clade-resolved deduplication and C0-continuous excess-copy attribution for uncalled
     // rank-ascended relatives (!called_species): prevents k-fold congener extrapolation and
     // called+uncalled double-counting while preserving high-depth novel co-occurors.
@@ -2308,160 +2531,217 @@ inline int profile_reads(const ProfileConfig& cfg) {
         }
     }
 
-    const double mu_xtalk = RHO_XTALK * tot_mic_em_xtalk;
+    mu_xtalk = RHO_XTALK * tot_mic_em_xtalk;
+}
 
-    // Optional per-read emission (--emit-reads / --emit-unclassified) + honest n_reads_unclassified.
-    if (need_emit && markers) {
-        const int opt_rc = open_opt_outputs();
-        if (opt_rc != lit::EXIT_OK) { cleanup_opt(); return opt_rc; }
-        struct OnFailure {
-            decltype(cleanup_opt)& clean;
-            int depth = std::uncaught_exceptions();
-            ~OnFailure() { if (std::uncaught_exceptions() > depth) clean(); }
-        } on_failure{cleanup_opt};
-        std::vector<uint8_t> g_is_called_sp(ng, 0U);
-        bool any_called_sp = false;
-        for (uint32_t g = 0; g < ng; ++g) {
-            if (sp_eval[idx.genomes[g].species_idx].called_species || ev.values[g].d > 0.0) {
-                g_is_called_sp[g] = 1U; any_called_sp = true;
+// The genomes whose centers may claim a read: all of a called species, and any with an observed private center.
+inline std::vector<uint8_t> SampleRun::found_genomes() const {
+    std::vector<uint8_t> found(ng, 0U);
+    for (uint32_t g = 0; g < ng; ++g) {
+        found[g] = sp_eval[idx.genomes[g].species_idx].called_species || ev.values[g].d > 0.0;
+    }
+    return found;
+}
+
+inline int SampleRun::emit_reads(int threads) {
+    stat_spill_bytes += owners.spill().off;
+    std::string err;
+    pdetail::ReadPass pass(r1, r2, threads, session.stream_compact, true);
+    if (!pass.open(err)) {
+        std::cerr << "error: cannot re-open reads for per-read output: " << err << "\n";
+        return lit::EXIT_INPUT_ERR;
+    }
+    // Workers fill one piece per chunk of reads; pieces are written in read order.
+    struct Piece {
+        std::string table;
+        std::array<std::string, 2> unclassified, nonhost;
+        uint64_t classified = 0;
+    };
+    const auto text = [](auto& piece) {
+        return std::array<std::string*, 5>{&piece.table, &piece.unclassified[0], &piece.unclassified[1], &piece.nonhost[0], &piece.nonhost[1]};
+    };
+    const size_t nworkers = pass.workers();
+    struct Worker {
+        pdetail::ThreadScratch scratch;
+        linked::IntegerPages::Reader owner;
+        std::vector<std::pair<uint32_t, uint32_t>> hits;
+        explicit Worker(const linked::IntegerPages& map) : owner(map) {}
+    };
+    std::vector<std::unique_ptr<Worker>> workers;
+    for (size_t w = 0; w < nworkers; ++w) workers.push_back(std::make_unique<Worker>(owners));
+    std::vector<Piece> pieces;
+    uint64_t emit_cls = 0ULL;
+    const auto& bitmap = idx.host_bloom;
+    const auto scanner = rolling::enabled() ? rolling::scan : analyze_and_extract_syncmers;
+    const int mates = is_pe ? 2 : 1;
+
+    // The decision of an exact count of filter hits, with as few second-stage probes as it needs.
+    const auto is_host = [&](pdetail::ThreadScratch& ts, const std::vector<Syncmer>& a, const std::vector<Syncmer>& b) {
+        const uint32_t n = static_cast<uint32_t>(a.size() + b.size());
+        uint32_t candidates = 0U;
+        for (const auto* v : {&a, &b}) for (const auto& s : *v) candidates += static_cast<uint32_t>(bitmap.candidate(s.hash));
+        auto [it, fresh] = ts.certificates.try_emplace(n);
+        if (fresh) it->second = CountCertificate::from(n, [this](uint32_t hits, uint32_t words) { return host_rule.fast(hits, words); });
+        const auto bounds = it->second;
+        if (candidates < bounds.first_true && n - candidates >= 2U) return false;
+        uint32_t hits = 0U;
+        for (const auto* v : {&a, &b}) {
+            for (const auto& s : *v) {
+                if (hits >= bounds.after_last_false) return true;
+                hits += static_cast<uint32_t>(bitmap.contains(s.hash));
             }
         }
-        // The old map is only needed within one high-word prefix. Values
-        // no longer change once that prefix has been visited in full.
-        linked::IntegerPages output_map(linked::buckets);
-        if (any_called_sp) {
-            std::unordered_map<uint64_t, uint32_t> k2g;
-            std::vector<uint64_t> bbuf;
-            for (uint32_t b = 0; b < linked::buckets; ++b) {
-                const auto& d = markers->dir[b];
-                if (d.detail + d.shared == 0U) continue;
-                k2g.clear();
-                const uint64_t n_w = uint64_t(d.detail) * 2ULL + uint64_t(d.shared);
-                bbuf.resize(static_cast<size_t>(n_w));
-                markers->read_rel(linked::data_offset + d.first * sizeof(uint64_t), bbuf.data(), n_w * sizeof(uint64_t));
-                for (uint32_t i = 0; i < d.detail; ++i) {
-                    linked::Landmark lm{};
-                    std::memcpy(&lm, bbuf.data() + 2U * i, sizeof(lm));
-                    const uint32_t g = lm.genome();
-                    if (g < ng && g_is_called_sp[g]) {
-                        const uint64_t kk = (uint64_t(b) << 32) | lm.suffix;
-                        auto it = k2g.find(kk);
-                        if (it == k2g.end()) k2g.emplace(kk, g);
-                        else if (it->second != UINT32_MAX && idx.genomes[it->second].species_idx != idx.genomes[g].species_idx) it->second = UINT32_MAX;
-                    }
-                }
-                const uint64_t* sh = bbuf.data() + uint64_t(d.detail) * 2ULL;
-                for (uint32_t i = 0; i < d.shared; ++i) {
-                    linked::Short sm{};
-                    std::memcpy(&sm, sh + i, sizeof(sm));
-                    const uint32_t g = sm.locus & linked::id_mask;
-                    if (g < ng && g_is_called_sp[g]) {
-                        const uint64_t kk = (uint64_t(b) << 32) | sm.suffix;
-                        auto it = k2g.find(kk);
-                        if (it == k2g.end()) k2g.emplace(kk, g);
-                        else if (it->second != UINT32_MAX && idx.genomes[it->second].species_idx != idx.genomes[g].species_idx) it->second = UINT32_MAX;
-                    }
-                }
-                output_map.write(b, k2g);
+        return host_rule.fast(hits, n) || (n - hits < 2U && host_rule.soft(hits, n));
+    };
+
+    const auto open_outputs = [&]() -> int {
+        int rc = lit::EXIT_OK;
+        if (cfg.emit_reads && !reads_file.is_open()) {
+            rc = reads_file.open(path("reads.tsv"));
+            if (rc != lit::EXIT_OK) return rc;
+            reads_file.write("read_id\tstatus\ttop_species_taxid\ttop_genome_id\tn_seeds\n");
+        }
+        for (int m = 0; m < mates; ++m) {
+            if (cfg.emit_unclassified && !unclassified_files[m].is_open()) {
+                rc = unclassified_files[m].open(path(pdetail::read_file_name("unclassified", is_pe, m, pass.fastq(m)).c_str()));
+                if (rc != lit::EXIT_OK) return rc;
+            }
+            if (cfg.emit_nonhost && !nonhost_files[m].is_open()) {
+                rc = nonhost_files[m].open(path(pdetail::read_file_name("nonhost", is_pe, m, pass.fastq(m)).c_str()));
+                if (rc != lit::EXIT_OK) return rc;
             }
         }
-        stat_spill_bytes += output_map.spill().off;
-        lit::SeqReader er1, er2;
-        std::string eerr;
-        if (!er1.open(cfg.r1_path, eerr) || (is_pe && !er2.open(cfg.r2_path, eerr))) {
-            cleanup_opt();
-            std::cerr << "error: cannot re-open FASTQ for per-read emission: " << eerr << "\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        lit::SeqRecord rec1, rec2;
-        std::vector<Syncmer> sv1, sv2;
-        std::unordered_map<uint32_t, uint32_t> g_hits;
-        uint64_t emit_cls = 0ULL, emit_uncls = 0ULL;
-        auto safe_id = [](std::string_view sv) -> std::string {
-            std::string out(sv.data(), sv.size());
-            for (char& ch : out) if (ch == '\t' || ch == '\r' || ch == '\n') ch = '_';
-            return out;
+        return lit::EXIT_OK;
+    };
+    int open_rc = lit::EXIT_OK;
+    // Compress what is ready on all workers, then write it in order.
+    const auto drain = [&](size_t used, bool last) {
+        std::vector<lit::BlockGzip::Block*> jobs;
+        const auto gather = [&](lit::BlockGzip& file, size_t which) {
+            if (!file.is_open()) return;
+            std::vector<std::string_view> parts;
+            for (size_t p = 0; p < used; ++p) parts.push_back(*text(pieces[p])[which]);
+            for (auto& block : file.cut(parts, last)) jobs.push_back(&block);
         };
-        while (er1.next(rec1, eerr)) {
-            if (is_pe && !er2.next(rec2, eerr)) break;
-            const std::string sid = fp_reads ? safe_id(rec1.name) : std::string{};
-            const bool m1_lc = analyze_and_extract_syncmers(rec1.seq.data(), rec1.seq.size(), sv1);
-            const bool m2_lc = is_pe ? analyze_and_extract_syncmers(rec2.seq.data(), rec2.seq.size(), sv2) : true;
-            if (m1_lc && m2_lc) {
-                if (fp_reads) std::fprintf(fp_reads, "%s\tlow_complexity\t0\t.\t0\n", sid.c_str());
-                continue;
-            }
-            if (has_host) {
-                uint32_t hh = 0U, he = 0U;
-                if (!m1_lc) for (const auto& s : sv1) { ++he; if (idx.host_bloom.contains(s.hash)) ++hh; }
-                if (is_pe && !m2_lc) for (const auto& s : sv2) { ++he; if (idx.host_bloom.contains(s.hash)) ++hh; }
-                const uint32_t elig = he - hh;
-                if (is_fast_host(hh, he) || (elig < 2U && is_soft_host(hh, he))) {
-                    if (fp_reads) std::fprintf(fp_reads, "%s\thost\t0\t.\t0\n", sid.c_str());
-                    continue;
+        for (int m = 0; m < mates; ++m) {
+            gather(unclassified_files[m], 1U + static_cast<size_t>(m));
+            gather(nonhost_files[m], 3U + static_cast<size_t>(m));
+        }
+        pass.team().run(jobs.size() * lit::InputTeam::chunk, nworkers, [&](size_t start) { jobs[start / lit::InputTeam::chunk]->compress(); });
+        if (reads_file.is_open()) for (size_t p = 0; p < used; ++p) reads_file.write(pieces[p].table);
+        for (int m = 0; m < mates; ++m) {
+            if (unclassified_files[m].is_open()) unclassified_files[m].flush();
+            if (nonhost_files[m].is_open()) nonhost_files[m].flush();
+        }
+    };
+
+    const bool read = pass.each_batch([&](const lit::SeqArena& a1, const lit::SeqArena* a2, size_t count) {
+        if (open_rc == lit::EXIT_OK) open_rc = open_outputs();
+        if (open_rc != lit::EXIT_OK) return;
+        constexpr size_t tile = pdetail::CLS_TILE;
+        const size_t n_tiles = (count + tile - 1) / tile;
+        const size_t used = (n_tiles + lit::InputTeam::chunk - 1) / lit::InputTeam::chunk;
+        if (pieces.size() < used) pieces.resize(used);
+        pass.team().run(n_tiles, nworkers, [&](size_t start) {
+            auto& w = *workers[(start / lit::InputTeam::chunk) % nworkers];
+            auto& ts = w.scratch;
+            auto& out = pieces[start / lit::InputTeam::chunk];
+            for (auto* s : text(out)) s->clear();
+            out.classified = 0;
+            const auto row = [&](std::string_view name, std::string_view status, uint64_t taxid, std::string_view genome, uint32_t seeds) {
+                if (!cfg.emit_reads) return;
+                const size_t at = out.table.size();
+                out.table.append(name);
+                for (size_t i = at; i < out.table.size(); ++i) {
+                    char& c = out.table[i];
+                    if (c == '\t' || c == '\r' || c == '\n') c = '_';
                 }
-            }
-            g_hits.clear();
-            uint32_t n_seeds = 0U;
-            auto scan_v = [&](const std::vector<Syncmer>& sv) {
-                for (const auto& s : sv) {
-                    const uint64_t kk = s.hash >> KEY54_SHIFT;
-                    if (kk >= linked::limit) continue;
-                    uint32_t g = 0;
-                    if (output_map.find(kk, g) && g < ng) { ++g_hits[g]; ++n_seeds; }
-                }
+                out.table += '\t';
+                out.table.append(status);
+                out.table += '\t';
+                out.table += std::to_string(taxid);
+                out.table += '\t';
+                out.table.append(genome);
+                out.table += '\t';
+                out.table += std::to_string(seeds);
+                out.table += '\n';
             };
-            if (!m1_lc) scan_v(sv1);
-            if (is_pe && !m2_lc) scan_v(sv2);
-            uint32_t best_g = UINT32_MAX, best_h = 0U;
-            for (const auto& [gg, hh] : g_hits) {
-                if (hh > best_h || (hh == best_h && gg < best_g)) { best_h = hh; best_g = gg; }
-            }
-            if (best_g < ng) {
-                ++emit_cls;
-                if (fp_reads) {
-                    const auto& gd = idx.genomes[best_g];
-                    auto gid = idx.get_str(gd.gid_str_off, gd.gid_str_len);
-                    std::fprintf(fp_reads, "%s\tclassified\t%llu\t%.*s\t%u\n",
-                                 sid.c_str(), static_cast<unsigned long long>(gd.species_taxid),
-                                 static_cast<int>(gid.size()), gid.data(), n_seeds);
+            const auto copy = [&](std::array<std::string, 2>& to, size_t i) {
+                lit::append_record(to[0], a1.is_fastq, a1.name_sv(i), a1.seq_sv(i), a1.qual_sv(i));
+                if (a2) lit::append_record(to[1], a2->is_fastq, a2->name_sv(i), a2->seq_sv(i), a2->qual_sv(i));
+            };
+            const size_t stop = std::min(n_tiles, start + lit::InputTeam::chunk);
+            for (size_t t = start; t < stop; ++t) {
+                const size_t i0 = t * tile, tk = std::min(tile, count - i0);
+                std::array<bool, tile> plain{};
+                for (size_t k = 0; k < tk; ++k) {
+                    const auto s1 = a1.seq_sv(i0 + k), s2 = a2 ? a2->seq_sv(i0 + k) : std::string_view{};
+                    const bool lc1 = scanner(s1.data(), s1.size(), ts.s1[k]);
+                    const bool lc2 = a2 ? scanner(s2.data(), s2.size(), ts.s2[k]) : true;
+                    plain[k] = lc1 && lc2;
+                    if (lc1) ts.s1[k].clear();
+                    if (lc2) ts.s2[k].clear();
+                    if (!has_host || plain[k]) continue;
+                    for (const auto& s : ts.s1[k]) bitmap.prefetch(s.hash);
+                    for (const auto& s : ts.s2[k]) bitmap.prefetch(s.hash);
                 }
-            } else {
-                ++emit_uncls;
-                if (fp_reads) std::fprintf(fp_reads, "%s\tunclassified\t0\t.\t0\n", sid.c_str());
-                if (gz_uncls.is_open()) {
-                    auto emit_rec = [&](const lit::SeqRecord& r, bool is_fq) {
-                        std::string buf;
-                        if (is_fq) {
-                            buf = "@" + r.name + "\n" + r.seq + "\n+\n" + r.qual + "\n";
-                        } else {
-                            buf = ">" + r.name + "\n" + r.seq + "\n";
+                for (size_t k = 0; k < tk; ++k) {
+                    const size_t i = i0 + k;
+                    const auto name = a1.name_sv(i);
+                    if (plain[k]) { row(name, "low_complexity", 0, ".", 0); continue; }
+                    if (has_host && is_host(ts, ts.s1[k], ts.s2[k])) { row(name, "host", 0, ".", 0); continue; }
+                    if (cfg.emit_nonhost) copy(out.nonhost, i);
+                    w.hits.clear();
+                    uint32_t n_seeds = 0U;
+                    for (const auto* v : {&ts.s1[k], &ts.s2[k]}) {
+                        for (const auto& s : *v) {
+                            uint32_t g = 0U;
+                            if (!linked::selected(s.hash) || !w.owner.find(s.hash >> KEY54_SHIFT, g) || g >= ng) continue;
+                            ++n_seeds;
+                            const auto hit = std::find_if(w.hits.begin(), w.hits.end(), [g](const auto& h) { return h.first == g; });
+                            if (hit == w.hits.end()) w.hits.emplace_back(g, 1U);
+                            else ++hit->second;
                         }
-                        gz_uncls.write(buf.data(), buf.size());
-                    };
-                    emit_rec(rec1, er1.is_fastq());
-                    if (is_pe) emit_rec(rec2, er2.is_fastq());
+                    }
+                    // Most seeds, then the lowest genome number.
+                    uint32_t best_g = UINT32_MAX, best_h = 0U;
+                    for (const auto& [g, h] : w.hits) if (h > best_h || (h == best_h && g < best_g)) { best_h = h; best_g = g; }
+                    if (best_g < ng) {
+                        ++out.classified;
+                        const auto& gd = idx.genomes[best_g];
+                        row(name, "classified", gd.species_taxid, idx.get_str(gd.gid_str_off, gd.gid_str_len), n_seeds);
+                    } else {
+                        row(name, "unclassified", 0, ".", 0);
+                        if (cfg.emit_unclassified) copy(out.unclassified, i);
+                    }
                 }
             }
-        }
-        if (!idx.host_bloom.readable()) {
-            cleanup_opt();
-            std::cerr << "error: cannot read host bitmap confirmation words\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        if (gz_uncls.is_open() && !gz_uncls.close()) { cleanup_opt(); return lit::EXIT_INPUT_ERR; }
-        if (fp_reads) {
-            if (std::fflush(fp_reads) != 0 || ::fsync(fileno(fp_reads)) != 0 || std::fclose(fp_reads) != 0) {
-                fp_reads = nullptr; cleanup_opt(); return lit::EXIT_INPUT_ERR;
-            }
-            fp_reads = nullptr;
-        }
-        const uint64_t rem = (n_reads_input >= n_reads_host + n_reads_lc) ? (n_reads_input - n_reads_host - n_reads_lc) : 0ULL;
-        n_reads_micro = std::min(rem, emit_cls);
-        n_reads_uncls = rem - n_reads_micro;
-        (void)emit_uncls;
-        idx.release_query_tables();
-    } else {
+        });
+        if (!bitmap.readable()) throw std::runtime_error("cannot read host bitmap confirmation words");
+        for (size_t p = 0; p < used; ++p) emit_cls += pieces[p].classified;
+        drain(used, false);
+    }, err);
+    if (!read) {
+        std::cerr << "error reading input: " << err << "\n";
+        return lit::EXIT_INPUT_ERR;
+    }
+    if (open_rc == lit::EXIT_OK) open_rc = open_outputs(); // no reads at all
+    if (open_rc != lit::EXIT_OK) {
+        std::cerr << "error: cannot open a per-read output file in " << cfg.out_dir << "\n";
+        return open_rc;
+    }
+    drain(0, true);
+    pass.close();
+    reads_file.close();
+    for (auto* files : {&unclassified_files, &nonhost_files}) for (auto& f : *files) f.close();
+    const uint64_t rem = (n_reads_input >= n_reads_host + n_reads_lc) ? (n_reads_input - n_reads_host - n_reads_lc) : 0ULL;
+    n_reads_micro = std::min(rem, emit_cls);
+    n_reads_uncls = rem - n_reads_micro;
+    return lit::EXIT_OK;
+}
+
+inline int SampleRun::report(int threads) {
+    if (!need_emit) {
         uint64_t add_uncls = 0ULL;
         if (ev.query_centers == 0ULL || ev.matching == 0ULL) {
             add_uncls = n_reads_micro;
@@ -2472,9 +2752,6 @@ inline int profile_reads(const ProfileConfig& cfg) {
         n_reads_micro -= add_uncls;
         n_reads_uncls += add_uncls;
     }
-    markers.reset();
-    idx.invalidate_main_table();
-
     double tot_sp_bases = 0.0, tot_sp_copies = 0.0;
     for (uint32_t sp = 0; sp < ns; ++sp) {
         if (!sp_eval[sp].called_species) continue;
@@ -2516,6 +2793,9 @@ inline int profile_reads(const ProfileConfig& cfg) {
         double min_q = 1.0;
     };
     std::unordered_map<uint64_t, TaxAgg> tax_map;
+    report::Tree tree;
+    struct Placement { report::Tree::Lineage up{}; uint64_t at = report::ROOT; double reads = 0.0, copies = 0.0; std::vector<uint64_t> strains; };
+    std::vector<Placement> placements;
 
     auto find_taxon = [&](uint64_t tid) -> const TaxonDisk* {
         if (idx.hdr.n_taxa == 0 || tid == 0) return nullptr;
@@ -2563,6 +2843,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         double sp_r = sp_em_reads[sp];
         double sp_c = 0.0;
         for (uint32_t g : sp_members[sp]) sp_c += (em.est_bases[g] * sc_t) / static_cast<double>(std::max<uint64_t>(1, idx.genomes[g].genome_bp));
+        Placement place;
         // Called strains (only if called at species rank).
         if (ev.called_species) {
             for (uint32_t g : sp_members[sp]) {
@@ -2571,6 +2852,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
                 double gc = gb_s / static_cast<double>(std::max<uint64_t>(1, idx.genomes[g].genome_bp));
                 std::string gname(idx.get_str(idx.genomes[g].name_str_off, idx.genomes[g].name_str_len));
                 if (idx.genomes[g].taxid != idx.genomes[g].species_taxid) {
+                    place.strains.push_back(idx.genomes[g].taxid);
                     add_tax_node(0, idx.genomes[g].taxid, gname, true, gb_s, gc, em.est_reads[g], g_ani[g].ani, g_qval[g]);
                 }
             }
@@ -2588,6 +2870,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
             if (cur == idx.species[sp].species_taxid) rc = 1;
             if (rc >= 1 && rc <= 7 && !has_rank[rc]) {
                 has_rank[rc] = true;
+                place.up[rc] = cur;
                 bool ok = (rc >= ev.ascent_rank);
                 add_tax_node(rc, cur, sname, ok, sp_b, sp_c, sp_r, ev.ani, ev.q_val);
             }
@@ -2606,6 +2889,22 @@ inline int profile_reads(const ProfileConfig& cfg) {
             add_tax_node(3, idx.species[sp].family_taxid, "family_" + std::to_string(idx.species[sp].family_taxid),
                          3 >= ev.ascent_rank, sp_b, sp_c, sp_r, ev.ani, ev.q_val);
         }
+        const std::array<uint64_t, 4> manifest{0ULL, idx.species[sp].species_taxid, idx.species[sp].genus_taxid, idx.species[sp].family_taxid};
+        for (size_t rc = 1; rc < manifest.size(); ++rc) if (!has_rank[rc]) place.up[rc] = manifest[rc];
+        // The lowest rank at which this organism is called.
+        for (size_t rc = std::max<size_t>(1, ev.ascent_rank); rc < place.up.size() && place.at == report::ROOT; ++rc) {
+            if (place.up[rc]) place.at = place.up[rc];
+        }
+        place.reads = sp_r;
+        place.copies = sp_c;
+        placements.push_back(std::move(place));
+    }
+
+    for (const auto& [tid, ta] : tax_map) tree.add(tid, ta.rank_code, ta.name);
+    for (const auto& p : placements) {
+        tree.link(p.up);
+        for (uint64_t strain : p.strains) tree.link(p.up, strain);
+        tree.assign(p.at, p.reads, p.copies);
     }
 
     double rank_tot_b[8] = {0}, rank_tot_c[8] = {0};
@@ -2661,7 +2960,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
         const double mu_xtalk_per_bp = mu_xtalk /
             std::max({tot_called_bp, mean_ref_bp, static_cast<double>(rx_cat.total_bp), 1000.0});
         std::vector<rx::Call> rx_calls = rx_readout.run(
-            nworkers, mu_xtalk_per_bp, alpha_fdr, cfg.alpha_rank, amr_q_bp_eff);
+            threads, mu_xtalk_per_bp, alpha_fdr, cfg.alpha_rank, amr_q_bp_eff);
         if (!rx_calls.empty()) {
             std::vector<double> pvs(rx_calls.size());
             for (size_t i = 0; i < rx_calls.size(); ++i) {
@@ -3095,7 +3394,7 @@ inline int profile_reads(const ProfileConfig& cfg) {
 
     // taxonomy.tsv
     std::string tx_buf = "rank\ttaxid\tname\tcalled\tsequence_abundance\ttaxonomic_abundance\t"
-                         "estimated_reads\testimated_ani\tq_value\n";
+                         "estimated_reads\testimated_ani\tq_value\tparent_taxid\tlineage\n";
     for (const auto& ta : tax_rows) {
         double sa = (ta.called && rank_tot_b[ta.rank_code] > 0.0) ? ta.bases / rank_tot_b[ta.rank_code] : 0.0;
         double t_ab = (ta.called && rank_tot_c[ta.rank_code] > 0.0) ? ta.copies / rank_tot_c[ta.rank_code] : 0.0;
@@ -3117,6 +3416,10 @@ inline int profile_reads(const ProfileConfig& cfg) {
         tx_buf += pdetail::fmt_f(ani, 5, nan_cnt, inf_cnt);
         tx_buf.push_back('\t');
         tx_buf += pdetail::fmt_sci(ta.min_q, nan_cnt, inf_cnt);
+        tx_buf.push_back('\t');
+        tx_buf += std::to_string(tree.parent(ta.taxid));
+        tx_buf.push_back('\t');
+        tx_buf += tree.lineage(ta.taxid);
         tx_buf.push_back('\n');
     }
 
@@ -3161,10 +3464,10 @@ inline int profile_reads(const ProfileConfig& cfg) {
     double cg_peak = pdetail::get_cgroup_memory_peak_mb();
     std::string cg_peak_s = (cg_peak >= 0.0) ? pdetail::fmt_f(cg_peak, 2, nan_cnt, inf_cnt) : "null";
     std::string sm_buf = "{\n"
-        "  \"index_mode\": \"" + std::string(index_mode_name(active_mode)) + "\",\n"
+        "  \"index_mode\": \"" + std::string(index_mode_name(session.active_mode)) + "\",\n"
         "  \"cgroup_memory_peak_mb\": " + cg_peak_s + ",\n"
         "  \"spill_bytes\": " + std::to_string(stat_spill_bytes) + ",\n"
-        "  \"projected_bytes\": " + std::to_string(stat_projected_bytes) + ",\n"
+        "  \"projected_bytes\": " + std::to_string(0) + ",\n"
         "  \"index_format_version\": " + std::to_string(idx.hdr.format_version) + ",\n"
         "  \"index_query_side_decoys\": false,\n"
         "  \"decoy_uniq_fragments\": " + pdetail::fmt_f(total_decoy_uniq, 2, nan_cnt, inf_cnt) + ",\n"
@@ -3181,11 +3484,11 @@ inline int profile_reads(const ProfileConfig& cfg) {
         "  \"n_called_genera\": " + std::to_string(n_called_genera) + ",\n"
         "  \"n_called_families\": " + std::to_string(n_called_families) + ",\n"
         "  \"n_called_amr\": " + std::to_string(n_called_amr) + ",\n"
-        "  \"amr_status\": \"" + amr_status + "\",\n"
+        "  \"amr_status\": \"" + session.amr_status + "\",\n"
         "  \"amr_warning\": \"" + [&]() {
             std::string esc;
-            esc.reserve(amr_warning.size());
-            for (unsigned char ch : amr_warning) {
+            esc.reserve(session.amr_warning.size());
+            for (unsigned char ch : session.amr_warning) {
                 if (ch == '"') esc += "\\\"";
                 else if (ch == '\\') esc += "\\\\";
                 else if (ch == '\n') esc += "\\n";
@@ -3197,10 +3500,10 @@ inline int profile_reads(const ProfileConfig& cfg) {
             return esc;
         }() + "\",\n"
         "  \"estimated_error_rate\": " + pdetail::fmt_f(eps_hat, 6, nan_cnt, inf_cnt) + ",\n"
-        "  \"estimated_error_rate_se\": " + pdetail::fmt_f(eps_se, 6, nan_cnt, inf_cnt) + ",\n"
+        "  \"estimated_error_rate_se\": " + pdetail::fmt_f(0.0, 6, nan_cnt, inf_cnt) + ",\n"
         "  \"estimated_error_rate_lo\": " + pdetail::fmt_f(eps_lo, 6, nan_cnt, inf_cnt) + ",\n"
         "  \"estimated_error_rate_hi\": " + pdetail::fmt_f(eps_hi, 6, nan_cnt, inf_cnt) + ",\n"
-        "  \"error_rate_source\": \"" + std::string(eps_source) + "\",\n"
+        "  \"error_rate_source\": \"" + std::string("molecule_overlap_phred") + "\",\n"
         "  \"em_iterations\": " + std::to_string(em.iterations) + ",\n"
         "  \"em_max_iterations\": " + std::to_string(em.max_iterations) + ",\n"
         "  \"em_converged\": " + std::string(em.converged ? "true" : "false") + ",\n"
@@ -3224,28 +3527,258 @@ inline int profile_reads(const ProfileConfig& cfg) {
         "  \"inf_count\": " + std::to_string(inf_cnt) + ",\n"
         "  \"peak_rss_mb\": " + pdetail::fmt_f(peak_rss, 2, nan_cnt, inf_cnt) + ",\n"
         "  \"wall_sec\": " + pdetail::fmt_f(wall_sec, 4, nan_cnt, inf_cnt) + ",\n"
-        "  \"threads\": " + std::to_string(nthreads) + ",\n"
+        "  \"threads\": " + std::to_string(cfg.threads) + ",\n"
         "  \"version\": \"" + std::string(VERSION_STR) + "\"\n"
         "}\n";
 
-    int rc = lit::atomic_write_file(p_species, sp_buf);
-    if (rc == lit::EXIT_OK) rc = lit::atomic_write_file(p_strains, st_buf);
-    if (rc == lit::EXIT_OK) rc = lit::atomic_write_file(p_tax, tx_buf);
-    if (rc == lit::EXIT_OK) rc = lit::atomic_write_file(p_amr, am_buf);
-    if (rc == lit::EXIT_OK) rc = lit::atomic_write_file(p_sum, sm_buf);
-    if (rc == lit::EXIT_OK && cfg.emit_unclassified) {
-        if (lit::is_symlink_path(p_uncls)) rc = lit::EXIT_SAFETY_ERR;
-        else if (std::rename(uncls_tmp.c_str(), p_uncls.c_str()) != 0) rc = lit::EXIT_INPUT_ERR;
+    int rc = lit::atomic_write_file(path("species.tsv"), sp_buf);
+    if (rc == lit::EXIT_OK) rc = lit::atomic_write_file(path("strains.tsv"), st_buf);
+    if (rc == lit::EXIT_OK) rc = lit::atomic_write_file(path("taxonomy.tsv"), tx_buf);
+    if (rc == lit::EXIT_OK) rc = lit::atomic_write_file(path("amr.tsv"), am_buf);
+    if (cfg.formats.kreport || cfg.formats.mpa || cfg.formats.cami) {
+        const uint64_t withheld = n_reads_host + n_reads_lc;
+        tree.finish(n_reads_input > withheld ? n_reads_input - withheld : 0ULL);
+        if (rc == lit::EXIT_OK && cfg.formats.kreport) rc = lit::atomic_write_file(path("report.kreport"), tree.kreport(n_reads_input));
+        if (rc == lit::EXIT_OK && cfg.formats.mpa) rc = lit::atomic_write_file(path("profile.mpa"), tree.mpa());
+        if (rc == lit::EXIT_OK && cfg.formats.cami) rc = lit::atomic_write_file(path("profile.cami"), tree.cami(report::sample_name(r1.front())));
     }
-    if (rc == lit::EXIT_OK && cfg.emit_reads) {
-        if (lit::is_symlink_path(p_reads)) rc = lit::EXIT_SAFETY_ERR;
-        else if (std::rename(reads_tmp.c_str(), p_reads.c_str()) != 0) rc = lit::EXIT_INPUT_ERR;
+    if (rc == lit::EXIT_OK) rc = lit::atomic_write_file(path("summary.json"), sm_buf);
+    if (rc == lit::EXIT_OK) rc = reads_file.commit();
+    for (auto* files : {&unclassified_files, &nonhost_files}) {
+        for (auto& f : *files) if (rc == lit::EXIT_OK) rc = f.commit();
     }
-    if (rc != lit::EXIT_OK) {
-        cleanup_opt();
-        return rc;
+    return rc;
+}
+
+// Threads and memory handed out to samples that read their input at the same
+// time. A sample gets at least enough threads for decompression, parsing and
+// record work to overlap, and the last ones share whatever is idle.
+class ThreadShares {
+    std::mutex mutex_;
+    std::condition_variable returned_;
+    int idle_;
+    size_t waiting_;
+    const int least_;
+public:
+    ThreadShares(int threads, size_t samples, int least) : idle_(threads), waiting_(samples), least_(std::min(least, threads)) {}
+    int take() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        returned_.wait(lock, [&] { return idle_ >= least_; });
+        const auto together = static_cast<int>(std::min<size_t>(waiting_, static_cast<size_t>(idle_ / least_)));
+        const int share = std::max(least_, idle_ / std::max(1, together));
+        --waiting_;
+        idle_ -= share;
+        return share;
     }
+    void give(int share) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        idle_ += share;
+        returned_.notify_all();
+    }
+};
+
+// Profile samples that share one open index and every pass over it. codes[i]
+// receives the exit code of sample i; a bad sample does not stop the others.
+inline int profile_group(std::vector<ProfileConfig>& configs, std::vector<int>& codes) {
+    const size_t n = configs.size();
+    const int threads = configs.front().threads;
+    codes.assign(n, lit::EXIT_OK);
+    IndexSession session;
+    session.samples = n;
+    std::vector<std::unique_ptr<SampleRun>> runs;
+    for (const auto& c : configs) runs.push_back(std::make_unique<SampleRun>(c, session));
+    for (size_t i = 0; i < n; ++i) codes[i] = runs[i]->prepare();
+    if (n == 1 && codes[0] != lit::EXIT_OK) return codes[0];
+    const int opened = session.open(configs.front());
+    if (opened != lit::EXIT_OK) return opened;
+
+    std::mutex log;
+    const auto attempt = [&](size_t i, const auto& stage) {
+        if (codes[i] != lit::EXIT_OK) return;
+        if (n == 1) { codes[i] = stage(*runs[i]); return; }
+        try {
+            const int rc = stage(*runs[i]);
+            if (rc != lit::EXIT_OK) codes[i] = rc;
+        } catch (const std::bad_alloc&) {
+            codes[i] = lit::EXIT_INPUT_ERR;
+            std::lock_guard<std::mutex> lock(log);
+            std::cerr << "error: out of memory (allocation failed)\n";
+        } catch (const std::exception& e) {
+            codes[i] = lit::EXIT_INPUT_ERR;
+            std::lock_guard<std::mutex> lock(log);
+            std::cerr << "error: " << e.what() << "\n";
+        }
+        if (codes[i] != lit::EXIT_OK) {
+            std::lock_guard<std::mutex> lock(log);
+            std::cerr << "error: sample in " << configs[i].out_dir << " was not profiled\n";
+        }
+    };
+    // Between passes each sample needs one thread; a lone sample gets them all.
+    const auto each = [&](const auto& stage) {
+        const int inner = std::max(1, threads / static_cast<int>(std::min<size_t>(n, 1024)));
+        pdetail::for_each_index(n, threads, [&](size_t i) { attempt(i, [&](SampleRun& r) { return stage(r, n == 1 ? threads : inner); }); });
+    };
+    // Passes over reads: several samples at once, each with its own share.
+    const auto each_reading = [&](const auto& stage) {
+        std::vector<std::pair<uint64_t, size_t>> order;
+        for (size_t i = 0; i < n; ++i) order.emplace_back(runs[i]->input_bytes(), i);
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+        const int least = pdetail::reading_threads(configs);
+        // Two batches of each mate, and the compressed intervals in flight.
+        const uint64_t per_sample = session.stream_compact ? (64ULL << 20) : (256ULL << 20);
+        const uint64_t room = std::max<uint64_t>(1, pdetail::get_available_ram_bytes() / 2ULL / per_sample);
+        const size_t together = std::clamp<size_t>(static_cast<size_t>(threads / least), 1, static_cast<size_t>(std::min<uint64_t>(n, room)));
+        ThreadShares shares(threads, n, std::max(least, threads / static_cast<int>(std::max<size_t>(1, together))));
+        std::atomic<size_t> next{0};
+        const auto work = [&]() {
+            for (size_t k; (k = next.fetch_add(1)) < n;) {
+                const int share = shares.take();
+                attempt(order[k].second, [&](SampleRun& r) { return stage(r, share); });
+                shares.give(share);
+            }
+        };
+        std::vector<std::thread> team;
+        for (size_t t = 1; t < together; ++t) team.emplace_back(work);
+        work();
+        for (auto& t : team) t.join();
+    };
+    const auto live = [&] {
+        std::vector<size_t> ids;
+        for (size_t i = 0; i < n; ++i) if (codes[i] == lit::EXIT_OK) ids.push_back(i);
+        return ids;
+    };
+    // A streamed run keeps one I/O tile per thread for its accumulators, as it does for its queries.
+    const uint64_t budget = (n == 1 && session.stream_compact)
+        ? static_cast<uint64_t>(threads) * index_io_tile : configs.front().shared_ram_budget;
+    const bool any_reads = std::any_of(runs.begin(), runs.end(), [](const auto& r) { return r->wants_reads(); });
+
+    each_reading([](SampleRun& r, int share) { return r.ingest(share); });
+    if (!any_reads) session.idx.release_host_and_amr();
+    pdetail::trim_heap();
+
+    {
+        const auto ids = live();
+        std::vector<linked::Source> sources;
+        for (const auto i : ids) sources.push_back(runs[i]->source());
+        if (ids.empty()) return lit::EXIT_OK;
+        // Every joining thread holds about four I/O tiles, which a streamed run has to bound.
+        const int joiners = session.stream_compact && n == 1 ? std::min(threads, 32) : threads;
+        auto evidence = linked::collect(session.idx, *session.markers, sources, threads, joiners, session.stream_compact, budget);
+        std::vector<linked::Evidence*> found(n, nullptr);
+        for (size_t k = 0; k < ids.size(); ++k) found[ids[k]] = &evidence[k];
+        pdetail::for_each_index(n, threads, [&](size_t i) {
+            attempt(i, [&](SampleRun& r) { r.analyze(std::move(*found[i])); return lit::EXIT_OK; });
+        });
+    }
+
+    // Strains: landmark-bounded batches (<= 2^20 candidate landmarks -> < 32 MiB of pages) so that
+    // even hundreds of multi-strain species stay small in streaming mode. Species of several samples
+    // share a batch, and a mapped index may use its larger budget. Batching never affects a result.
+    {
+        const double cap = session.stream_compact ? static_cast<double>(1ULL << 20)
+                                                  : std::max(static_cast<double>(1ULL << 20), static_cast<double>(budget) / 128.0);
+        struct Batch { std::vector<std::pair<size_t, std::vector<uint32_t>>> parts; };
+        std::vector<Batch> batches;
+        double filled = 0.0;
+        std::vector<size_t> last(n, 0);
+        for (const auto i : live()) {
+            for (const auto& task : runs[i]->strain_tasks()) {
+                if (batches.empty() || filled + task.landmarks > cap) { batches.emplace_back(); filled = 0.0; }
+                auto& parts = batches.back().parts;
+                if (parts.empty() || parts.back().first != i) parts.push_back({i, {}});
+                parts.back().second.push_back(task.sp);
+                filled += task.landmarks;
+                last[i] = batches.size() - 1;
+            }
+        }
+        for (size_t b = 0; b < batches.size(); ++b) {
+            auto& parts = batches[b].parts;
+            std::vector<linked::StrainRequest> requests;
+            for (auto& [i, species] : parts) requests.push_back(runs[i]->strain_request(species, last[i] == b));
+            linked::collect_multistrain(session.idx, *session.markers, requests, threads, session.stream_compact, budget);
+            pdetail::for_each_index(parts.size(), threads, [&](size_t k) {
+                attempt(parts[k].first, [&](SampleRun& r) {
+                    r.solve_strains(parts[k].second, requests[k].pages, parts.size() == 1 ? threads : 1);
+                    return lit::EXIT_OK;
+                });
+                std::vector<linked::MultiStrainPage>().swap(requests[k].pages);
+            });
+        }
+    }
+    each([](SampleRun& r, int) { r.settle(); return lit::EXIT_OK; });
+    pdetail::trim_heap();
+
+    if (any_reads) {
+        std::vector<size_t> ids;
+        std::vector<std::vector<uint8_t>> found;
+        for (const auto i : live()) {
+            auto genomes = runs[i]->found_genomes();
+            if (std::find(genomes.begin(), genomes.end(), uint8_t{1}) == genomes.end()) continue;
+            ids.push_back(i);
+            found.push_back(std::move(genomes));
+        }
+        {
+            linked::ReferenceTable table(*session.markers, session.stream_compact);
+            std::vector<std::vector<linked::IntegerPages::Pair>> pairs(static_cast<size_t>(std::max(1, threads)));
+            linked::sweep(table, ids.size(), threads, threads, budget, false, [&](uint32_t b, size_t s, int tid, auto bucket) {
+                auto& mine = pairs[static_cast<size_t>(tid)];
+                for (uint32_t i = b, stop = std::min(linked::buckets, b + linked::page_buckets); i < stop; ++i) {
+                    const auto& d = session.markers->dir[i];
+                    if (d.detail + d.shared == 0U) continue;
+                    linked::bucket_owners(bucket(i), d, session.idx, found[s], mine);
+                    runs[ids[s]]->owner_map().write(i, mine);
+                }
+            });
+        }
+        pdetail::trim_heap();
+        each_reading([](SampleRun& r, int share) { return r.emit_reads(share); });
+        session.idx.release_query_tables();
+    }
+    each([](SampleRun& r, int inner) { return r.report(inner); });
     return lit::EXIT_OK;
+}
+
+// Profile one or many samples. Many samples share each pass over the index as
+// long as their queries fit the memory and file handles at hand; beyond that
+// they are taken in as few groups as possible. Returns the worst exit code.
+inline int profile_samples(std::vector<ProfileConfig> samples) {
+    if (samples.empty()) return lit::EXIT_INPUT_ERR;
+    const int threads = resolve_threads(samples.front().threads);
+    size_t group = 1;
+    if (samples.size() > 1) {
+        struct rlimit files {};
+        uint64_t handles = 256;
+        if (::getrlimit(RLIMIT_NOFILE, &files) == 0) {
+            files.rlim_cur = files.rlim_max;
+            (void)::setrlimit(RLIMIT_NOFILE, &files);
+            if (::getrlimit(RLIMIT_NOFILE, &files) == 0) handles = files.rlim_cur;
+        }
+        const uint64_t budget = std::max<uint64_t>(samples.front().stripe_ram_budget, pdetail::get_available_ram_bytes() / 4ULL);
+        const auto least = static_cast<uint64_t>(pdetail::reading_threads(samples));
+        // What a sample keeps while it waits for the shared pass: a few hundred bytes per
+        // reference genome and one partly filled block per query page and reading lane.
+        const uint64_t resident = SampleRun::bytes_per_genome * pdetail::genome_count(samples.front().index_path)
+                                + least * linked::n_pages * linked::Pages::frame_bytes(linked::n_pages);
+        // One spool per reading lane, one per accumulator, and the read files.
+        const uint64_t open_files = least + 8ULL;
+        const uint64_t spare = handles / 2ULL > 2ULL * static_cast<uint64_t>(threads) ? handles / 2ULL - 2ULL * static_cast<uint64_t>(threads) : 1ULL;
+        group = static_cast<size_t>(std::clamp<uint64_t>(std::min(budget / std::max<uint64_t>(1, resident), spare / open_files), 1ULL, samples.size()));
+        for (auto& s : samples) s.shared_ram_budget = budget;
+    }
+    int worst = lit::EXIT_OK;
+    for (size_t at = 0; at < samples.size(); at += group) {
+        std::vector<ProfileConfig> part(samples.begin() + static_cast<std::ptrdiff_t>(at),
+                                        samples.begin() + static_cast<std::ptrdiff_t>(std::min(samples.size(), at + group)));
+        for (auto& s : part) {
+            s.threads = threads;
+            if (part.size() > 1) s.stripe_ram_budget = static_cast<size_t>(s.shared_ram_budget / part.size());
+        }
+        std::vector<int> codes;
+        const int rc = profile_group(part, codes);
+        if (rc != lit::EXIT_OK) return rc;
+        for (const int c : codes) worst = std::max(worst, c);
+    }
+    return worst;
 }
 
 } // namespace litd

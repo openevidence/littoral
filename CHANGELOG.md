@@ -1,5 +1,42 @@
 # Changelog
 
+## [1.2.0] - 2026-12-29
+
+Workflow and high-core release. No statistic, constant or index format changes: `species.tsv`, `strains.tsv` and `amr.tsv` are byte-identical to `1.1.0`, and Format v4 indexes keep working.
+
+### Added
+- **Standard profiles:** `--format kreport,mpa,cami|all` (`formats=` in Python) writes `report.kreport` (Kraken 2 report with exact clade sums), `profile.mpa` (MetaPhlAn-style) and `profile.cami` (CAMI Bioboxes 0.9.1).
+- **Complete taxonomy table:** `taxonomy.tsv` ends with two new columns, `parent_taxid` and `lineage`. Earlier columns keep their positions.
+- **Native taxonomies:** `littoral build --genomes-dir <dir>` indexes a folder of FASTA files. `--gtdb-taxonomy` reads GTDB lineage files and `--ncbi-taxonomy-dir` reads `nodes.dmp`, `names.dmp` and `merged.dmp` (with `--genome-taxids`, an assembly summary, or FASTA headers naming each genome). `--manifest` with `--taxonomy` is unchanged.
+- **Cohorts and lanes:** `--samples samples.tsv` (`littoral.profile_cohort()`) profiles many samples while reading the index once; each sample's files equal those of its own run. `--r1 L1,L2` and `--r2 L1,L2` join the lanes of one sample.
+- **Host-free reads:** `--emit-nonhost` writes the reads that passed the host filter.
+- **Standard input:** `--r1 -` reads one single-end stream.
+
+### Changed
+- **Paired read files:** `--emit-unclassified` writes synchronized `unclassified_R1.fastq.gz` and `unclassified_R2.fastq.gz` for paired input instead of one interleaved `unclassified.fastq.gz`, and `.fasta.gz` files for FASTA input. Single-end FASTQ keeps `unclassified.fastq.gz`.
+- **Default threads:** without `--threads`, `build` and `profile` use `OMP_NUM_THREADS`, or every usable processor if it is unset, instead of one thread. `summary.json` records the number used.
+
+### Performance
+Medians on one 60-vCPU Google Cloud `c3d-standard-60`, the 8,522-genome index with the human host filter, warm page cache, both versions on the same machine.
+
+| Workload (paired 2 x 150 bp) | `1.1.0` | `1.2.0` |
+|---|---:|---:|
+| 95% *E. coli*, 20M pairs, 60 threads | 28.6 s | 5.4 s |
+| 95% *E. coli*, 20M pairs, 16 threads | 29.6 s | 10.6 s |
+| CAMI II marine, 16.7M pairs, 60 threads | 9.2 s | 4.8 s |
+| CAMI II marine, 16.7M pairs, 16 threads | 8.8 s | 8.3 s |
+| CAMI II marine, 16 threads, streamed index | 9.2 s, 337 MB | 9.6 s, 342 MB |
+| CAMI II marine, 60 threads, streamed index | 9.4 s, 375 MB | 6.5 s, 402 MB |
+| `--emit-reads --emit-unclassified`, marine, 60 threads | 220.1 s | 33.9 s |
+| 20 samples of 0.83M pairs, 60 threads (one run each, then `--samples`) | 29.8 s | 7.7 s |
+
+- `littoral classify` runs 11.9 times faster on 60 threads than on one for the *E. coli* sample (205.9 s to 17.3 s) and 11.5 times for marine (169.4 s to 14.8 s).
+- Gzip input is decoded by many threads whatever compressed it, including concatenated lanes, BGZF and highly compressible isolate reads, which `1.1.0` decoded on one thread. Per-genome locks are gone.
+- Known costs: a streamed index on 16 threads is 4% slower than in `1.1.0`, and streaming on 60 threads uses 27 MB more. Per-read output keeps a temporary table on disk, so inside a 1 GiB container it is limited by disk reads; give it 4 GiB or more for large samples.
+
+### Fixed
+- `.pbx` files whose shard sizes no DEFLATE or Zstandard stream could produce, or that contradict the shard layout, are rejected before anything is allocated.
+
 ## [1.1.0] - 2026-12-29
 
 Major systems, first-principles calibration, and `.pbx` interoperability release built directly on `v1.0.1` (`216bc46d`) — **100% Format v4 index-compatible**, `119/119` pytest on Debian 13 `g++` & `clang++`, mocked `darwin`/`arm64`, `-lz` fallback, `54/54` `ASan+UBSan+LSan+pattern-init`, `0/16` taxonomic & `0/8` AMR nulls.

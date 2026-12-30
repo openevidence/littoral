@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "littoral"
-version = "1.1.0"
+version = "1.2.0"
 description = "Low-RAM, zero-tuning clinical metagenomics profiler, pathogen detector, strain resolver, and consensus AMR profiler via single-file 53-bp open-syncmer landmarks."
 readme = "README.md"
 license = "Apache-2.0"

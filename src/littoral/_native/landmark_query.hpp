@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <numeric>
 #include <span>
@@ -247,21 +249,28 @@ struct alignas(64) Queries {
 
 struct Sorted {
     std::array<size_t, page_buckets + 1> bounds{};
-    std::vector<Word> keys, temp;
+    std::vector<Word> keys;
     uint64_t n = 0;
     void load(std::vector<Queries>& input, uint32_t b, bool consume = true) {
-        temp.clear();
-        for (auto& q : input) q.words.read_page(b / page_buckets, temp, consume);
+        keys.clear();
+        for (auto& q : input) q.words.read_page(b / page_buckets, keys, consume);
         bounds.fill(0);
-        for (const auto& x : temp) {
+        for (const auto& x : keys) {
             const size_t k = prefix(x) - b;
             check(k < page_buckets, "marker in wrong prefix page");
             ++bounds[k + 1];
         }
         std::partial_sum(bounds.begin(), bounds.end(), bounds.begin());
+        // Move every word to its bucket in place: a page of a deep sample is
+        // several MiB, and every thread holds one.
         auto write = bounds;
-        keys.resize(temp.size());
-        for (const auto& x : temp) keys[write[prefix(x) - b]++] = x;
+        for (size_t k = 0; k < page_buckets; ++k) {
+            while (write[k] < bounds[k + 1]) {
+                const size_t to = prefix(keys[write[k]]) - b;
+                if (to == k) ++write[k];
+                else std::swap(keys[write[k]], keys[write[to]++]);
+            }
+        }
         n += keys.size();
     }
 };
@@ -284,6 +293,17 @@ struct Tally {
     }
 };
 
+// Add a private record made of 64-bit counters to a shared one.
+template<class T>
+inline void add_words(T* total, const T* delta, size_t words) noexcept {
+    static_assert(std::is_standard_layout_v<T> && alignof(T) == alignof(uint64_t));
+    auto* to = reinterpret_cast<uint64_t*>(total);
+    const auto* from = reinterpret_cast<const uint64_t*>(delta);
+    for (size_t i = 0; i < words; ++i) {
+        if (from[i]) std::atomic_ref<uint64_t>(to[i]).fetch_add(from[i], std::memory_order_relaxed);
+    }
+}
+
 constexpr uint32_t groups = 1024;
 struct Coverage {
     uint64_t possible = 0, observed = 0, distinct = 0, color_pairs = 0;
@@ -297,6 +317,15 @@ struct Row {
     uint64_t control_seen = 0, control_total = 0;
     uint64_t overlap = 0;
     std::array<uint64_t, groups / 64> occupied{};
+    // As merge(), while other threads add to the same row.
+    void merge_shared(const Row& r) noexcept {
+        static_assert(offsetof(Row, occupied) + sizeof(occupied) == sizeof(Row));
+        constexpr size_t counts = offsetof(Row, occupied) / sizeof(uint64_t);
+        add_words(this, &r, counts);
+        for (size_t i = 0; i < occupied.size(); ++i) {
+            if (r.occupied[i]) std::atomic_ref<uint64_t>(occupied[i]).fetch_or(r.occupied[i], std::memory_order_relaxed);
+        }
+    }
     void merge(const Row& r) noexcept {
         all.merge(r.all);
         exclusive.merge(r.exclusive);
@@ -329,6 +358,7 @@ struct Composition {
         gc += static_cast<uint64_t>(std::popcount((x ^ (x >> 1)) & even));
         repeated += static_cast<uint64_t>(std::popcount(~(d | (d >> 1)) & (even >> 2)));
     }
+    void merge_shared(const Composition& b) noexcept { add_words(this, &b, sizeof(b) / sizeof(uint64_t)); }
     void merge(const Composition& b) noexcept {
         flanks += b.flanks; gc += b.gc; repeated += b.repeated;
     }
@@ -361,27 +391,34 @@ struct WindowLog : PartitionedRuns<WindowHit> {
     }
 };
 
+inline std::vector<size_t> window_offsets(const MappedIndex& idx) {
+    std::vector<size_t> offset(idx.hdr.n_genomes + 1);
+    check(idx.hdr.n_genomes <= id_mask + 1, "panel exceeds locus identifier width");
+    for (uint32_t g = 0; g < idx.hdr.n_genomes; ++g) {
+        const auto count = idx.genomes[g].n_bins_total;
+        check(count > 0 && count <= MAX_GENOME_BINS, "bad window count");
+        offset[g + 1] = offset[g] + count;
+    }
+    return offset;
+}
+
+// The windows of one band of genomes: their exposure, read once in file
+// order, and the observations of one sample at a time.
 struct Windows {
     struct Bin { uint32_t all = 0, seen = 0; uint64_t dose = 0; };
-    std::vector<size_t> offset;
+    static constexpr uint64_t band_bytes = uint64_t(WindowLog::band_size) * MAX_GENOME_BINS * (sizeof(Bin) + sizeof(uint32_t));
+    const std::vector<size_t>& offset;
     std::vector<Bin> bins;
     std::vector<uint32_t> possible;
     size_t base = 0;
-    explicit Windows(const MappedIndex& idx) : offset(idx.hdr.n_genomes + 1) {
-        check(idx.hdr.n_genomes <= id_mask + 1, "panel exceeds locus identifier width");
-        for (uint32_t g = 0; g < idx.hdr.n_genomes; ++g) {
-            const auto count = idx.genomes[g].n_bins_total;
-            check(count > 0 && count <= MAX_GENOME_BINS, "bad window count");
-            offset[g + 1] = offset[g] + count;
-        }
-    }
+    explicit Windows(const std::vector<size_t>& layout) : offset(layout) {}
     void start(const LinkedIndex& refs, uint32_t lo, uint32_t hi, ChunkDigest& hash) {
         base = offset[lo];
-        bins.assign(offset[hi] - base, Bin{});
-        possible.resize(bins.size());
+        possible.resize(offset[hi] - base);
         refs.read_windows(base, possible);
         hash.append(reinterpret_cast<const uint8_t*>(possible.data()), possible.size() * sizeof(uint32_t));
     }
+    void clear() { bins.assign(possible.size(), Bin{}); }
     void add(WindowHit hit) {
         const uint32_t g = hit.locus & id_mask;
         const size_t k = offset[g] + (hit.locus >> 20) - base;
@@ -505,6 +542,11 @@ struct ReferenceTable {
     ReferenceTable(const ReferenceTable&) = delete;
     ReferenceTable& operator=(const ReferenceTable&) = delete;
     ~ReferenceTable() { if (mapping != MAP_FAILED) ::munmap(mapping, len); }
+    // The mapped payload from the given word on, or null when streaming.
+    const uint64_t* at(uint64_t word) const noexcept {
+        if (mapping == MAP_FAILED) return nullptr;
+        return reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(mapping) + delta + data_offset) + word;
+    }
 
     struct Cursor {
         const ReferenceTable& table;
@@ -516,10 +558,7 @@ struct ReferenceTable {
         const uint64_t* operator()(uint32_t i) {
             const auto& r = table.refs;
             const auto k = r.dir[i].first;
-            if (table.mapping != MAP_FAILED) {
-                const auto* p = static_cast<const uint8_t*>(table.mapping) + table.delta + data_offset;
-                return reinterpret_cast<const uint64_t*>(p) + k;
-            }
+            if (const auto* p = table.at(k)) return p;
             if (i >= end) {
                 first = k;
                 uint64_t n = r.dir[i].words();
@@ -535,68 +574,95 @@ struct ReferenceTable {
     };
 };
 
-// A lane only needs a private delta while it owns that delta's entry.
-// Every update here is an unsigned addition or bitwise OR. Eviction merges
-// those exact operations into a single table, never exposing intermediate
-// rows to consumers. Floating-point work begins after all tiles have drained.
-// Thus each worker holds at most one I/O tile per reduction, not a full
-// panel-size array, even if every owner receives observations.
+// Each participant reduces into a private table and never takes a lock.
+// Every update is an unsigned addition or bitwise OR, so the order in which
+// private deltas are joined cannot change a single bit of the totals, and
+// floating-point work begins only after all of them have been joined.
+//
+// When the table has a row for every owner nothing is ever shared before
+// finish(). A larger panel gets as many rows as its byte budget allows, two
+// candidate rows per owner: the less used of the two is published with
+// relaxed atomic additions and reused. A dominant genome therefore stays
+// private on every participant however many threads observe it. Rows are
+// zero pages until first touched.
 template<class T>
 class ReductionTile {
+    static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % sizeof(uint64_t) == 0);
     struct Entry {
-        T delta{};
-        uint32_t owner = UINT32_MAX;
+        T delta;
+        uint64_t uses;
+        uint64_t owner; // plus one; zero when free
     };
-    static constexpr size_t capacity = std::bit_floor(index_io_tile / sizeof(Entry));
-    static_assert(capacity > 0);
+    struct Free { void operator()(Entry* p) const noexcept { std::free(p); } };
     T* totals_ = nullptr;
-    std::mutex* locks_ = nullptr;
-    std::vector<Entry> slots_;
+    size_t owners_ = 0, rows_ = 0;
+    std::unique_ptr<Entry[], Free> table_;
+    std::vector<uint32_t> touched_;
 
-    void publish(Entry& e) {
-        if (e.owner == UINT32_MAX) return;
-        std::lock_guard<std::mutex> lock(locks_[e.owner]);
-        totals_[e.owner].merge(e.delta);
+    void publish(Entry& e, bool shared) noexcept {
+        if (!e.owner) return;
+        auto& total = totals_[e.owner - 1];
+        if (shared) total.merge_shared(e.delta);
+        else total.merge(e.delta);
+    }
+    Entry& claim(uint32_t owner) {
+        const size_t i = owner % rows_, j = rows_ == owners_ ? i : (i + 1) % rows_;
+        auto* e = &table_[i];
+        if (j != i && e->owner != uint64_t(owner) + 1) {
+            auto* f = &table_[j];
+            if (f->owner == uint64_t(owner) + 1 || (e->owner && (!f->owner || f->uses < e->uses))) e = f;
+        }
+        if (e->owner != uint64_t(owner) + 1) {
+            if (e->owner) publish(*e, true);
+            else touched_.push_back(static_cast<uint32_t>(e - table_.get()));
+            std::memset(static_cast<void*>(e), 0, sizeof(*e));
+            e->owner = uint64_t(owner) + 1;
+        }
+        return *e;
     }
 public:
-    void bind(std::vector<T>& totals, std::vector<std::mutex>& locks) {
-        check(totals.size() == locks.size(), "wrong owner table size");
+    void bind(std::vector<T>& totals, uint64_t budget) {
         totals_ = totals.data();
-        locks_ = locks.data();
-        slots_.resize(std::min(totals.size(), capacity));
+        owners_ = totals.size();
+        const uint64_t fit = std::max<uint64_t>(budget, index_io_tile) / sizeof(Entry);
+        rows_ = static_cast<size_t>(std::min<uint64_t>(owners_, std::max<uint64_t>(2, fit)));
+        table_.reset(static_cast<Entry*>(std::calloc(std::max<size_t>(1, rows_), sizeof(Entry))));
+        if (!table_) throw std::bad_alloc();
     }
     // All owners have already been checked against the panel's inventory.
-    // The returned reference is valid until the next lookup on this tile.
+    // The returned reference is valid until the next lookup on this table.
     T& operator[](uint32_t owner) {
-        auto& e = slots_[owner & (capacity - 1)];
-        if (e.owner != owner) {
-            publish(e);
-            e.delta = T{};
-            e.owner = owner;
-        }
+        auto& e = claim(owner);
+        ++e.uses;
         return e.delta;
     }
+    // Only one participant may finish at a time, after all have stopped observing.
     void finish() {
-        for (auto& e : slots_) publish(e);
-        std::vector<Entry>().swap(slots_);
+        for (const auto i : touched_) publish(table_[i], false);
+        std::vector<uint32_t>().swap(touched_);
+        table_.reset();
     }
 };
 
+// One accumulator of one sample. At most one thread holds it at a time.
 struct alignas(64) Partial {
     WindowLog windows;
-    Sorted block;
     ReductionTile<Row> sums;
     ReductionTile<Composition> reference;
-    std::vector<uint64_t> chunk;
-    std::vector<uint8_t> matched;
     std::vector<AmrHostHit> amr_hits;
-    uint64_t matching = 0;
+    uint64_t matching = 0, loaded = 0;
+};
+
+// Buffers of one thread, reused for every page it visits.
+struct alignas(64) PageBuffers {
+    Sorted block;
+    std::vector<uint8_t> matched;
 };
 
 inline void intersect(const MappedIndex& front, const uint64_t* data, const Directory& d,
                       Word* first, Word* last,
                       const AmrHostProbe* ap_first, const AmrHostProbe* ap_last,
-                      Partial& out) {
+                      Partial& out, std::vector<uint8_t>& matched) {
     for (uint32_t i = 0; i < d.detail; ++i) {
         Landmark position;
         std::memcpy(&position, data + 2 * i, sizeof(position));
@@ -608,7 +674,7 @@ inline void intersect(const MappedIndex& front, const uint64_t* data, const Dire
     const uint64_t* const data_base = data;
     if (first != last) {
         std::sort(first, last);
-        out.matched.assign(static_cast<size_t>(last - first), 0);
+        matched.assign(static_cast<size_t>(last - first), 0);
         const auto check_location = [&](const Landmark& r) {
             check(r.genome() < front.hdr.n_genomes && r.bin() < front.genomes[r.genome()].n_bins_total,
                   "invalid marker position");
@@ -628,9 +694,9 @@ inline void intersect(const MappedIndex& front, const uint64_t* data, const Dire
                 if (q->suffix() != target) continue;
                 auto* stop = q + 1;
                 while (stop != last && stop->suffix() == target) ++stop;
-                if (!out.matched[static_cast<size_t>(q - first)]) {
+                if (!matched[static_cast<size_t>(q - first)]) {
                     out.matching += static_cast<uint64_t>(stop - q);
-                    out.matched[static_cast<size_t>(q - first)] = 1;
+                    matched[static_cast<size_t>(q - first)] = 1;
                 }
                 do {
                     Item r;
@@ -732,137 +798,340 @@ struct MultiStrainPage {
     std::vector<MsObsWing> obs;
 };
 
-inline Evidence collect(const MappedIndex& front, const LinkedIndex& refs,
-                        std::vector<Queries>& input, bool streaming, bool keep_pages = false) {
+// One page of the index, resident once for every sample that needs it.
+class SharedPages {
+    enum class State : uint8_t { absent, loading, present };
+    struct Page {
+        std::vector<uint64_t> data;
+        const uint64_t* base = nullptr;
+        size_t users = 0;
+        State state = State::absent;
+    };
+    const ReferenceTable& table_;
+    const bool verify_;
+    std::vector<Page> pages_;
+    size_t live_ = 0, limit_;
+    bool stopped_ = false;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+
+    static uint64_t words(const LinkedIndex& r, uint32_t page) noexcept {
+        const uint32_t b = page * page_buckets, stop = std::min(buckets, b + page_buckets);
+        return (stop == buckets ? r.head.words : r.dir[stop].first) - r.dir[b].first;
+    }
+    const uint64_t* load(uint32_t page, std::vector<uint64_t>& data) const {
+        const auto& r = table_.refs;
+        const uint32_t b = page * page_buckets, stop = std::min(buckets, b + page_buckets);
+        const uint64_t* base = table_.at(r.dir[b].first);
+        if (!base) {
+            const auto n = words(r, page);
+            data.resize(std::max<uint64_t>(1, n));
+            r.read_rel(data_offset + r.dir[b].first * sizeof(uint64_t), data.data(), n * sizeof(uint64_t));
+            base = data.data();
+        }
+        for (uint32_t i = b; verify_ && i < stop; ++i) {
+            const auto& d = r.dir[i];
+            check(digest(base + (d.first - r.dir[b].first), d.words(), i) == d.hash, "corrupt landmark payload");
+        }
+        return base;
+    }
+public:
+    // `users` is the number of times each page will be requested. A
+    // streamed page stays resident until its last user releases it, so the
+    // byte budget bounds how many pages can be live together.
+    SharedPages(const ReferenceTable& table, size_t users, uint64_t budget, bool verify)
+        : table_(table), verify_(verify), pages_(n_pages), limit_(n_pages) {
+        uint64_t largest = 1;
+        for (uint32_t p = 0; p < n_pages; ++p) {
+            pages_[p].users = users;
+            largest = std::max(largest, words(table.refs, p) * sizeof(uint64_t));
+        }
+        if (!table.at(0)) limit_ = static_cast<size_t>(std::clamp<uint64_t>(budget / largest, 1, n_pages));
+    }
+    // Requests arrive in page order, so whoever holds a live page can always
+    // finish with it, and a waiting page is admitted in the end.
+    const uint64_t* acquire(uint32_t page) {
+        auto& p = pages_[page];
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait(lock, [&] {
+            return stopped_ || p.state == State::present || (p.state == State::absent && live_ < limit_);
+        });
+        check(!stopped_, "index sweep cancelled");
+        if (p.state == State::present) return p.base;
+        p.state = State::loading;
+        ++live_;
+        lock.unlock();
+        const auto* base = load(page, p.data);
+        lock.lock();
+        p.base = base;
+        p.state = State::present;
+        changed_.notify_all();
+        return base;
+    }
+    void release(uint32_t page) {
+        std::vector<uint64_t> freed;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& p = pages_[page];
+        if (--p.users) return;
+        freed.swap(p.data);
+        --live_;
+        changed_.notify_all();
+    }
+    void stop() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopped_ = true;
+        changed_.notify_all();
+    }
+};
+
+// Run fn(first bucket, sample, thread, bucket reader) once for every pair of
+// index page and sample, in page order, on up to `workers` of a team of
+// `threads` threads; the others return at once, because LLVM's OpenMP runtime
+// leaks when this region asks for a smaller team than the one before it. The
+// index is read once however many samples there are. A lone sample reads it
+// tile by tile; several share whole pages.
+template<class Fn>
+inline void sweep(const ReferenceTable& table, size_t samples, int threads, int workers, uint64_t budget, bool verify, Fn fn) {
+    if (!samples) return;
+    const auto& refs = table.refs;
+    std::unique_ptr<SharedPages> shared;
+    if (samples > 1) shared = std::make_unique<SharedPages>(table, samples, budget, verify);
+    const size_t tasks = size_t(n_pages) * samples;
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::exception_ptr error;
+    std::mutex error_mutex;
+    const auto work = [&](int tid) {
+        if (tid >= std::max(1, workers)) return;
+        std::vector<uint64_t> chunk;
+        if (!shared && !table.at(0)) {
+            // One allocation for the whole sweep; growing in steps would leave holes in the heap.
+            try { chunk.reserve(index_io_tile / sizeof(uint64_t)); } catch (...) {} // a bucket's own allocation reports it
+        }
+        for (size_t k; !failed.load(std::memory_order_relaxed) && (k = next.fetch_add(1)) < tasks;) {
+            const auto page = static_cast<uint32_t>(k / samples);
+            const size_t sample = k % samples;
+            const uint32_t b = page * page_buckets;
+            try {
+                if (shared) {
+                    const auto* base = shared->acquire(page);
+                    fn(b, sample, tid, [&](uint32_t i) { return base + (refs.dir[i].first - refs.dir[b].first); });
+                    shared->release(page);
+                } else {
+                    ReferenceTable::Cursor cursor{table, chunk, std::min<uint32_t>(buckets, b + page_buckets)};
+                    fn(b, sample, tid, [&](uint32_t i) {
+                        const auto* p = cursor(i);
+                        const auto& d = refs.dir[i];
+                        if (verify) check(digest(p, d.words(), i) == d.hash, "corrupt landmark payload");
+                        return p;
+                    });
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!error) error = std::current_exception();
+                }
+                failed.store(true, std::memory_order_relaxed);
+                if (shared) shared->stop();
+            }
+        }
+    };
+    #ifdef _OPENMP
+    #pragma omp parallel num_threads(std::max(1, threads))
+    work(omp_get_thread_num());
+    #else
+    (void)threads;
+    work(0);
+    #endif
+    if (error) std::rethrow_exception(error);
+}
+
+// The accumulators of one sample, lent to one thread at a time.
+class PartialPool {
+    std::vector<Partial>& parts_;
+    std::vector<size_t> idle_;
+    std::mutex mutex_;
+    std::condition_variable returned_;
+public:
+    explicit PartialPool(std::vector<Partial>& parts) : parts_(parts), idle_(parts.size()) {
+        std::iota(idle_.begin(), idle_.end(), size_t{0});
+    }
+    struct Lease {
+        PartialPool& pool;
+        size_t id;
+        Partial& part;
+        ~Lease() {
+            std::lock_guard<std::mutex> lock(pool.mutex_);
+            pool.idle_.push_back(id);
+            pool.returned_.notify_one();
+        }
+    };
+    Lease take() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        returned_.wait(lock, [&] { return !idle_.empty(); });
+        const auto id = idle_.back();
+        idle_.pop_back();
+        return Lease{*this, id, parts_[id]};
+    }
+};
+
+struct Source {
+    std::vector<Queries>* input = nullptr;
+    bool keep_pages = false;
+};
+
+// Join every sample's query pages against one pass over the index.
+inline std::vector<Evidence> collect(const MappedIndex& front, const LinkedIndex& refs,
+                                     const std::vector<Source>& samples, int threads, int joiners, bool streaming, uint64_t budget) {
     const auto ng = front.hdr.n_genomes;
-    const size_t lanes = input.size();
-    uint64_t total = 0;
-    std::vector<AmrHostProbe> all_amr_probes;
-    for (auto& q : input) {
-        if (!q.words.error.empty()) throw std::runtime_error(q.words.error);
-        total += q.words.length;
-        if (!q.amr_probes.empty()) {
-            all_amr_probes.insert(all_amr_probes.end(), q.amr_probes.begin(), q.amr_probes.end());
+    const size_t n = samples.size();
+    std::vector<Evidence> result(n);
+    struct Run {
+        std::vector<AmrHostProbe> probes;
+        std::vector<Row> sums;
+        std::vector<Partial> parts;
+        std::unique_ptr<PartialPool> pool;
+        uint64_t expected_hits = 0;
+        std::atomic<uint64_t> seen_hits{0};
+    };
+    std::vector<Run> runs(n);
+    // Enough accumulators that threads rarely wait for one another.
+    const size_t each = (static_cast<size_t>(std::max(1, joiners)) + n - 1) / std::max<size_t>(1, n);
+    for (size_t s = 0; s < n; ++s) {
+        auto& out = result[s];
+        auto& run = runs[s];
+        for (auto& q : *samples[s].input) {
+            if (!q.words.error.empty()) throw std::runtime_error(q.words.error);
+            out.query_centers += q.words.length;
+            run.probes.insert(run.probes.end(), q.amr_probes.begin(), q.amr_probes.end());
             std::vector<AmrHostProbe>().swap(q.amr_probes);
         }
+        std::sort(run.probes.begin(), run.probes.end());
+        out.values.resize(ng);
+        out.reference.resize(ng);
+        out.overlap.resize(ng);
+        run.sums.resize(ng);
+        run.parts = std::vector<Partial>(each);
+        for (auto& part : run.parts) {
+            part.sums.bind(run.sums, budget / (each * n));
+            part.windows.init(ng);
+            part.reference.bind(out.reference, budget / (each * n));
+        }
+        run.pool = std::make_unique<PartialPool>(run.parts);
     }
-    if (!all_amr_probes.empty()) {
-        std::sort(all_amr_probes.begin(), all_amr_probes.end());
-    }
-
-    Evidence out;
-    out.query_centers = total;
-    out.values.resize(ng);
-    out.reference.resize(ng);
-    out.overlap.resize(ng);
-    Windows windows(front);
-    check(windows.offset.back() == refs.head.bins, "wrong window vector length");
-    std::vector<Row> sums(ng);
-    std::vector<std::mutex> locks(ng);
-    std::vector<Partial> partials(lanes);
-    for (auto& worker : partials) {
-        worker.sums.bind(sums, locks);
-        worker.windows.init(ng);
-        worker.reference.bind(out.reference, locks);
-    }
-    ReferenceTable table(refs, streaming);
-    constexpr uint32_t batch = page_buckets;
-    std::exception_ptr error;
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic) num_threads(lanes)
-    #endif
-    for (uint32_t b = 0; b < buckets; b += batch) {
-        try {
-            int tid = 0;
-            #ifdef _OPENMP
-            tid = omp_get_thread_num();
-            #endif
-            auto& worker = partials[tid];
-            auto& query = worker.block;
-            query.load(input, b, !keep_pages);
-            const uint32_t stop = std::min<uint32_t>(buckets, b + batch);
-            ReferenceTable::Cursor bucket{table, worker.chunk, stop};
+    const auto layout = window_offsets(front);
+    check(layout.back() == refs.head.bins, "wrong window vector length");
+    {
+        ReferenceTable table(refs, streaming);
+        std::vector<PageBuffers> buffers(static_cast<size_t>(std::max(1, threads)));
+        sweep(table, n, threads, joiners, budget, true, [&](uint32_t b, size_t s, int tid, auto bucket) {
+            auto& run = runs[s];
+            auto& mine = buffers[static_cast<size_t>(tid)];
+            auto& query = mine.block;
+            query.load(*samples[s].input, b, !samples[s].keep_pages);
+            const auto lease = run.pool->take();
+            auto& part = lease.part;
+            part.loaded += query.keys.size();
+            const uint32_t stop = std::min<uint32_t>(buckets, b + page_buckets);
             for (uint32_t i = b; i < stop; ++i) {
                 const auto& d = refs.dir[i];
-                auto* a = bucket(i);
-                check(digest(a, d.words(), i) == d.hash, "corrupt landmark payload");
+                const auto* a = bucket(i);
                 Word dummy{};
                 auto* q = query.keys.empty() ? &dummy : query.keys.data();
                 const AmrHostProbe* ap_lo = nullptr;
                 const AmrHostProbe* ap_hi = nullptr;
-                if (!all_amr_probes.empty()) {
+                if (!run.probes.empty()) {
                     const AmrHostProbe lo_k{uint64_t(i) << 32, 0U};
                     const AmrHostProbe hi_k{uint64_t(i + 1U) << 32, 0U};
-                    auto it_lo = std::lower_bound(all_amr_probes.begin(), all_amr_probes.end(), lo_k);
-                    auto it_hi = std::lower_bound(it_lo, all_amr_probes.end(), hi_k);
+                    auto it_lo = std::lower_bound(run.probes.begin(), run.probes.end(), lo_k);
+                    auto it_hi = std::lower_bound(it_lo, run.probes.end(), hi_k);
                     if (it_lo != it_hi) {
                         ap_lo = &(*it_lo);
                         ap_hi = ap_lo + (it_hi - it_lo);
                     }
                 }
                 intersect(front, a, d, q + query.bounds[i - b], q + query.bounds[i - b + 1],
-                          ap_lo, ap_hi, worker);
+                          ap_lo, ap_hi, part, mine.matched);
             }
-        } catch (...) {
-            #ifdef _OPENMP
-            #pragma omp critical(landmark_error)
-            #endif
-            { if (!error) error = std::current_exception(); }
-        }
+        });
     }
-    if (error) std::rethrow_exception(error);
-    uint64_t checked = 0;
-    for (auto& p : partials) { checked += p.block.n; p.block = Sorted{}; }
-    check(total == checked, "incomplete query pages");
-    if (!keep_pages) input.clear();
-    for (auto& part : partials) {
-        std::vector<uint64_t>().swap(part.chunk);
-        part.sums.finish();
-        part.reference.finish();
-        out.matching += part.matching;
-        if (!part.amr_hits.empty()) {
+    for (size_t s = 0; s < n; ++s) {
+        auto& out = result[s];
+        auto& run = runs[s];
+        uint64_t loaded = 0;
+        for (auto& part : run.parts) {
+            loaded += part.loaded;
+            part.sums.finish();
+            part.reference.finish();
+            out.matching += part.matching;
             out.amr_host_hits.insert(out.amr_host_hits.end(), part.amr_hits.begin(), part.amr_hits.end());
             std::vector<AmrHostHit>().swap(part.amr_hits);
+            if (!part.windows.error.empty()) throw std::runtime_error(part.windows.error);
+            run.expected_hits += part.windows.length;
+            if (part.windows.spill) out.window_spill_bytes += part.windows.spill->off;
         }
-    }
-    if (!out.amr_host_hits.empty()) {
+        check(out.query_centers == loaded, "incomplete query pages");
+        if (!samples[s].keep_pages) samples[s].input->clear();
         std::sort(out.amr_host_hits.begin(), out.amr_host_hits.end());
         out.amr_host_hits.erase(std::unique(out.amr_host_hits.begin(), out.amr_host_hits.end()), out.amr_host_hits.end());
     }
 
     // Replay every position event exactly once. Unobserved intervals still
     // enter the same cumulative sums in genome and bin order as in the file.
-    std::vector<WindowHit> scratch;
+    // Bands are independent apart from the exposure inventory, whose digest
+    // covers it in file order.
     ChunkDigest bin_digest(0);
-    uint64_t expected_hits = 0, seen_hits = 0;
-    for (const auto& part : partials) {
-        if (!part.windows.error.empty()) throw std::runtime_error(part.windows.error);
-        expected_hits += part.windows.length;
-        if (part.windows.spill) out.window_spill_bytes += part.windows.spill->off;
-    }
-    for (uint32_t lo = 0; lo < ng; lo += WindowLog::band_size) {
-        const uint32_t hi = std::min(ng, lo + WindowLog::band_size);
-        windows.start(refs, lo, hi, bin_digest);
-        for (auto& part : partials) {
-            part.windows.consume_commutative(lo / WindowLog::band_size, scratch, [&](WindowHit hit) {
-                windows.add(hit);
-                ++seen_hits;
-            });
-        }
+    std::exception_ptr error;
+    const uint32_t bands = (ng + WindowLog::band_size - 1) / WindowLog::band_size;
+    #ifdef _OPENMP
+    const int workers = static_cast<int>(std::clamp<uint64_t>(budget / Windows::band_bytes, 1, static_cast<uint64_t>(std::max(1, threads))));
+    #pragma omp parallel num_threads(workers)
+    #endif
+    {
+        Windows windows(layout);
+        std::vector<WindowHit> scratch;
         #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) num_threads(lanes)
+        #pragma omp for ordered schedule(dynamic)
         #endif
-        for (uint32_t g = lo; g < hi; ++g) {
+        for (uint32_t band = 0; band < bands; ++band) {
+            const uint32_t lo = band * WindowLog::band_size, hi = std::min(ng, lo + WindowLog::band_size);
             try {
-                auto& target = sums[g];
-                target.all.possible = front.genomes[g].n_indexed_keys;
-                target.exclusive.possible = refs.inventory[g].target;
-                check(target.all.observed <= target.all.possible &&
-                      target.exclusive.observed <= target.exclusive.possible &&
-                      target.control_seen <= refs.inventory[g].control,
-                      "observation counts exceed reference inventory");
-                out.values[g] = windows.collapse(g, target, refs.inventory[g].control);
-                out.overlap[g] = target.overlap;
+                #ifdef _OPENMP
+                #pragma omp ordered
+                #endif
+                {
+                    try {
+                        windows.start(refs, lo, hi, bin_digest);
+                    } catch (...) {
+                        #ifdef _OPENMP
+                        #pragma omp critical(landmark_error)
+                        #endif
+                        { if (!error) error = std::current_exception(); }
+                    }
+                }
+                for (size_t s = 0; s < n; ++s) {
+                    auto& run = runs[s];
+                    uint64_t seen = 0;
+                    windows.clear();
+                    for (auto& part : run.parts) {
+                        part.windows.consume_commutative(band, scratch, [&](WindowHit hit) {
+                            windows.add(hit);
+                            ++seen;
+                        });
+                    }
+                    run.seen_hits.fetch_add(seen, std::memory_order_relaxed);
+                    for (uint32_t g = lo; g < hi; ++g) {
+                        auto& target = run.sums[g];
+                        target.all.possible = front.genomes[g].n_indexed_keys;
+                        target.exclusive.possible = refs.inventory[g].target;
+                        check(target.all.observed <= target.all.possible &&
+                              target.exclusive.observed <= target.exclusive.possible &&
+                              target.control_seen <= refs.inventory[g].control,
+                              "observation counts exceed reference inventory");
+                        result[s].values[g] = windows.collapse(g, target, refs.inventory[g].control);
+                        result[s].overlap[g] = target.overlap;
+                    }
+                }
             } catch (...) {
                 #ifdef _OPENMP
                 #pragma omp critical(landmark_error)
@@ -870,12 +1139,14 @@ inline Evidence collect(const MappedIndex& front, const LinkedIndex& refs,
                 { if (!error) error = std::current_exception(); }
             }
         }
-        if (error) std::rethrow_exception(error);
     }
-    check(seen_hits == expected_hits, "incomplete position evidence");
+    if (error) std::rethrow_exception(error);
     check(bin_digest.finish() == refs.head.bin_hash, "corrupt position inventory");
-    check(out.matching <= out.query_centers, "query center counted more than once");
-    return out;
+    for (size_t s = 0; s < n; ++s) {
+        check(runs[s].seen_hits == runs[s].expected_hits, "incomplete position evidence");
+        check(result[s].matching <= result[s].query_centers, "query center counted more than once");
+    }
+    return result;
 }
 
 struct Experiment {
@@ -885,45 +1156,45 @@ struct Experiment {
     uint64_t mates;
 };
 
+// The candidate strains of the called multi-assembly species of one sample.
+struct StrainRequest {
+    std::vector<Queries>* input = nullptr;
+    const std::vector<uint8_t>* species = nullptr;     // species wanted in this pass
+    const std::vector<uint32_t>* candidates = nullptr; // candidate genomes per species
+    const std::vector<uint8_t>* genomes = nullptr;     // candidate genomes
+    bool consume_pages = false;
+    std::vector<MultiStrainPage> pages;
+};
+
 // Post-infer() O(1)-RAM streaming multi-strain landmark collector:
 // Runs ONLY for the tiny batch of called multi-assembly species (0 bytes allocated on nulls or
 // single-assembly panels!), keeping candidate-only diagnostic & observed loci per 256-bucket page.
-inline std::vector<MultiStrainPage> collect_multistrain(
+// Requests of several samples share one pass over the index.
+inline void collect_multistrain(
     const MappedIndex& front,
     const LinkedIndex& refs,
-    std::vector<Queries>& input,
+    std::vector<StrainRequest>& requests,
+    int threads,
     bool streaming,
-    const std::vector<uint8_t>& sp_batch_mask,
-    const std::vector<uint32_t>& sp_cand_cnt,
-    const std::vector<uint8_t>& g_is_cand,
-    bool consume_pages) {
-    const size_t lanes = std::max<size_t>(1U, input.size());
-    std::vector<MultiStrainPage> ms_pages(n_pages);
+    uint64_t budget) {
     struct MsWorker {
         Sorted block;
-        std::vector<uint64_t> chunk;
         std::vector<MsOwner> cand_ow;
         std::vector<std::pair<uint32_t, uint32_t>> wing_scratch;
     };
-    std::vector<MsWorker> workers(lanes);
+    std::vector<MsWorker> workers(static_cast<size_t>(std::max(1, threads)));
+    for (auto& r : requests) r.pages.resize(n_pages);
     ReferenceTable table(refs, streaming);
-    constexpr uint32_t batch = page_buckets;
-    std::exception_ptr error;
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic) num_threads(lanes)
-    #endif
-    for (uint32_t b = 0; b < buckets; b += batch) {
-        try {
-            int tid = 0;
-            #ifdef _OPENMP
-            tid = omp_get_thread_num();
-            #endif
+    sweep(table, requests.size(), threads, threads, budget, false, [&](uint32_t b, size_t s, int tid, auto bucket) {
+            auto& request = requests[s];
+            const auto& sp_batch_mask = *request.species;
+            const auto& sp_cand_cnt = *request.candidates;
+            const auto& g_is_cand = *request.genomes;
             auto& w = workers[static_cast<size_t>(tid)];
             auto& query = w.block;
-            query.load(input, b, consume_pages);
-            const uint32_t stop = std::min<uint32_t>(buckets, b + batch);
-            ReferenceTable::Cursor bucket{table, w.chunk, stop};
-            auto& msp = ms_pages[b / batch];
+            query.load(*request.input, b, request.consume_pages);
+            const uint32_t stop = std::min<uint32_t>(buckets, b + page_buckets);
+            auto& msp = request.pages[b / page_buckets];
             for (uint32_t i = b; i < stop; ++i) {
                 const auto& d = refs.dir[i];
                 if (d.detail == 0U) continue;
@@ -1009,19 +1280,10 @@ inline std::vector<MultiStrainPage> collect_multistrain(
                     msp.loci.push_back({sp0, pos0.suffix, ow_off, static_cast<uint32_t>(w.cand_ow.size()), obs_off, obs_cnt});
                 }
             }
-        } catch (...) {
-            #ifdef _OPENMP
-            #pragma omp critical(ms_collect_error)
-            #endif
-            { if (!error) error = std::current_exception(); }
-        }
+    });
+    for (auto& r : requests) {
+        if (r.consume_pages) std::vector<Queries>().swap(*r.input);
     }
-    if (error) std::rethrow_exception(error);
-    if (consume_pages) {
-        input.clear();
-        std::vector<Queries>().swap(input);
-    }
-    return ms_pages;
 }
 
 } // namespace litd::linked

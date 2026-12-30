@@ -49,17 +49,24 @@
 #endif
 
 #include "io_util.hpp"
+#include "panel_input.hpp"
 #include "types.hpp"
 
 namespace litd {
 
 struct BuildConfig {
+    // Genomes: a manifest or a directory of FASTA files.
     std::string manifest_path;
+    std::string genomes_dir;
+    // Taxonomy: one of a taxonomy.tsv, GTDB lineage files, or an NCBI taxdump directory.
     std::string taxonomy_path;
+    std::vector<std::string> gtdb_paths;
+    std::string ncbi_dir;
+    std::string genome_taxids_path; // with ncbi_dir: the taxid of each genome
     std::string out_path;
     std::vector<std::string> host_paths;
     std::string amr_path;
-    int threads = 1;
+    int threads = 0; // 0 = automatic, as for profiling
     bool query_side_decoys = false;
 };
 
@@ -690,16 +697,6 @@ private:
 
 namespace detail {
 
-inline bool parse_u64(const std::string& s, uint64_t& out) noexcept {
-    if (s.empty()) { out = 0; return true; }
-    char* end = nullptr;
-    errno = 0;
-    unsigned long long v = std::strtoull(s.c_str(), &end, 10);
-    if (errno != 0 || end == s.c_str() || *end != '\0') return false;
-    out = static_cast<uint64_t>(v);
-    return true;
-}
-
 inline uint64_t next_pow2(uint64_t x) noexcept {
     if (x <= 1) return 1;
     --x;
@@ -771,18 +768,6 @@ struct StrPoolBuilder {
         data.append(s);
         return {off, static_cast<uint32_t>(s.size())};
     }
-};
-
-struct ManifestRow {
-    std::string genome_id;
-    std::string path;
-    uint64_t taxid = 0;
-    uint64_t species_taxid = 0;
-    uint64_t genus_taxid = 0;
-    uint64_t family_taxid = 0;
-    std::string group;
-    uint64_t genome_bp = 0;
-    std::string organism_name;
 };
 
 } // namespace detail
@@ -887,42 +872,19 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
         return drc;
     }
 
-    // 1. Load taxonomy.tsv
+    // 1. Name the genomes and place them in a taxonomy.
     std::unordered_map<uint64_t, std::string> tax_names;
     {
-        lit::StrictLineReader lr;
-        std::string err, line;
-        if (!lr.open(cfg.taxonomy_path, err)) {
-            std::cerr << "error: " << err << "\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        if (!lr.getline(line, err)) {
-            std::cerr << "error: empty taxonomy file\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        auto hdr_cols = lit::split_tab(line);
-        std::unordered_map<std::string, size_t> cmap;
-        for (size_t i = 0; i < hdr_cols.size(); ++i) cmap[hdr_cols[i]] = i;
-        if (!cmap.count("taxid") || !cmap.count("parent_taxid") || !cmap.count("rank") || !cmap.count("name")) {
-            std::cerr << "error: taxonomy.tsv missing required columns\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        struct RawTax { uint64_t tid; uint64_t pid; uint8_t rank_code; std::string name; };
-        std::vector<RawTax> raw_taxa;
-        size_t it = cmap["taxid"], ip = cmap["parent_taxid"], ir = cmap["rank"], in = cmap["name"];
-        while (lr.getline(line, err)) {
-            if (line.empty()) continue;
-            auto cols = lit::split_tab(line);
-            if (cols.size() <= std::max({it, ip, ir, in})) continue;
-            uint64_t tid = 0, pid = 0;
-            if (!detail::parse_u64(cols[it], tid) || !detail::parse_u64(cols[ip], pid)) continue;
-            raw_taxa.push_back({tid, pid, rank_to_code(cols[ir]), cols[in]});
-        }
-        if (!lr.ok()) {
-            std::cerr << "error reading taxonomy: " << err << "\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        std::sort(raw_taxa.begin(), raw_taxa.end(), [](const RawTax& a, const RawTax& b) {
+        const bool native = !cfg.gtdb_paths.empty() || !cfg.ncbi_dir.empty();
+        std::vector<std::string> required{"genome_id", "path"};
+        if (!cfg.ncbi_dir.empty() && cfg.genome_taxids_path.empty()) required.push_back("taxid");
+        if (!native) required = {"genome_id", "path", "taxid", "species_taxid", "genus_taxid", "family_taxid", "group", "genome_bp", "organism_name"};
+        std::vector<detail::TaxonRow> raw_taxa;
+        if (!native) raw_taxa = detail::read_taxonomy_table(cfg.taxonomy_path);
+        rows = cfg.genomes_dir.empty() ? detail::read_manifest(cfg.manifest_path, required) : detail::discover_genomes(cfg.genomes_dir);
+        if (!cfg.gtdb_paths.empty()) raw_taxa = detail::apply_gtdb(rows, cfg.gtdb_paths);
+        if (!cfg.ncbi_dir.empty()) raw_taxa = detail::apply_ncbi(rows, cfg.ncbi_dir, cfg.genome_taxids_path, cfg.genomes_dir);
+        std::sort(raw_taxa.begin(), raw_taxa.end(), [](const detail::TaxonRow& a, const detail::TaxonRow& b) {
             if (a.tid != b.tid) return a.tid < b.tid;
             if (a.pid != b.pid) return a.pid < b.pid;
             if (a.rank_code != b.rank_code) return a.rank_code < b.rank_code;
@@ -940,65 +902,7 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
             taxa.push_back(td);
             tax_names[rt.tid] = rt.name;
         }
-    }
-
-    // 2. Load genomes.tsv manifest
-    {
-        lit::StrictLineReader lr;
-        std::string err, line;
-        if (!lr.open(cfg.manifest_path, err)) {
-            std::cerr << "error: " << err << "\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        if (!lr.getline(line, err)) {
-            std::cerr << "error: empty manifest file\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        auto hdr_cols = lit::split_tab(line);
-        std::unordered_map<std::string, size_t> cmap;
-        for (size_t i = 0; i < hdr_cols.size(); ++i) cmap[hdr_cols[i]] = i;
-        const char* req[9] = {"genome_id","path","taxid","species_taxid","genus_taxid","family_taxid","group","genome_bp","organism_name"};
-        for (const char* r : req) {
-            if (!cmap.count(r)) {
-                std::cerr << "error: manifest missing column " << r << "\n";
-                return lit::EXIT_INPUT_ERR;
-            }
-        }
-        const size_t i_gid = cmap["genome_id"], i_path = cmap["path"], i_tid = cmap["taxid"];
-        const size_t i_sp = cmap["species_taxid"], i_gen = cmap["genus_taxid"], i_fam = cmap["family_taxid"];
-        const size_t i_grp = cmap["group"], i_bp = cmap["genome_bp"], i_org = cmap["organism_name"];
-        const size_t max_col = std::max({i_gid, i_path, i_tid, i_sp, i_gen, i_fam, i_grp, i_bp, i_org});
-        while (lr.getline(line, err)) {
-            if (line.empty()) continue;
-            auto cols = lit::split_tab(line);
-            if (cols.size() <= max_col) {
-                std::cerr << "error: malformed manifest row\n";
-                return lit::EXIT_INPUT_ERR;
-            }
-            detail::ManifestRow mr;
-            mr.genome_id = cols[i_gid];
-            mr.path = cols[i_path];
-            if (!detail::parse_u64(cols[i_tid], mr.taxid) ||
-                !detail::parse_u64(cols[i_sp], mr.species_taxid) ||
-                !detail::parse_u64(cols[i_gen], mr.genus_taxid) ||
-                !detail::parse_u64(cols[i_fam], mr.family_taxid) ||
-                !detail::parse_u64(cols[i_bp], mr.genome_bp)) {
-                std::cerr << "error: invalid integer in manifest for " << mr.genome_id << "\n";
-                return lit::EXIT_INPUT_ERR;
-            }
-            mr.group = cols[i_grp];
-            mr.organism_name = cols[i_org];
-            if (mr.species_taxid == 0) mr.species_taxid = mr.taxid;
-            rows.push_back(std::move(mr));
-        }
-        if (!lr.ok()) {
-            std::cerr << "error reading manifest: " << err << "\n";
-            return lit::EXIT_INPUT_ERR;
-        }
-        if (rows.empty()) {
-            std::cerr << "error: manifest has 0 genomes\n";
-            return lit::EXIT_INPUT_ERR;
-        }
+        for (auto& mr : rows) if (mr.species_taxid == 0) mr.species_taxid = mr.taxid;
         if (static_cast<uint64_t>(rows.size()) > LITTORAL_MAX_ENTITIES) {
             std::cerr << "error: manifest genome count (" << rows.size() << ") exceeds format limit (" << LITTORAL_MAX_ENTITIES << ")\n";
             return lit::EXIT_INPUT_ERR;
@@ -1010,7 +914,7 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
         });
         for (size_t ri = 1; ri < rows.size(); ++ri) {
             if (rows[ri].genome_id == rows[ri - 1].genome_id) {
-                std::cerr << "error: duplicate genome_id in manifest: " << rows[ri].genome_id << "\n";
+                std::cerr << "error: duplicate genome_id: " << rows[ri].genome_id << " (" << rows[ri - 1].path << ", " << rows[ri].path << ")\n";
                 return lit::EXIT_INPUT_ERR;
             }
         }
