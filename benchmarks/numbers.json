@@ -172,7 +172,7 @@
   },
   "sealed_v080_slot3_aggregate": {
     "version": "0.8.0",
-    "sealed_slot": "3/8",
+    "evaluation_mode": "blind",
     "paired_2506_f1": 0.5379,
     "sylph_2506_f1": 0.4878,
     "kraken2_2506_f1": 0.3657,
@@ -510,7 +510,7 @@
         "f82116992dd1a5e42a1b154710a4acdd19dd69d8c53029ca3f7b9cd756c8db43"
       ]
     },
-    "sealed_aggregate_0.8.0": {
+    "blind_aggregate_0.8.0": {
       "vs_sylph_2506": {
         "n": 10,
         "littoral": 0.5379,
@@ -594,7 +594,7 @@
       },
       "byte_identical_runs": "10/10",
       "source": [
-        "sealed aggregate summary 0.8.0"
+        "blind aggregates summary 0.8.0"
       ],
       "source_sha256": [
         "d93dc1bab1e7f8c7e97e36517b3c207c0dbdd812842d52dea1ac48b4dba927c8"
@@ -648,7 +648,7 @@
         ]
       },
       "source": [
-        "sealed aggregate summary 0.8.0",
+        "blind aggregates summary 0.8.0",
         "open benchmark report 0.8.0"
       ],
       "source_sha256": [
@@ -773,7 +773,7 @@
       "0.8.0": "97af177ee9ab7d6718ddb5a3fee3cc4ea972664b8c18f95df7761b495876f14a",
       "0.9.0": "143ab22724db2c125e76dd09f635ef51be40daa8e6ad2482c4d7a595de9bd0f8",
       "source": [
-        "sealed aggregate summary 0.8.0",
+        "blind aggregates summary 0.8.0",
         "this file"
       ],
       "source_sha256": [

@@ -175,7 +175,7 @@ def duel(ax, sq, y, lab, d):
 # ============================================================ plate 1: accuracy
 def plate1():
     p = Page(10.62)
-    p.text(0.2, 0.3, f"LITTORAL v{VER}: accuracy, sealed tests, resistance-gene hosts and null controls", 11.5, weight="bold")
+    p.text(0.2, 0.3, f"LITTORAL v{VER}: accuracy, blind tests, resistance-gene hosts and null controls", 11.5, weight="bold")
     p.key(0.2, 0.54, [("dot", NOW, f"LITTORAL v{VER}"), ("dot", OLD, "LITTORAL v0.8.0"),
                       ("square", OTHER, "Other tool"), ("block", BAD, "False call or loss")])
 
@@ -254,7 +254,7 @@ def plate1():
     yend_a = ys + 0.21 + 3 * rh + 0.34
 
     # ---- B. sealed
-    S = F["sealed_aggregate_0.8.0"]
+    S = F["blind_aggregate_0.8.0"]
     X = S["two_strain_mix"]
     comp = [("Same reference genomes", [("Sylph, 2,506 genomes", S["vs_sylph_2506"]), ("Kraken2, 2,506 genomes", S["vs_kraken2_2506"]),
                                         ("Sylph, 8,522 genomes", S["vs_sylph_8522"])]),
@@ -267,7 +267,7 @@ def plate1():
     lead = [d for d in flat if d["littoral"] > d["other"]]
     nclear = sum(d["interval_excludes_zero"] for d in lead)
     bx = 4.25
-    p.head(bx, 0.92, "B", f"Sealed tests: v0.8.0 leads in {len(lead)} of {len(flat)} comparisons",
+    p.head(bx, 0.92, "B", f"blind tests: v0.8.0 leads in {len(lead)} of {len(flat)} comparisons",
            [f"Average F1 on hidden samples. {WORDS[nclear].capitalize()} of the {len(lead)} leads are clear",
             f"(filled dot). v{VER} has not been scored on them yet."])
     rh, gh2 = 0.232, 0.215
@@ -544,7 +544,7 @@ def plate2():
     same += [R4["d6331_hifi"]["runs"]["mmap"]["v080_vzng"]["h4"] == R4["d6331_hifi"]["runs"]["stream"]["v080_vzng"]["h4"],
              qd["v080_vzng_mmap"]["h4"] == qd["v080_vzng_stream"]["h4"]]
     assert all(same)
-    S = F["sealed_aggregate_0.8.0"]
+    S = F["blind_aggregate_0.8.0"]
     sm = S["peak_memory_gib"]
     allr = rows + [cmpct]
     lo_s, hi_s = min(r[2] for r in allr), max(r[2] for r in allr)
@@ -617,7 +617,7 @@ def plate2():
         for j in range(n + old):
             c.add_patch(Rectangle((1.8 + j * 0.088 + (0.04 if j >= n else 0), yy - 0.036), 0.07, 0.072, fc=NOW if j < n else OLD, ec="none"))
     yn = y1 + 0.27 + cr * len(items) + 0.14
-    p.text(0.4, yn, f"Light squares: {s_n} sealed runs of v0.8.0.  \u2020 The index file itself is identical.", 7.2, MUTE)
+    p.text(0.4, yn, f"Light squares: {s_n} blind runs of v0.8.0.  \u2020 The index file itself is identical.", 7.2, MUTE)
 
     v3h, v2h = N["v050_extra_checks"]["v3_header_and_padding_bitflips"], N["stream_integrity"]["static_bitflip_matrix"]
     npass = re.match(r"(\d+) passed", N["pytest_summary"]).group(1)
