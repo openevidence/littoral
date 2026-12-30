@@ -100,3 +100,15 @@ During indexing, LITTORAL extracts reverse-complement-invariant open syncmers al
 - **Release history:** See [CHANGELOG.md](CHANGELOG.md) for all prior releases and archived historical benchmark tables.
 - **Citation:** See [CITATION.cff](CITATION.cff).
 - **License:** Apache-2.0 (see [LICENSE](LICENSE)). Bundles a minimal subset of `zlib-ng` (zlib License) and a reference table derived from the NCBI AMRFinderPlus catalog (public domain).
+
+## Citation
+
+```bibtex
+@software{tarashansky2026littoral,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {LITTORAL: Low-RAM, Zero-Tuning Clinical Metagenomics and Pathogen Detection},
+  year    = {2026},
+  url     = {https://github.com/openevidence/littoral},
+  note    = {Corresponding author: OpenEvidence}
+}
+```
