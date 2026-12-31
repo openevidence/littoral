@@ -33,6 +33,22 @@ inline double divergence(double k, double n, double p) noexcept {
     const double rate = quotient(k, n);
     return rate > p ? n * binary_kl(rate, p) : 0.;
 }
+// Single-copy equivalent molecule count implied by singleton fraction one / d under Poisson(lam):
+// E[one]/E[d] = lam / (exp(lam) - 1), isolating single-copy chromosomal saturation from multicopy rRNA/IS hotspots.
+inline double single_copy_molecules(double m, double d, double one) noexcept {
+    if (!(d >= 1. && m > d)) return d;
+    if (!(one > 0.)) return m;
+    if (one >= d) return d;
+    const double target = one / d;
+    double lo = 0., hi = std::max(1., 2. * (m / d));
+    while (hi / std::expm1(hi) > target && hi < 1e6) hi *= 2.;
+    for (int it = 0; it < 40; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (mid > 0. && mid / std::expm1(mid) > target) lo = mid; else hi = mid;
+    }
+    const double lam = 0.5 * (lo + hi);
+    return (lam > 1e-9) ? std::clamp(d * lam / (-std::expm1(-lam)), d, m) : d;
+}
 // Maximum-likelihood occupied fraction K_mle / n under Poisson(m / K) on K in [d, n] (1.0 when collisions are at or below uniform).
 inline double poisson_occupied_share(double m, double d, double n) noexcept {
     if (!(d > 0. && n > d && m > d)) return 1.;
@@ -213,7 +229,26 @@ inline double flank_evidence(const Observation& x, double identity, double bound
         return std::clamp(quality * a + (1. - quality) * (1. - a) / 3., eps, 1. - eps);
     };
     const double p = seen(identity), p0 = seen(boundary);
-    return (p > p0 ? 1. : -1.) * quotient((x.eq + x.ne) * x.d, x.M) * binary_kl(p, p0);
+    const double n_bases = quotient((x.eq + x.ne) * x.d, x.M);
+    if (!(n_bases > 0.)) return 0.;
+    if (!(boundary < 1.)) return p < p0 ? -n_bases * binary_kl(p, p0) : 0.;
+    // Exact Gauss-Chebyshev quadrature of objective Jeffreys Beta(1/2, 1/2) marginal log-Bayes factor over
+    // conspecific identity a in [boundary, 1]: smooth C^infinity and strictly increasing across all p in (0, 1),
+    // strictly positive at 100% identity for any n_bases > 0 while applying the invariant parameter-estimation
+    // Occam penalty to near-boundary absent-sister fluctuations.
+    constexpr int NQ = 64;
+    constexpr double pi = 3.14159265358979323846;
+    std::array<double, NQ> lw;
+    for (int i = 0; i < NQ; ++i) {
+        const double t = 0.5 * (1. - std::cos(pi * (i + 0.5) / NQ));
+        const double a = boundary + (1. - boundary) * t;
+        const double pa = seen(a);
+        lw[i] = n_bases * (p * std::log(pa / p0) + (1. - p) * std::log((1. - pa) / (1. - p0)));
+    }
+    const double pk = *std::max_element(lw.begin(), lw.end());
+    double sum = 0.;
+    for (int i = 0; i < NQ; ++i) sum += std::exp(lw[i] - pk);
+    return pk + std::log(sum / NQ);
 }
 // Signed log-likelihood ratio of retention r against c from the occupancy counts alone, bounded by what the
 // collisions can support. Neighboring landmarks on one molecule collide together, hence the stick length.
@@ -340,7 +375,8 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         const double stick = std::max(1., t);
         // A single-window pile-up (bin_m2 ~ m^2) has zero degrees of freedom for genome-wide dispersion.
         const double inter_window = std::max(0., 1. - quotient(x.bin_m2, x.m * x.m));
-        z.private_rate = std::max(retention(x.m, x.d, x.n, x.pairs * inter_window), occ_posterior_mean(x.m, x.d, x.n));
+        const double pairs_eff = x.pairs * inter_window + (1. - inter_window) * x.m * std::max(0., quotient(x.m - x.d, x.d));
+        z.private_rate = std::max(retention(x.m, x.d, x.n, pairs_eff), occ_posterior_mean(x.m, x.d, x.n));
         z.all_rate = std::max(retention(x.am, x.ad, x.an, x.apairs), occ_posterior_mean(x.am, x.ad, x.an));
         const double priv = quotient(x.d, x.n), all = quotient(x.ad, x.an);
         const double relative = quotient(priv, std::max(priv, all));
@@ -399,8 +435,8 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                 precision += information;
                 weighted += information * measured;
             }
-            const double spread = std::min(weighted / precision, apart * apart);
-            const double tilt = std::min(1., K_MER * spread / apart);
+            const double spread = std::min({weighted / precision, apart * apart, apart * (1. - apart) / K_MER});
+            const double tilt = std::min(1. - apart, K_MER * spread / apart);
             z.kept = spread > 0. ? std::pow(1. - tilt, apart * apart / spread) : std::exp(-K_MER * apart);
             const double genome = std::clamp(1. - apart * (1. + q_k * (1. / std::max(std::numeric_limits<double>::epsilon(), 1. - tilt) - 1.)), 0., 1.);
             // Collisions give a second, independent estimate. Lost genes only make it lower, so it may raise the
@@ -430,8 +466,11 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         const double occ_sp = z.private_rate > c_pos
             ? occupancy_evidence(z.private_rate, c_pos, x.m, x.d, x.n, z.effective, stick)
             : (z.private_rate < cutoff ? occupancy_evidence(z.private_rate, cutoff, x.m, x.d, x.n, z.effective, stick) : 0.);
-        z.net = std::min(occ_sp + z.flank,
-                         leak_evidence(x.d, relative_retention * all * x.n, x.n, clumped)) - z.spatial;
+        const double phi_priv = std::clamp(quotient(x.n, std::max(x.an, x.n)), 0., 1.);
+        const double w_lk_sp = std::max(phi_priv, std::clamp(1. - all, 0., 1.));
+        const double within_sp = occ_sp + z.flank - z.spatial;
+        const double leak_sp = leak_evidence(x.d, relative_retention * all * x.n, x.n, clumped) - (w_lk_sp * w_lk_sp) * z.spatial;
+        z.net = std::min(within_sp, leak_sp);
         auto net_at = [&](double c) noexcept {
             return 0.5 * (occupancy_evidence(z.retention, c, x.m, x.d, x.n, z.effective, stick) +
                           occupancy_evidence(conditional, c, x.m, x.d, x.n, z.effective, stick)) - z.spatial;
@@ -444,7 +483,13 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         z.genus_or_family_ok = (gen_ok || fam_ok);
         z.rank_margin = gen_ok ? std::min(raw_id - GENUS_ANI_CUTOFF, net_gen)
                                : (fam_ok ? std::min(raw_id - FAMILY_ANI_CUTOFF, net_fam) : 0.);
-        z.dose = quotient(quotient(x.m, x.n), z.kept);
+        const double m_sc_d = single_copy_molecules(x.m, x.d, x.one);
+        const double c_frac = quotient(std::max(0., m_sc_d - x.d), m_sc_d);
+        const double c_f2 = c_frac * c_frac;
+        const double w_coll = c_f2 * c_f2;
+        const double pos_sc = poisson_occupied_share(m_sc_d, x.d, x.n);
+        const double eff_kept = w_coll * std::min(pos_sc, z.kept) + (1. - w_coll) * z.kept;
+        z.dose = quotient(quotient(x.m, x.n), std::max(1e-6, eff_kept));
     }
     const auto mark = insert_loss(inserts);
     const auto units = quotient(informative, exposure);
@@ -461,7 +506,44 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
     // (1 - quality) base error / (3 non-self nucleotides * footprint landmark stride).
     // Strictly invariant to absent panel members and conspecific reference strain count.
     (void)tot_dn_m; (void)tot_dn_disp;
-    const double rho_derived = std::pow(quality, K_MER - 1) * (1. - quality) / (3. * static_cast<double>(footprint));
+    std::vector<uint8_t> sp_supp(species, 0U), sp_linked(species, 0U);
+    for (size_t j = 0; j < ng; ++j) {
+        const auto& z = result.genomes[j];
+        if ((z.net > 0. && z.identity >= SPECIES_ANI_CUTOFF) || z.genus_or_family_ok) {
+            sp_supp[sources[j].species] = 1U;
+            sp_linked[sources[j].species] = 1U;
+        }
+    }
+    for (const auto& ec : ev.shared_ecs) {
+        bool any_s = false;
+        for (const uint32_t m_raw : ec.key.sp) {
+            const uint32_t s_id = m_raw & ~bystander_flag;
+            if (s_id < species && sp_supp[s_id]) { any_s = true; break; }
+        }
+        if (any_s) {
+            for (const uint32_t m_raw : ec.key.sp) {
+                const uint32_t s_id = m_raw & ~bystander_flag;
+                if (s_id < species) sp_linked[s_id] = 1U;
+            }
+        }
+    }
+    std::vector<double> sp_ul_d(species, 0.), sp_ul_n(species, 0.);
+    for (size_t j = 0; j < ng; ++j) {
+        const uint32_t s_id = sources[j].species;
+        if (!sp_linked[s_id]) {
+            const double sites_u = std::max(std::min(ev.values[j].n, 1.), std::round(ev.values[j].n * sources[j].unit));
+            const double hits_u = std::min(sites_u, std::ceil(ev.values[j].d * sources[j].unit));
+            if (hits_u > sp_ul_d[s_id]) sp_ul_d[s_id] = hits_u;
+            if (sites_u > sp_ul_n[s_id]) sp_ul_n[s_id] = sites_u;
+        }
+    }
+    double d_ul = 0., n_ul = 0.;
+    for (uint32_t s_id = 0; s_id < species; ++s_id) {
+        if (!sp_linked[s_id]) { d_ul += sp_ul_d[s_id]; n_ul += sp_ul_n[s_id]; }
+    }
+    const double rate_ul_all = quotient(d_ul, n_ul);
+    const double err_xtalk = std::max(1. - quality, 0.5 / (static_cast<double>(sample.bases) + 1.));
+    const double rho_derived = std::pow(quality, K_MER - 1) * err_xtalk / (3. * static_cast<double>(footprint));
     std::vector<double> combined(ng);
     for (size_t j = 0; j < ng; ++j) {
         const auto& x = ev.values[j];
@@ -479,7 +561,11 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
             if (denom > 0.) rate_xtalk += dn.m_eff / denom;
         }
         rate_xtalk *= rho_derived;
-        const double rate_j = std::min(rate_disp, rate_xtalk);
+        const double rate_ul_j = (!sp_linked[sp] && n_ul > sp_ul_n[sp])
+                                 ? quotient(std::max(0., d_ul - sp_ul_d[sp]), n_ul - sp_ul_n[sp])
+                                 : rate_ul_all;
+        const double rate_bleed = std::min(rate_ul_j, rate_xtalk);
+        const double rate_j = std::max(std::min(rate_disp, rate_xtalk), rate_bleed);
         const auto a = sites * units, b = rate_j ? a / std::expm1(rate_j) : std::numeric_limits<double>::infinity();
         const auto logp = double(census::log_tail(uint64_t(sites), uint64_t(hits), a, b));
         check(logp <= 0. && std::isfinite(mark[sp]), "invalid interference evidence");
@@ -491,7 +577,7 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         auto& z = result.genomes[j];
         z.adjusted = adjusted[j];
         z.occurrence = std::log(alpha) - std::log(std::max(std::numeric_limits<double>::min(), z.adjusted));
-        z.margin = std::min(z.occurrence, z.net);
+        z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
         if (!(z.margin > 0.) && !z.genus_or_family_ok) z.dose = 0.;
         const bool occ_pos = (z.occurrence > 0.);
         z.genus_ok = z.genus_ok && occ_pos;
@@ -597,7 +683,9 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                 const double all_un = quotient(std::max(d_res + d_exp, x.ad), x.an);
                 const double exp_res = all_un * (relative_retention * (x.n + n_k1) + multi_retention * n_multi);
                 const double leak = leak_evidence(d_res, exp_res, n_res, clumped);
-                return {std::max(z.net, std::min(within, leak) - z.spatial), std::max(z.retention, kept)};
+                const double phi_priv_r = std::clamp(quotient(x.n, std::max(x.an, x.n)), 0., 1.);
+                const double w_lk_r = std::max(phi_priv_r, std::clamp(1. - all_un, 0., 1.));
+                return {std::max(z.net, std::min(within - z.spatial, leak - (w_lk_r * w_lk_r) * z.spatial)), std::max(z.retention, kept)};
             };
 
             std::vector<Rescue> cur(species);
@@ -608,7 +696,7 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                 // Closest genome first: it explains the hits its relatives only borrow.
                 uint32_t pick = UINT32_MAX;
                 for (uint32_t sp : cand_sps) {
-                    if (sp_called[sp] || !(cur[sp].net > 0.)) continue;
+                    if (sp_called[sp] || !(cur[sp].net > 0.) || result.genomes[best_g[sp]].identity < SPECIES_ANI_CUTOFF) continue;
                     if (pick == UINT32_MAX ||
                         std::tuple(cur[sp].retention, result.genomes[best_g[sp]].identity) >
                         std::tuple(cur[pick].retention, result.genomes[best_g[pick]].identity)) pick = sp;
@@ -617,7 +705,7 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                 sp_called[pick] = 1U;
                 auto& z = result.genomes[best_g[pick]];
                 z.net = cur[pick].net;
-                z.margin = std::min(z.occurrence, z.net);
+                z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
                 std::vector<uint32_t> touched;
                 for (const auto* list : {&sp_ecs[pick], &screens[pick]}) for (size_t ei : *list) {
                     if (ec_explained[ei]) continue;
@@ -633,31 +721,41 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
 
             // Self-stopping species-level shared-landmark EM for deconvolved whole-genome abundance z.dose.
             // Includes both intra-species (k == 1) and cross-species (k >= 2) shared core landmarks.
+            std::vector<uint8_t> sp_em_active(species, 0U);
             std::vector<uint32_t> active_c;
             for (uint32_t sp : cand_sps) {
-                if (sp_called[sp]) active_c.push_back(sp);
+                if (sp_called[sp] || (result.genomes[best_g[sp]].genus_or_family_ok &&
+                                      result.genomes[best_g[sp]].identity < SPECIES_ANI_CUTOFF)) {
+                    sp_em_active[sp] = 1U;
+                    active_c.push_back(sp);
+                }
             }
             if (!active_c.empty()) {
-                std::vector<double> theta(species, 0.), p_match(species, 1.), n_denom(species, 1.);
+                std::vector<double> theta(species, 0.), p_match(species, 1.), n_denom(species, 1.), n_sh_vec(species, 0.);
                 for (uint32_t sp : active_c) {
                     const uint32_t g = best_g[sp];
                     const auto& x = ev.values[g];
                     const auto& z = result.genomes[g];
-                    theta[sp] = std::max(1e-12, quotient(quotient(x.m, x.n), z.kept));
+                    const double m_sc_e = single_copy_molecules(x.m, x.d, x.one);
+                    const double c_fr = quotient(std::max(0., m_sc_e - x.d), m_sc_e);
+                    const double c_f2 = c_fr * c_fr;
+                    const double w_coll = c_f2 * c_f2;
+                    const double pos_sc = poisson_occupied_share(m_sc_e, x.d, x.n);
+                    const double eff_k_e = std::max(1e-6, w_coll * std::min(pos_sc, z.kept) + (1. - w_coll) * z.kept);
+                    theta[sp] = std::max(1e-12, quotient(quotient(x.m, x.n), eff_k_e));
                     const double sh_obs_all = std::max(0., x.ad - x.d);
                     const double alpha_sh = (sh_obs_all > 0. && d_sh_obs[sp] > 0.)
                                             ? std::min(1., d_sh_obs[sp] / sh_obs_all) : 0.;
                     const double n_sh_cov = std::max(0., x.an - x.n) * alpha_sh;
-                    n_denom[sp] = std::max(1., x.n + n_sh_cov);
-                    // Copies per hit follow from the measured divergence. Occupancy is no guide here: a locus
-                    // left empty by thin or uneven coverage looks the same as one the strain has lost.
+                    n_sh_vec[sp] = n_sh_cov;
+                    n_denom[sp] = std::max(1., x.n * (eff_k_e / std::max(1e-6, z.kept)) + n_sh_cov);
                     p_match[sp] = std::max(1e-6, z.kept);
                 }
                 std::vector<size_t> active_ecs;
                 for (size_t ei = 0; ei < ev.shared_ecs.size(); ++ei) {
                     const auto& ec = ev.shared_ecs[ei];
                     for (const uint32_t sp : ec.key.sp) {
-                        if (sp < species && sp_called[sp]) {
+                        if (sp < species && sp_em_active[sp]) {
                             active_ecs.push_back(ei);
                             break;
                         }
@@ -672,11 +770,11 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                             double Z = 0.;
                             for (const uint32_t member : ec.key.sp) {
                                 const uint32_t sp = member & ~bystander_flag;
-                                if (sp < species && sp_called[sp]) Z += theta[sp] * p_match[sp];
+                                if (sp < species && sp_em_active[sp]) Z += theta[sp] * p_match[sp];
                             }
                             if (!(Z > 0.)) continue;
                             for (const uint32_t sp : ec.key.sp) {
-                                if (sp < species && sp_called[sp]) {
+                                if (sp < species && sp_em_active[sp]) {
                                     const double w = (theta[sp] * p_match[sp]) / Z;
                                     m_attr[sp] += w * static_cast<double>(ec.val.distinct);
                                     d_attr[sp] += w * static_cast<double>(ec.val.loci);
@@ -686,7 +784,7 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                         double max_rel = 0.;
                         for (uint32_t sp : active_c) {
                             const auto& x = ev.values[best_g[sp]];
-                            const double cap_sh = std::max(1., (n_denom[sp] - x.n) * p_match[sp]);
+                            const double cap_sh = std::max(1., n_sh_vec[sp] * p_match[sp]);
                             const double r_sh = poisson_occupied_share(m_attr[sp], std::min(cap_sh, d_attr[sp]), cap_sh);
                             const double m_sh_cap = std::min(m_attr[sp] * r_sh, std::max(0., x.am - x.m));
                             const double nxt = std::max(1e-12, (x.m + m_sh_cap) / (n_denom[sp] * p_match[sp]));
@@ -698,7 +796,7 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                     }
                     for (size_t j = 0; j < ng; ++j) {
                         const uint32_t sp = sources[j].species;
-                        if (sp_called[sp] && std::isfinite(theta[sp]) && theta[sp] > 0.) {
+                        if (sp_em_active[sp] && (result.genomes[j].margin > 0. || result.genomes[j].genus_or_family_ok) && std::isfinite(theta[sp]) && theta[sp] > 0.) {
                             result.genomes[j].dose = theta[sp];
                         }
                     }

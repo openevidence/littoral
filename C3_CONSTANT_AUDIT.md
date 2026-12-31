@@ -1,6 +1,6 @@
-# LITTORAL v1.3.0 Constant-Sensitivity Audit (`src/littoral/_native/`)
+# LITTORAL v1.4.0 Constant-Sensitivity Audit (`src/littoral/_native/`)
 
-This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `21` native source files (`16,422` total lines: `20` C++20 `.hpp/.cpp` files = `16,379` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (through `v1.3.0`).
+This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `21` native source files (`16,520` total lines: `20` C++20 `.hpp/.cpp` files = `16,477` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (through `v1.4.0`).
 
 Every non-infrastructure constant is classified via AST inspection and live `0.5x / 2.0x` empirical perturbation sweeps on real 16-vCPU cloud metagenomic benchmarks (`DB_8522 + CHM13`, `DB_2506 + 8,342 NCBI AMR`, `Open-AMR`, `9` vetted Zymo/D6331 mocks, `cami2_marine_sr_s0`, `ctrl:hg001_100k`, `ctrl:rand_2m`):
 
@@ -11,11 +11,11 @@ Every non-infrastructure constant is classified via AST inspection and live `0.5
 
 `v1.2.0` adds no constant that can alter a call: `landmark_model.hpp`, `landmark_tail.hpp`, `stats.hpp` and `resist.hpp` are byte-identical to `v1.1.0`, and the three result tables are byte-identical on every open and null dataset. Its new literals are listed in section 5.
 
-## Summary Scoreboard (`v0.14.1` -> `v1.3.0`)
+## Summary Scoreboard (`v0.14.1` -> `v1.4.0`)
 
-| Metric | `v0.14.1` | `v1.0.1` | `v1.1.0` / `v1.2.0` | **`v1.3.0`** |
+| Metric | `v0.14.1` | `v1.0.1` | `v1.1.0` / `v1.2.0` | **`v1.4.0`** |
 |---|---:|---:|---:|---:|
-| Total native C++20 LOC (`src/littoral/_native/*.{hpp,cpp}`) | `21,665` | `11,883` | `13,465` / `15,454` | **`16,379`** (`20` C++20 files + `43` LOC `embed_amr.py` = `16,422`) |
+| Total native C++20 LOC (`src/littoral/_native/*.{hpp,cpp}`) | `21,665` | `11,883` | `13,465` / `15,454` | **`16,477`** (`20` C++20 files + `43` LOC `embed_amr.py` = `16,520`) |
 | **Open sensitivity targets (`OPEN_CLIFF`)** | 24 | 6 | 1 | **`0`** (`-24` vs. `0.14.1`, `-100%`) |
 | Open cliffs in species/strain engine (`landmark*.hpp` + `stats.hpp`) | 21 | 1 shared | 1 shared | **`0`** (`RHO_XTALK` retired by 1-error syncmer survival law) |
 | Open cliffs in AMR & host linkage (`resist.hpp` + `profiler.hpp` + `types.hpp`) | 3 | 6 | 1 shared | **`0`** (`RHO_XTALK` retired by empirical decoy rate `r_bg_decoy`) |
@@ -24,7 +24,7 @@ Every non-infrastructure constant is classified via AST inspection and live `0.5
 
 | # | Former Symbol | Replacement in `v1.3.0` | Status |
 |---|---|---|---|
-| — | `RHO_XTALK = 5e-6` | Species interference uses 1-substitution 23-mer survival `quality^(K_MER - 1) * (1 - quality) / (3 * footprint)` (`landmark_model.hpp`, where `/ 3` is the matching non-reference nucleotide, `/ footprint = 1/161` normalizes landmark counts to per-bp exposure, and noiseless `quality == 1.0` yields `rho_derived == 0` while reverse-control and `leak_evidence` bounds remain active); AMR readout uses empirical per-bp decoy background `r_bg_decoy` (`profiler.hpp`, `resist.hpp`). | **RETIRED (`DERIVED` / empirical decoy)** |
+| — | `RHO_XTALK = 5e-6` | Species interference uses Jeffreys-smoothed 1-substitution 23-mer survival `quality^(K_MER - 1) * max(1 - quality, 0.5 / (bases + 1)) / (3 * footprint)` paired with Jeffreys-smoothed empirical unlinked-species hit rate `min(rate_ul_j, rate_xtalk)` (`landmark_model.hpp`, where `3 = |Sigma| - 1` in `/ (3 * footprint)` is the DNA non-reference allele count and `0.5 / (bases + 1)` prevents collapse at `quality == 1.0`); AMR readout uses empirical per-bp decoy background `r_bg_decoy` (`profiler.hpp`, `resist.hpp`). | **RETIRED (`DERIVED` / empirical decoy)** |
 
 ## 2. Five Open Sensitivity Targets Retired in `v1.1.0` (`6 -> 1`)
 
@@ -110,3 +110,25 @@ Locked `v1.3.0` scores **`0.78770` F1 / `0.65670` L1 / `0.91437` 9-Mock F1 / `0`
 | `2048` (`2.0x`) | **0.79087** | **0.64854** | **0.91437** | **0** | 10.23 / 334.0 | **40/40, 40/40, 39/40, 40/40, 39/40** (0 FP) |
 
 Across a `4x` range (`512` to `2048`), `Open-8500` F1, `Open-8500` L1, `9-Mock` F1 (`0.91437`), and null false calls (`0`) are flat to five decimal places (`0.00000` spread), while 5-read viral/plasmid recall below `9 kb` stays at `97.5–100%` (`0` false calls).
+
+
+## 8. `v1.4.0` Precision, Spatial Projection & Marginal Flank Bayes Factor Audit (`0` Open Cliffs)
+
+`v1.4.0` adds zero heuristic cliff constants (`0` open sensitivity constants remaining; empirical unlinked bleed `min(rate_ul_j, rate_xtalk)` uses weight `1` with no multiplier literal):
+
+| Element | Value | Location | Classification | Rationale |
+|---|---:|---|---|---|
+| Jeffreys quadrature `NQ` | `64` | `landmark_model.hpp` | `DERIVED / HARMLESS_FLAT` | Gauss-Chebyshev node count integrating objective $\text{Beta}(\tfrac{1}{2}, \tfrac{1}{2})$ prior $(1 - \cos\theta)/2$ smoothly across $a \in [\text{boundary}, 1]$ (accurate to $10^{-4}$ nats even on 5 Mb genomes at $0.9506$ identity); `NQ` in `{32, 64, 128}` (`0.5x / 1.0x / 2.0x`) yields identical species calls across all 532 Format-v5 benchmark samples and 24 simulated communities (`0.000000` F1 spread). |
+| Base-error Jeffreys floor | `0.5 / (bases + 1)` | `landmark_model.hpp` | `DERIVED` | Exact $\text{Beta}(\tfrac{1}{2}, \tfrac{1}{2})$ posterior mean base-error rate when empirical mismatch count is zero (`quality == 1.0`). |
+| Spatial projection norm `2` | `w_lk * w_lk` | `landmark_model.hpp` | `DERIVED` | Quadratic $L^2$ projection scaling matching second-moment / Kuiper variance scaling of `spatial_loss` onto private-landmark fraction $w_{\text{lk}} = \max(n / \text{an}, 1 - \text{ad} / \text{an})$; `0.5x / 1.0x / 2.0x` exponent sweep (`{1, 2, 4}`) holds `0.000000` spread on `Open-2500`, `9-Mock`, `LINN_LSO = 1/37`, `sim2 = 2`, `Guard 1 = 12/12`, `Spikes = 16/16`, and `Nulls = 0/12` (`<= 0.11 pp` F1 spread on `24`-Sim and `<= 0.44 pp` on `Open-8500`). |
+| Collision blend exponent | `4` (`c_f2 * c_f2`) | `landmark_model.hpp` | `HARMLESS_FLAT` | Smooth $C^\infty$ collision-fraction weight $((m_{\text{sc}} - d)/m_{\text{sc}})^4$; `0.5x / 1.0x / 2.0x` sweep (`{2, 4, 8}`) produces `0` species-call diffs across all 556 samples (`0.000000` F1/null spread, `<= 0.005` L1 variation: `0.29749` to `0.30558`). |
+
+| Perturbation (`532` core + `24` simulated) | `24`-Sim F1 / L1 | `Open-8500` F1 / L1 | `Open-2500` F1 / L1 | `9-Mock` F1 | `LINN_LSO` | `sim2` FPs | `Guard 1` / `Spikes` / `Nulls` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| as shipped (`NQ = 64`, `w_lk^2`, `exp = 4`) | `0.91277` / `0.30126` | `0.78128` / `0.65806` | `0.65308` / `0.70023` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
+| `NQ = 32` (`0.5x`) | `0.91277` / `0.30127` | `0.78128` / `0.65806` | `0.65308` / `0.70023` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
+| `NQ = 128` (`2.0x`) | `0.91277` / `0.30126` | `0.78128` / `0.65806` | `0.65308` / `0.70023` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
+| `w_lk^1` (`0.5x`) | `0.91280` / `0.30150` | `0.78150` / `0.65803` | `0.65308` / `0.70023` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
+| `w_lk^4` (`2.0x`) | `0.91172` / `0.30228` | `0.77707` / `0.66351` | `0.65308` / `0.70023` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
+| `exp = 2` (`0.5x`) | `0.91277` / `0.29749` | `0.78128` / `0.65885` | `0.65308` / `0.69929` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
+| `exp = 8` (`2.0x`) | `0.91277` / `0.30558` | `0.78128` / `0.65728` | `0.65308` / `0.70238` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |

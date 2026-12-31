@@ -6,24 +6,84 @@ on:
   workflow_dispatch:
 
 jobs:
-  pypi-publish:
-    name: Build sdist and publish to PyPI
+  build-sdist:
+    name: Build and verify sdist
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/littoral
-    permissions:
-      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install build and twine
-        run: python -m pip install --upgrade pip build twine
-      - name: Build source distribution
-        run: python -W error -m build --sdist
-      - name: Check metadata
-        run: twine check --strict dist/*
-      - name: Publish to PyPI
+      - name: Build sdist and check metadata
+        run: |
+          python -m pip install --upgrade pip "setuptools>=77" wheel build twine
+          LITTORAL_SKIP_NATIVE_BUILD=1 python -W error -m build --sdist
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: littoral-sdist
+          path: dist/*.tar.gz
+
+  build-wheels:
+    name: Build precompiled wheels (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenMP runtime on macOS
+        if: runner.os == 'macOS'
+        run: brew install libomp
+      - name: Build and test binary wheels with cibuildwheel
+        uses: pypa/cibuildwheel@v2.23.3
+        env:
+          CIBW_BUILD: "cp312-*"
+          CIBW_SKIP: "*-win32 *-win_amd64 *musllinux* *i686*"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_ARCHS_LINUX: x86_64
+          CIBW_ARCHS_MACOS: arm64
+          CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=15.0"
+          CIBW_TEST_REQUIRES: pytest
+          CIBW_TEST_COMMAND: >-
+            littoral --help >/dev/null &&
+            littoral --version &&
+            python -c "import os, pathlib, struct, subprocess, sys, littoral;
+            p = pathlib.Path(littoral.get_binary());
+            assert p.is_file() and p.name == '_littoral', p;
+            sz = p.stat().st_size;
+            assert sz < 15_000_000, f'unstripped binary: {sz}';
+            assert (not sys.platform.startswith('linux')) or struct.unpack('<H', p.read_bytes()[16:18])[0] == 3, 'non-PIE';
+            dep = subprocess.check_output(['ldd', str(p)] if sys.platform.startswith('linux') else ['otool', '-L', str(p)], text=True);
+            assert 'not found' not in dep, dep;
+            assert sys.platform != 'darwin' or ('/opt/homebrew' not in dep and '/usr/local/opt' not in dep), dep;
+            print('Wheel binary OK:', littoral.__version__, p, round(sz / 1e6, 2), 'MB')" &&
+            pytest -q {project}/tests/test_littoral_contract.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: littoral-wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  publish:
+    name: Publish sdist and binary wheels to PyPI
+    needs: [build-sdist, build-wheels]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: littoral-*
+          merge-multiple: true
+          path: dist/
+      - name: Check all distributions with twine
+        run: |
+          python -m pip install --upgrade pip twine
+          twine check --strict dist/*
+      - name: Publish to PyPI via Trusted Publisher
         uses: pypa/gh-action-pypi-publish@release/v1
