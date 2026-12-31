@@ -1,5 +1,7 @@
 # LITTORAL
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 LITTORAL is a clinical metagenomics profiler that detects pathogens, resolves co-occurring strains, and calls antimicrobial resistance genes from short or long sequencing reads without dataset-specific tuning.
 
 It runs paired-end, single-end, PacBio HiFi, and Oxford Nanopore reads through one C++ engine and one compact index file. The index holds microbial landmarks, a human host filter, and the bundled NCBI resistance-gene catalog together, so you can profile large reference databases on ordinary laptops or cloud workers.
