@@ -145,7 +145,7 @@ int cmd_build(int argc, char** argv) {
         return lit::EXIT_INPUT_ERR;
     }
     cfg.threads = apply_threads(cfg.threads);
-    return litd::linked::build_index_v4(cfg);
+    return litd::linked::build_index(cfg);
 }
 
 // One line per sample: sample_id, r1, and optionally r2 and out_dir, in that

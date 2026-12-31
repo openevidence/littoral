@@ -8,6 +8,8 @@ struct Estimate {
     double private_rate = 0, all_rate = 0, retention = 0, effective = 0;
     double evidence = 0, disagreement = 0, interference = 0, replicate = 0;
     double local = 0, identity = 0, spatial = 0, net = 0, adjusted = 1, margin = 0, dose = 0;
+    double kept = 1;             // expected K-mer survival at the measured divergence and its spread
+    double flank = 0;            // signed flank-identity log-likelihood ratio against the species boundary
     double occurrence = 0;       // log(alpha) - log(adjusted) > 0 iff statistically present after BH-FDR
     double rank_margin = 0;      // rank-calibrated margin for novel genus/family ascent (< 0.95 ANI)
     bool genus_ok = false;       // statistical presence + spatial uniformity at genus ANI (>= 0.86)
@@ -31,6 +33,17 @@ inline double divergence(double k, double n, double p) noexcept {
     const double rate = quotient(k, n);
     return rate > p ? n * binary_kl(rate, p) : 0.;
 }
+// Maximum-likelihood occupied fraction K_mle / n under Poisson(m / K) on K in [d, n] (1.0 when collisions are at or below uniform).
+inline double poisson_occupied_share(double m, double d, double n) noexcept {
+    if (!(d > 0. && n > d && m > d)) return 1.;
+    if (d >= n * (-std::expm1(-m / n))) return 1.;
+    double lo = d, hi = n;
+    for (int it = 0; it < 40; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (mid * (-std::expm1(-m / mid)) > d) hi = mid; else lo = mid;
+    }
+    return std::clamp(0.5 * (lo + hi) / n, d / n, 1.);
+}
 inline double retention(double m, double d, double n, double pairs) noexcept {
     const double dose = quotient(m, n);
     double lo = dose, hi = std::max(dose, std::min(quotient(pairs, m), quotient(m, d)));
@@ -44,6 +57,15 @@ inline double retention(double m, double d, double n, double pairs) noexcept {
     }
     return quotient(dose, std::midpoint(lo, hi));
 }
+
+// Divergence between a sequenced strain and a reference accumulates along two lineages since their common
+// ancestor. With a maximum-entropy (exponential) rate on each lineage, per-locus divergence is
+// Gamma(2, mu / 2), so an exact K-mer survives at a locus with probability (1 + K mu / 2)^-2 and the mean
+// divergence among surviving loci is mu / (1 + K mu / 2). Both expressions follow from mu alone.
+struct Divergence {
+    static double survival(double mu) noexcept { return std::pow(1. + K_MER * mu / 2., -2.); }
+    static double observed(double mu) noexcept { return mu / (1. + K_MER * mu / 2.); }
+};
 // Exact Poisson occupancy profile log-likelihood ratio upper bound against H0: r >= r0 (0 constants, C^inf smooth):
 inline double occ_profile_lrt(double m, double d, double n, double r0) noexcept {
     if (!std::isfinite(m) || !std::isfinite(d) || !std::isfinite(n) || !std::isfinite(r0)) return 0.0;
@@ -99,6 +121,29 @@ inline double occ_posterior_mean(double m, double d, double n) noexcept {
     if (!(den > 0.0) || !std::isfinite(num)) return 1.0;
     return std::clamp(quotient(num / den, n), quotient(d, n), 1.0);
 }
+// Mean and variance of the containment distance -log(r) / K given the collisions, flat prior on the distance.
+struct Containment {
+    double mean, variance;
+};
+inline Containment containment_distance(double m, double d, double n) noexcept {
+    if (!(d >= 1. && m >= d && n > d)) return {0., d >= 1. ? 0. : std::numeric_limits<double>::infinity()};
+    constexpr int NQ = 64;
+    const double top = std::log(n), step = (top - std::log(d)) / NQ;
+    std::array<double, NQ> log_weight;
+    auto distance = [&](int i) noexcept { return (i + 0.5) * step; };
+    for (int i = 0; i < NQ; ++i) {
+        const double k = std::exp(top - distance(i));
+        log_weight[i] = std::lgamma(k + 1.) - std::lgamma(k - d + 1.) - m * (top - distance(i));
+    }
+    const double peak = *std::max_element(log_weight.begin(), log_weight.end());
+    double w = 0., s1 = 0., s2 = 0.;
+    for (int i = 0; i < NQ; ++i) {
+        const double p = std::exp(log_weight[i] - peak);
+        w += p; s1 += p * distance(i); s2 += p * distance(i) * distance(i);
+    }
+    const double mean = s1 / w, variance = std::max(s2 / w - mean * mean, step * step / 12.);
+    return {mean / K_MER, variance / (K_MER * K_MER)};
+}
 // Continuous monotone positive occupancy upper bound min(kl_post, lrt) against H0: r <= r0 (0 constants),
 // applied to genus and family rank ascent (species-rank positive evidence stays uncapped to preserve 10-pair clinical spikes):
 inline double occ_pos_profile_lrt(double m, double d, double n, double r0, double eff) noexcept {
@@ -137,24 +182,61 @@ inline double corrected_identity(const Observation& x, double quality) noexcept 
 
 inline double spatial_loss(const Observation& x, double f) {
     const double n = std::max(1., x.n), t = std::max(1., f);
-    const double g = std::min(f > 1 ? x.gap : 0.0, std::max(0.0, n - t));
-    check(g + t <= n + 1e-9, "inconsistent genomic gap");
-    const double logp = std::lgamma(n - g) + std::lgamma(n - t + 1) - std::lgamma(n) - std::lgamma(n - t - g + 1);
-    double gap = std::max(0., -logp - std::log(t));
+    const double g = std::min(f > 1 ? x.gap : 0.0, std::max(0.0, n - 1.0));
+    check(g <= n + 1e-9, "inconsistent genomic gap");
+    // Exact Stevens circular empty-arc log-probability: finite at arbitrary depth on structural deletions.
+    const double logp = (t > 1.0 && g > 0.0 && g < n)
+                        ? (t - 1.0) * std::log(std::max(std::numeric_limits<double>::min(), (n - g) / n))
+                        : 0.0;
+    const double gap = std::max(0., -logp - std::log(t));
     auto bridge = [](double v) noexcept { return std::max(0., 2 * v - std::log1p(8 * v)); };
     // Finite-population without-replacement factor N/(N-f) applies strictly to binary site occupancy kuipd^2
-    // (where kuipd -> 0 continuously as d -> n). Molecule-tag dose CDF kuipv^2 compares multinomial dose
-    // across loci and uses effective sample size f directly (eliminating the O(n^2) d -> n-1 singularity).
+    // (where kuipd -> 0 continuously as d -> n). The molecule-dose CDF is a clustered sample: molecules piled up in
+    // one window share its copy number, so its size is Kish's (sum w)^2 / sum w^2 over windows.
     const auto q_occ = f * quotient(x.n, x.n - f);
+    const double f_dose = std::min(f, quotient(x.m * x.m, x.bin_m2));
     const double peak = std::max({gap,
                                   bridge(q_occ * x.kuipd * x.kuipd),
-                                  bridge(f * x.kuipv * x.kuipv)});
-    return std::max(0., peak - std::log(3.));
+                                  bridge(f_dose * x.kuipv * x.kuipv)});
+    // L = -log(p) after the three-test correction. The largest Bayes factor any alternative can reach at p is
+    // 1 / (-e p log p) for p < 1 / e and 1 otherwise, which puts the penalty on the scale of the other terms.
+    const double loss = std::max(0., peak - std::log(3.));
+    return loss > 1. ? loss - 1. - std::log(loss) : 0.;
+}
+
+// Signed log-likelihood ratio of flank identity against `boundary`. Every compared base of an occupied locus
+// is one observation; repeated reads of a locus carry the same substitutions and count once. Callers divide by
+// the number of landmarks one molecule covers, as for occupancy: a molecule vouches for one region only.
+inline double flank_evidence(const Observation& x, double identity, double boundary, double quality) noexcept {
+    auto seen = [&](double a) noexcept {
+        constexpr double eps = std::numeric_limits<double>::epsilon();
+        return std::clamp(quality * a + (1. - quality) * (1. - a) / 3., eps, 1. - eps);
+    };
+    const double p = seen(identity), p0 = seen(boundary);
+    return (p > p0 ? 1. : -1.) * quotient((x.eq + x.ne) * x.d, x.M) * binary_kl(p, p0);
+}
+// Signed log-likelihood ratio of retention r against c from the occupancy counts alone, bounded by what the
+// collisions can support. Neighboring landmarks on one molecule collide together, hence the stick length.
+inline double occupancy_evidence(double r, double c, double m, double d, double n, double eff, double stick) noexcept {
+    const double raw = quotient(binary_kl(r, c), r) * eff;
+    return r > c ? std::min(raw, occ_pos_profile_lrt(m, d, n, c, eff))
+                 : -std::min(raw, occ_profile_lrt(m, d, n, c) / stick);
+}
+// Signed Poisson log-likelihood ratio of d hits against the number a relative at the species boundary would
+// leave on these loci, given how often all of the genome's landmarks were hit. `weight` is the number of
+// independent observations per hit.
+inline double leak_evidence(double d, double expected, double n, double weight) noexcept {
+    if (!(d > 0. && n >= d)) return 0.;
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    const double p = std::clamp(d / n, 0., 1.);
+    const double p0 = std::clamp(expected / n, eps, 1. - eps);
+    return (p > p0 ? 1. : -1.) * weight * n * binary_kl(p, p0);
 }
 
 struct Reference {
     uint64_t length;
     uint32_t species;
+    double unit = 1.;            // sampled landmarks that one of this genome's landmarks stands for
 };
 struct InsertSample {
     Composition bases;
@@ -226,18 +308,25 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
     for (const auto& x : ev.values) { same += x.peer_eq; different += x.peer_ne; }
     const double agreement = (same + pi) / (same + different + 1);
     Inference result;
-    const double quality = (1 + std::sqrt(std::max(0., 3 * (4 * agreement - 1)))) / 4;
+    const double q_sub = 0.25 + 0.25 * std::sqrt(std::max(0., 12. * agreement - 3.));
+    const double q_ind = std::sqrt(std::max(0., (4. * agreement - 1.) / 3.));
+    const double quality = 0.5 * (q_sub + q_ind);
     result.quality = quality;
     result.genomes.resize(ng);
     std::array<double, groups + 1> richness{};
     for (size_t i = 1; i <= groups; ++i) richness[i] = richness[i - 1] + double(groups) / (groups - i + 1);
+    // Retention at the species boundary: SPECIES_ANI_CUTOFF^K for uniform divergence, which is the least any
+    // genome at that identity can retain (Jensen), and the two-lineage expectation for a relative.
     const double cutoff = std::pow(SPECIES_ANI_CUTOFF, K_MER);
+    const double boundary = 1. - SPECIES_ANI_CUTOFF;
+    const double relative_retention = Divergence::survival(boundary);
+    const double relative_identity = 1. - Divergence::observed(boundary);
     const double extent = std::max(0., quotient(sample.bases, sample.fragments) - sample.mates * (K_MER - 1.));
-    struct ActiveDonor { uint32_t species; double m_eff; double n; };
+    struct ActiveDonor { uint32_t species; double m_eff; double n; double disp; };
     double disputed = 0, exposure = 0;
     size_t informative = 0;
     std::vector<double> sp_disputed(species, 0.);
-    std::vector<double> sp_donor_m(species, 0.), sp_donor_n(species, 0.);
+    std::vector<double> sp_donor_m(species, 0.), sp_donor_n(species, 0.), sp_donor_disp(species, 0.);
     std::vector<InsertSample> inserts(species);
     check(sources.size() == ng && ev.reference.size() == ng && ev.overlap.size() == ng,
           "incomplete source metadata");
@@ -246,23 +335,26 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         auto& z = result.genomes[j];
         const auto& source = sources[j];
         check(source.species < species, "invalid species index");
-        z.private_rate = std::max(retention(x.m, x.d, x.n, x.pairs), occ_posterior_mean(x.m, x.d, x.n));
+        const double p = quotient(x.eq, x.eq + x.ne);
+        const double t = extent * quotient(x.n, source.length) * std::pow(p, K_MER);
+        const double stick = std::max(1., t);
+        // A single-window pile-up (bin_m2 ~ m^2) has zero degrees of freedom for genome-wide dispersion.
+        const double inter_window = std::max(0., 1. - quotient(x.bin_m2, x.m * x.m));
+        z.private_rate = std::max(retention(x.m, x.d, x.n, x.pairs * inter_window), occ_posterior_mean(x.m, x.d, x.n));
         z.all_rate = std::max(retention(x.am, x.ad, x.an, x.apairs), occ_posterior_mean(x.am, x.ad, x.an));
         const double priv = quotient(x.d, x.n), all = quotient(x.ad, x.an);
         const double relative = quotient(priv, std::max(priv, all));
-        z.retention = std::min(z.private_rate, z.all_rate * relative);
+        z.retention = std::max(priv, std::min(z.private_rate, z.all_rate * relative));
         const double seen = std::max({all, quotient(priv, z.private_rate), quotient(all, z.all_rate)});
         const double conditional = std::min(relative, quotient(all, seen));
         check(x.div <= groups && x.div >= 0, "invalid tag diversity");
         z.effective = std::min(x.d, richness[size_t(x.div)]);
-        const double eff = std::max(0., std::min(x.div, quotient(x.d * x.d, x.bin_d2)) - 1);
+        const double eff = std::max(0., std::min({x.div, quotient(x.d * x.d, x.bin_d2), x.d * source.unit}) - 1.);
         const auto lr = divergence(x.d, x.d + x.negd, quotient(x.n, x.n + x.negn, .5)) +
                         divergence(x.loc_eq, x.loc_eq + x.loc_ne, .25);
         z.evidence = lr * quotient(eff, x.d);
         z.replicate = std::exp(-z.evidence);
-        const double p = quotient(x.eq, x.eq + x.ne);
-        z.disagreement = x.m * p * (1 - p);
-        const double t = extent * quotient(x.n, source.length) * std::pow(p, K_MER);
+        z.disagreement = x.m * p * (1. - p);
         const double within = quotient(-std::expm1(-t), t, 1.);
         const double disp_j = z.disagreement * within;
         disputed += disp_j;
@@ -270,11 +362,12 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         const double m_eff = x.m * within;
         if (m_eff > sp_donor_m[source.species] ||
             (m_eff == sp_donor_m[source.species] && m_eff > 0. &&
-             (sp_donor_n[source.species] == 0. || x.n < sp_donor_n[source.species]))) {
+             (sp_donor_n[source.species] == 0. || x.n * source.unit < sp_donor_n[source.species]))) {
             sp_donor_m[source.species] = m_eff;
-            sp_donor_n[source.species] = x.n;
+            sp_donor_n[source.species] = x.n * source.unit;
+            sp_donor_disp[source.species] = disp_j;
         }
-        exposure += x.n;
+        exposure += x.n * source.unit;
         informative += (x.n > 0) ? 1U : 0U;
         auto& s = inserts[source.species];
         s.bases.merge(ev.reference[j]);
@@ -282,39 +375,93 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         s.paired += ev.overlap[j];
         s.weight += x.m * std::min(z.effective, x.m * within);
         z.local = channel_identity(x.loc_eq, x.loc_ne, quality);
-        z.identity = corrected_identity(x, quality);
-        z.spatial = spatial_loss(x, quotient(z.effective, std::max(1., t)));
+        const double raw_id = corrected_identity(x, quality);
+        // Flanks are only read next to an exact K-mer match, which favors conserved loci: for gamma-distributed
+        // divergence with mean `apart` and variance `spread` among matched loci, the genome-wide mean is
+        // apart / (1 - K spread / apart). Both flanks of a locus share its divergence, so the covariance of
+        // their first mismatches measures the spread (0 on uniform genomes, immune to frame shifts). The
+        // two-lineage law, spread = apart^2 / 2, is the prior, with its own size as standard deviation.
+        const double apart = 1. - raw_id;
+        double c_pos = cutoff;
+        const double q_k = std::pow(quality, K_MER);
+        z.identity = raw_id;
+        if (apart > 0.) {
+            const double prior = apart * apart / 2.;
+            double precision = 1. / (prior * prior), weighted = 1. / prior;
+            const double p1 = quotient(x.pair_stops, 2. * x.pair_tests);
+            if (p1 > 0. && p1 < 1. && quality > 0.25) {
+                // Delta method: u(p) = 1 - p_obs^ext, du / dp = ext * p_obs^(ext - 1) * (4q - 1) / 3.
+                const double p_obs = std::max(0.5, quotient(x.eq, x.eq + x.ne));
+                const double du_dp = static_cast<double>(ext) * std::pow(p_obs, ext - 1U) * (4. * quality - 1.) / 3.;
+                const double measured = std::max(0., quotient(x.pair_both, x.pair_tests) - p1 * p1) / (du_dp * du_dp);
+                const double noise = p1 * (1. - p1) / (du_dp * du_dp);
+                const double information = std::min(x.pair_tests, x.d) / (noise * noise);
+                precision += information;
+                weighted += information * measured;
+            }
+            const double spread = std::min(weighted / precision, apart * apart);
+            const double tilt = std::min(1., K_MER * spread / apart);
+            z.kept = spread > 0. ? std::pow(1. - tilt, apart * apart / spread) : std::exp(-K_MER * apart);
+            const double genome = std::clamp(1. - apart * (1. + q_k * (1. / std::max(std::numeric_limits<double>::epsilon(), 1. - tilt) - 1.)), 0., 1.);
+            // Collisions give a second, independent estimate. Lost genes only make it lower, so it may raise the
+            // corrected flank identity but not reduce it; the two are weighted by their variances.
+            const auto contained = containment_distance(x.m, x.d, x.n);
+            const double v_cv = quotient(spread, apart * apart);
+            const double x_c = std::min(50., K_MER * contained.mean * v_cv);
+            const double scale_c = x_c > 1e-8 ? std::expm1(x_c) / x_c : 1.;
+            const double deriv_c = std::exp(x_c);
+            const double other = std::min(raw_id, std::clamp(1. - contained.mean * scale_c, 0., 1.));
+            const double variance = q_k * q_k * K_MER * K_MER / precision;
+            const double var_c = contained.variance * deriv_c * deriv_c;
+            z.identity = genome + std::max(0., other - genome) * quotient(variance, variance + var_c);
+            const double rate_b = (1. - 2. * v_cv) * (-std::log(SPECIES_ANI_CUTOFF)) + 2. * v_cv * boundary;
+            c_pos = v_cv > 1e-8 ? std::max(cutoff, std::pow(1. + v_cv * K_MER * rate_b, -1. / v_cv)) : cutoff;
+            // Survival has two floors, whatever its spread: exp(-K mean) by Jensen, and the loci that were hit.
+            // With few loci the measured spread can use up the whole mean, and copies per hit would diverge.
+            z.kept = std::max({z.kept, std::exp(-double(K_MER) * (1. - z.identity)), quotient(x.d, x.n)});
+        }
+        z.spatial = spatial_loss(x, std::min(z.effective, quotient(x.d, stick)));
         const double cut_gen = std::pow(GENUS_ANI_CUTOFF, K_MER);
         const double cut_fam = std::pow(FAMILY_ANI_CUTOFF, K_MER);
-        auto occ_ev = [&](double r, double c, double m_ev, double d_ev, double n_ev, bool cap_pos) noexcept {
-            const double raw = (r > c ? 1. : -1.) * quotient(binary_kl(r, c), r) * z.effective;
-            if (raw >= 0.0) {
-                return cap_pos ? std::min(raw, occ_pos_profile_lrt(m_ev, d_ev, n_ev, c, z.effective)) : raw;
-            }
-            return -std::min(-raw, occ_profile_lrt(m_ev, d_ev, n_ev, c));
+        const double clumped = quotient(std::min(z.effective, quotient(x.d * x.d, x.bin_d2, x.d)), x.d);
+        z.flank = flank_evidence(x, z.identity, SPECIES_ANI_CUTOFF, quality) / stick;
+        // Two independent requirements: the strain is within the species (occupancy and flanks jointly), and
+        // the hits are too many to be spill-over from a relative. Uneven coverage counts against both.
+        const double occ_sp = z.private_rate > c_pos
+            ? occupancy_evidence(z.private_rate, c_pos, x.m, x.d, x.n, z.effective, stick)
+            : (z.private_rate < cutoff ? occupancy_evidence(z.private_rate, cutoff, x.m, x.d, x.n, z.effective, stick) : 0.);
+        z.net = std::min(occ_sp + z.flank,
+                         leak_evidence(x.d, relative_retention * all * x.n, x.n, clumped)) - z.spatial;
+        auto net_at = [&](double c) noexcept {
+            return 0.5 * (occupancy_evidence(z.retention, c, x.m, x.d, x.n, z.effective, stick) +
+                          occupancy_evidence(conditional, c, x.m, x.d, x.n, z.effective, stick)) - z.spatial;
         };
-        auto net_at = [&](double c, bool cap_pos) noexcept {
-            const double ev_glob = occ_ev(z.retention, c, x.m, x.d, x.n, cap_pos);
-            const double ev_cond = occ_ev(conditional, c, x.m, x.d, x.n, cap_pos);
-            return 0.5 * (ev_glob + ev_cond) - z.spatial;
-        };
-        z.net = net_at(cutoff, false);
-        const double net_gen = net_at(cut_gen, true);
-        const double net_fam = net_at(cut_fam, true);
-        const bool gen_ok = (z.identity >= GENUS_ANI_CUTOFF && net_gen > 0.);
-        const bool fam_ok = (z.identity >= FAMILY_ANI_CUTOFF && net_fam > 0.);
+        const double net_gen = net_at(cut_gen);
+        const double net_fam = net_at(cut_fam);
+        const bool gen_ok = (raw_id >= GENUS_ANI_CUTOFF && net_gen > 0.);
+        const bool fam_ok = (raw_id >= FAMILY_ANI_CUTOFF && net_fam > 0.);
         z.genus_ok = gen_ok;
         z.genus_or_family_ok = (gen_ok || fam_ok);
-        z.rank_margin = gen_ok ? std::min(z.identity - GENUS_ANI_CUTOFF, net_gen)
-                               : (fam_ok ? std::min(z.identity - FAMILY_ANI_CUTOFF, net_fam) : 0.);
-        z.dose = quotient(quotient(x.m, x.n), std::min(z.private_rate, std::pow(z.identity, K_MER)));
+        z.rank_margin = gen_ok ? std::min(raw_id - GENUS_ANI_CUTOFF, net_gen)
+                               : (fam_ok ? std::min(raw_id - FAMILY_ANI_CUTOFF, net_fam) : 0.);
+        z.dose = quotient(quotient(x.m, x.n), z.kept);
     }
     const auto mark = insert_loss(inserts);
     const auto units = quotient(informative, exposure);
     std::vector<ActiveDonor> donors;
+    double tot_dn_m = 0., tot_dn_disp = 0.;
     for (uint32_t s = 0; s < species; ++s) {
-        if (sp_donor_m[s] > 0.) donors.push_back({s, sp_donor_m[s], sp_donor_n[s]});
+        if (sp_donor_m[s] > 0.) {
+            donors.push_back({s, sp_donor_m[s], sp_donor_n[s], sp_donor_disp[s]});
+            tot_dn_m += sp_donor_m[s];
+            tot_dn_disp += sp_donor_disp[s];
+        }
     }
+    // Derived zero-constant per-landmark sequencing cross-talk rate:
+    // (1 - quality) base error / (3 non-self nucleotides * footprint landmark stride).
+    // Strictly invariant to absent panel members and conspecific reference strain count.
+    (void)tot_dn_m; (void)tot_dn_disp;
+    const double rho_derived = std::pow(quality, K_MER - 1) * (1. - quality) / (3. * static_cast<double>(footprint));
     std::vector<double> combined(ng);
     for (size_t j = 0; j < ng; ++j) {
         const auto& x = ev.values[j];
@@ -322,15 +469,19 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         const uint32_t sp = sources[j].species;
         const double rate_disp = quotient(std::max(0., disputed - sp_disputed[sp]), exposure);
         double rate_xtalk = 0.;
+        // Interference is a rate per sampled landmark. One stray read hits many neighbouring dense landmarks, so a
+        // short genome is judged by its sampled equivalent, with at least the hits its distinct fragments vouch for.
+        const double sites = std::max(std::min(x.n, 1.), std::round(x.n * sources[j].unit));
+        const double hits = std::min(sites, std::ceil(x.d * sources[j].unit));
         for (const auto& dn : donors) {
             if (dn.species == sp) continue;
-            const double denom = std::max(x.n, dn.n);
+            const double denom = std::max(sites, dn.n);
             if (denom > 0.) rate_xtalk += dn.m_eff / denom;
         }
-        rate_xtalk *= RHO_XTALK;
+        rate_xtalk *= rho_derived;
         const double rate_j = std::min(rate_disp, rate_xtalk);
-        const auto a = x.n * units, b = rate_j ? a / std::expm1(rate_j) : std::numeric_limits<double>::infinity();
-        const auto logp = double(census::log_tail(uint64_t(x.n), uint64_t(x.d), a, b));
+        const auto a = sites * units, b = rate_j ? a / std::expm1(rate_j) : std::numeric_limits<double>::infinity();
+        const auto logp = double(census::log_tail(uint64_t(sites), uint64_t(hits), a, b));
         check(logp <= 0. && std::isfinite(mark[sp]), "invalid interference evidence");
         z.interference = std::exp(std::min(0., logp + mark[sp]));
         combined[j] = std::max(z.replicate, z.interference);
@@ -340,14 +491,220 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         auto& z = result.genomes[j];
         z.adjusted = adjusted[j];
         z.occurrence = std::log(alpha) - std::log(std::max(std::numeric_limits<double>::min(), z.adjusted));
-        z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
-        // Taxonomic rank ascent requires BOTH BH-FDR occurrence AND genome-wide retention above rank cutoff.
+        z.margin = std::min(z.occurrence, z.net);
+        if (!(z.margin > 0.) && !z.genus_or_family_ok) z.dose = 0.;
         const bool occ_pos = (z.occurrence > 0.);
         z.genus_ok = z.genus_ok && occ_pos;
         z.genus_or_family_ok = z.genus_or_family_ok && occ_pos;
         z.rank_margin = z.genus_or_family_ok ? std::min(z.rank_margin, z.occurrence) : 0.;
         check(std::isfinite(z.margin) && std::isfinite(z.dose) && std::isfinite(z.net) &&
               std::isfinite(z.interference) && std::isfinite(z.identity), "invalid inference");
+    }
+
+    // Species-level shared-landmark deconvolution. A species can lose its core landmarks to relatives in the
+    // panel and keep only variable ones; its calls then have to come from shared landmarks that no called
+    // species explains. O(1) RAM on active (d > 0) candidates; no work and no allocation on null samples.
+    if (!ev.shared_ecs.empty()) {
+        std::vector<uint32_t> best_g(species, UINT32_MAX);
+        for (size_t j = 0; j < ng; ++j) {
+            const uint32_t sp = sources[j].species;
+            if (ev.values[j].d <= 0.0) continue;
+            auto rank_of = [&](size_t g) {
+                const auto& x = ev.values[g];
+                const auto& z = result.genomes[g];
+                const bool same_species = z.occurrence > 0. && z.identity >= SPECIES_ANI_CUTOFF;
+                return std::tuple(z.margin > 0., same_species, z.identity, x.d, x.m);
+            };
+            if (best_g[sp] == UINT32_MAX || rank_of(j) > rank_of(best_g[sp])) best_g[sp] = static_cast<uint32_t>(j);
+        }
+        std::vector<uint32_t> cand_sps;
+        std::vector<uint8_t> sp_is_cand(species, 0U);
+        std::vector<uint8_t> sp_called(species, 0U);
+        for (uint32_t sp = 0; sp < species; ++sp) {
+            const uint32_t g = best_g[sp];
+            if (g == UINT32_MAX || !(result.genomes[g].occurrence > 0.)) continue;
+            cand_sps.push_back(sp);
+            sp_is_cand[sp] = 1U;
+            sp_called[sp] = result.genomes[g].margin > 0. ? 1U : 0U;
+        }
+        if (!cand_sps.empty()) {
+            // `screens` lists the classes a species explains without being counted in them (see bystander_flag).
+            std::vector<std::vector<size_t>> sp_ecs(species), screens(species);
+            std::vector<double> d_sh_obs(species, 0.0);
+            for (size_t ei = 0; ei < ev.shared_ecs.size(); ++ei) {
+                const auto& ec = ev.shared_ecs[ei];
+                for (const uint32_t member : ec.key.sp) {
+                    const uint32_t sp = member & ~bystander_flag;
+                    if (sp >= species || !sp_is_cand[sp]) continue;
+                    if (member & bystander_flag) { screens[sp].push_back(ei); continue; }
+                    sp_ecs[sp].push_back(ei);
+                    d_sh_obs[sp] += static_cast<double>(ec.val.loci);
+                }
+            }
+            std::vector<uint8_t> ec_explained(ev.shared_ecs.size(), 0U);
+            for (uint32_t sp : cand_sps) {
+                if (!sp_called[sp]) continue;
+                for (const auto* list : {&sp_ecs[sp], &screens[sp]}) for (size_t ei : *list) ec_explained[ei] = 1U;
+            }
+
+            struct Rescue {
+                double net = -1.0;
+                double retention = 0.0;
+            };
+            // Private loci plus the unexplained share of the shared ones, tested at the two-lineage boundary:
+            // the species kept few private landmarks, so uniform divergence is already excluded.
+            auto rescue = [&](uint32_t sp) noexcept -> Rescue {
+                const uint32_t g = best_g[sp];
+                const auto& x = ev.values[g];
+                const auto& z = result.genomes[g];
+                double d_un = 0., m_un = 0., d_exp = 0., d_k1_all = 0., d_k1_un = 0.;
+                for (size_t ei : sp_ecs[sp]) {
+                    const auto& ec = ev.shared_ecs[ei];
+                    const bool is_k1 = (ec.key.sp.size() == 1U);
+                    if (is_k1) d_k1_all += static_cast<double>(ec.val.loci);
+                    if (ec_explained[ei]) {
+                        d_exp += static_cast<double>(ec.val.loci);
+                    } else {
+                        d_un += static_cast<double>(ec.val.loci);
+                        m_un += static_cast<double>(ec.val.distinct);
+                        if (is_k1) d_k1_un += static_cast<double>(ec.val.loci);
+                    }
+                }
+                // Without unexplained shared hits there is nothing to add to the private verdict.
+                if (!(d_un > 0.)) return {z.net, z.retention};
+                const double sh_ec_tot = std::max(1., d_sh_obs[sp]);
+                const double sh_span = std::max(0., x.an - x.n);
+                const double n_un = std::max(d_un, sh_span - d_exp);
+                const double n_k1 = quotient(d_k1_un, d_un) * n_un;
+                const double n_multi = n_un - n_k1;
+                const double n_res = x.n + n_k1 + n_multi;
+                const double d_res = std::min(n_res, x.d + d_un);
+                const double m_res = std::max(d_res, x.m + m_un);
+                const double rate_res = quotient(d_res, n_res);
+                const double relative = quotient(rate_res, std::max(rate_res, quotient(x.ad, x.an)));
+                const double kept = std::min(occ_posterior_mean(m_res, d_res, n_res),
+                                             occ_posterior_mean(x.am, x.ad, x.an) * relative);
+                const double p_loc = quotient(x.eq, x.eq + x.ne);
+                const double stick = std::max(1., extent * quotient(n_res, sources[g].length) * std::pow(p_loc, K_MER));
+                const double eff_priv = std::min(z.effective, quotient(x.d * x.d, x.bin_d2, x.d));
+                const double clumped = quotient(eff_priv + d_k1_un / stick, d_res);
+                const double within = occupancy_evidence(kept, relative_retention, m_res, d_res, n_res, z.effective, stick) +
+                                      flank_evidence(x, z.identity, relative_identity, quality) / stick;
+                // Cross-species shared landmarks span the most conserved fraction s_multi of the genome; a relative
+                // conserving relative_retention overall retains min(1, relative_retention / s_multi) of them.
+                const double s_multi = quotient((1. - std::min(1., d_k1_all / sh_ec_tot)) * sh_span, x.an);
+                const double multi_retention = std::min(1., quotient(relative_retention, s_multi, 1.));
+                const double all_un = quotient(std::max(d_res + d_exp, x.ad), x.an);
+                const double exp_res = all_un * (relative_retention * (x.n + n_k1) + multi_retention * n_multi);
+                const double leak = leak_evidence(d_res, exp_res, n_res, clumped);
+                return {std::max(z.net, std::min(within, leak) - z.spatial), std::max(z.retention, kept)};
+            };
+
+            std::vector<Rescue> cur(species);
+            for (uint32_t sp : cand_sps) {
+                if (!sp_called[sp]) cur[sp] = rescue(sp);
+            }
+            for (;;) {
+                // Closest genome first: it explains the hits its relatives only borrow.
+                uint32_t pick = UINT32_MAX;
+                for (uint32_t sp : cand_sps) {
+                    if (sp_called[sp] || !(cur[sp].net > 0.)) continue;
+                    if (pick == UINT32_MAX ||
+                        std::tuple(cur[sp].retention, result.genomes[best_g[sp]].identity) >
+                        std::tuple(cur[pick].retention, result.genomes[best_g[pick]].identity)) pick = sp;
+                }
+                if (pick == UINT32_MAX) break;
+                sp_called[pick] = 1U;
+                auto& z = result.genomes[best_g[pick]];
+                z.net = cur[pick].net;
+                z.margin = std::min(z.occurrence, z.net);
+                std::vector<uint32_t> touched;
+                for (const auto* list : {&sp_ecs[pick], &screens[pick]}) for (size_t ei : *list) {
+                    if (ec_explained[ei]) continue;
+                    ec_explained[ei] = 1U;
+                    for (const uint32_t nb : ev.shared_ecs[ei].key.sp) {
+                        if (nb < species && sp_is_cand[nb] && !sp_called[nb]) touched.push_back(nb);
+                    }
+                }
+                std::sort(touched.begin(), touched.end());
+                touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+                for (uint32_t nb : touched) cur[nb] = rescue(nb);
+            }
+
+            // Self-stopping species-level shared-landmark EM for deconvolved whole-genome abundance z.dose.
+            // Includes both intra-species (k == 1) and cross-species (k >= 2) shared core landmarks.
+            std::vector<uint32_t> active_c;
+            for (uint32_t sp : cand_sps) {
+                if (sp_called[sp]) active_c.push_back(sp);
+            }
+            if (!active_c.empty()) {
+                std::vector<double> theta(species, 0.), p_match(species, 1.), n_denom(species, 1.);
+                for (uint32_t sp : active_c) {
+                    const uint32_t g = best_g[sp];
+                    const auto& x = ev.values[g];
+                    const auto& z = result.genomes[g];
+                    theta[sp] = std::max(1e-12, quotient(quotient(x.m, x.n), z.kept));
+                    const double sh_obs_all = std::max(0., x.ad - x.d);
+                    const double alpha_sh = (sh_obs_all > 0. && d_sh_obs[sp] > 0.)
+                                            ? std::min(1., d_sh_obs[sp] / sh_obs_all) : 0.;
+                    const double n_sh_cov = std::max(0., x.an - x.n) * alpha_sh;
+                    n_denom[sp] = std::max(1., x.n + n_sh_cov);
+                    // Copies per hit follow from the measured divergence. Occupancy is no guide here: a locus
+                    // left empty by thin or uneven coverage looks the same as one the strain has lost.
+                    p_match[sp] = std::max(1e-6, z.kept);
+                }
+                std::vector<size_t> active_ecs;
+                for (size_t ei = 0; ei < ev.shared_ecs.size(); ++ei) {
+                    const auto& ec = ev.shared_ecs[ei];
+                    for (const uint32_t sp : ec.key.sp) {
+                        if (sp < species && sp_called[sp]) {
+                            active_ecs.push_back(ei);
+                            break;
+                        }
+                    }
+                }
+                if (!active_ecs.empty()) {
+                    std::vector<double> m_attr(species, 0.), d_attr(species, 0.);
+                    for (int it = 0; it < 200; ++it) {
+                        for (uint32_t sp : active_c) { m_attr[sp] = 0.; d_attr[sp] = 0.; }
+                        for (size_t ei : active_ecs) {
+                            const auto& ec = ev.shared_ecs[ei];
+                            double Z = 0.;
+                            for (const uint32_t member : ec.key.sp) {
+                                const uint32_t sp = member & ~bystander_flag;
+                                if (sp < species && sp_called[sp]) Z += theta[sp] * p_match[sp];
+                            }
+                            if (!(Z > 0.)) continue;
+                            for (const uint32_t sp : ec.key.sp) {
+                                if (sp < species && sp_called[sp]) {
+                                    const double w = (theta[sp] * p_match[sp]) / Z;
+                                    m_attr[sp] += w * static_cast<double>(ec.val.distinct);
+                                    d_attr[sp] += w * static_cast<double>(ec.val.loci);
+                                }
+                            }
+                        }
+                        double max_rel = 0.;
+                        for (uint32_t sp : active_c) {
+                            const auto& x = ev.values[best_g[sp]];
+                            const double cap_sh = std::max(1., (n_denom[sp] - x.n) * p_match[sp]);
+                            const double r_sh = poisson_occupied_share(m_attr[sp], std::min(cap_sh, d_attr[sp]), cap_sh);
+                            const double m_sh_cap = std::min(m_attr[sp] * r_sh, std::max(0., x.am - x.m));
+                            const double nxt = std::max(1e-12, (x.m + m_sh_cap) / (n_denom[sp] * p_match[sp]));
+                            const double rel = std::fabs(nxt - theta[sp]) / std::max(theta[sp], 1e-12);
+                            if (rel > max_rel) max_rel = rel;
+                            theta[sp] = nxt;
+                        }
+                        if (max_rel < 1e-7) break;
+                    }
+                    for (size_t j = 0; j < ng; ++j) {
+                        const uint32_t sp = sources[j].species;
+                        if (sp_called[sp] && std::isfinite(theta[sp]) && theta[sp] > 0.) {
+                            result.genomes[j].dose = theta[sp];
+                        }
+                    }
+                }
+            }
+        }
     }
     return result;
 }

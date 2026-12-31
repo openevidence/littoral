@@ -138,8 +138,8 @@ def test_work_buffer_alignment(tmp_path: Path) -> None:
     target = tmp_path / "sanitized"
     supported = subprocess.run([*flags, "-x", "c++", "-", "-o", str(target)],
                                input=b"int main() {}", capture_output=True)
-    if supported.returncode:
-        pytest.skip("the GCC sanitizer runtime is not installed")
+    if supported.returncode or subprocess.run([str(target)], capture_output=True).returncode:
+        pytest.skip("the GCC sanitizer runtime is not installed or virtual memory is capped")
     include = Path(littoral.__file__).resolve().parent / "_native"
     prefix = Path(os.environ.get("CONDA_PREFIX", sys.prefix))
     source = Path(__file__).with_name("stream_probe.cpp")

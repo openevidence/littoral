@@ -8,13 +8,14 @@
 #include <mutex>
 #include <numeric>
 #include <span>
+#include <unordered_map>
 
-namespace litd::pdetail { inline int open_unlinked_tmp(const char*, std::string&); }
+namespace litd::pdetail { inline int open_unlinked_tmp(const char*, std::string&, const char* = nullptr); }
 namespace litd::linked {
 // Prefix pages are runtime units only. A full page goes to a temporary,
 // immediately unlinked file; all records of a prefix visit exactly one worker.
 constexpr uint32_t page_buckets = 256;
-constexpr uint32_t n_pages = (buckets + page_buckets - 1) / page_buckets;
+constexpr uint32_t n_pages = (max_buckets + page_buckets - 1) / page_buckets;
 // A 50-bit center and a 14-bit fragment tag fit in one word. Equal
 // fragment tags at the same center count once for replicate information.
 constexpr uint32_t color_bits = 14;
@@ -167,11 +168,18 @@ struct Pages : PartitionedRuns<Word> {
     void push_back(Word x) { push(prefix(x) / page_buckets, x); }
 };
 
-// Reference-blind, order-, mate- and orientation-invariant fragment tag.
+// Reference-blind, order-, mate-, RC- and verbatim-PCR-invariant boundary-syncmer fragment tag.
+// Hashing only the canonical terminal syncmers of each mate avoids both O(log W) sliding-window
+// saturation at high depth and interior-base error sensitivity on PCR/ZMW duplicates.
 inline uint32_t fragment_tag(const std::vector<Syncmer>& a, const std::vector<Syncmer>& b) noexcept {
-    uint64_t x = 0;
-    for (const auto& s : a) x += s.hash;
-    for (const auto& s : b) x += s.hash;
+    auto mate_key = [](const std::vector<Syncmer>& v) noexcept -> uint64_t {
+        if (v.empty()) return 0ULL;
+        const uint64_t lo = std::min(v.front().hash, v.back().hash);
+        const uint64_t hi = std::max(v.front().hash, v.back().hash);
+        return lit::splitmix64(lo) ^ (lit::splitmix64(hi) * 0x9e3779b97f4a7c15ULL);
+    };
+    const uint64_t ka = mate_key(a), kb = mate_key(b);
+    const uint64_t x = (ka + kb) ^ (std::min(ka, kb) * 0xbf58476d1ce4e5b9ULL);
     return static_cast<uint32_t>(lit::splitmix64(x) & (colors - 1U));
 }
 
@@ -179,13 +187,11 @@ inline uint32_t fragment_tag(const std::vector<Syncmer>& a, const std::vector<Sy
 // hitting resist.hpp AMR genes, preserving live host-species attribution in amr.tsv!).
 struct AmrHostProbe {
     uint64_t center = 0ULL;
-    uint32_t amr_frag_id = 0U; // high bit 31 == 1 marks PE chimera sample probe (bit 30 = mate 0/1)
+    uint32_t amr_frag_id = 0U;
     bool operator<(const AmrHostProbe& o) const noexcept {
         return (center != o.center) ? (center < o.center) : (amr_frag_id < o.amr_frag_id);
     }
 };
-static constexpr uint32_t CHIM_PROBE_BIT  = 1U << 31;
-static constexpr uint32_t CHIM_MATE1_BIT  = 1U << 30;
 struct AmrHostHit {
     uint32_t amr_frag_id = 0U;
     uint32_t sp = 0U;
@@ -226,14 +232,22 @@ struct alignas(64) Queries {
     Insert insert;
     Pages words;
     std::vector<AmrHostProbe> amr_probes;
-    void add(const std::vector<Syncmer>& v, const std::vector<uint8_t>& mask,
+    Sampler sampler;
+    uint64_t dense_words = 0;
+    std::pair<uint64_t, uint64_t> add(const std::vector<Syncmer>& v, const std::vector<uint8_t>& mask,
              std::string_view seq, uint32_t tag, bool shared,
              uint32_t amr_frag_id = UINT32_MAX,
              uint32_t amr_q_lo = UINT32_MAX, uint32_t amr_q_hi = 0U) {
+        uint64_t lo_k = UINT64_MAX, hi_k = 0ULL;
+        for (const auto& c : v) sampler.dense.prefetch(c.hash);
         for (size_t j = 0; j < v.size(); ++j) {
             const auto& c = v[j];
-            const uint64_t k = c.hash >> KEY54_SHIFT;
-            if (!selected(c.hash) || (!mask.empty() && mask[j])) continue;
+            if (!mask.empty() && mask[j]) continue;
+            const uint64_t k = sampler.key(c.hash);
+            if (k == no_key) continue;
+            if (k < lo_k) lo_k = k;
+            if (k > hi_k) hi_k = k;
+            dense_words += k >= limit;
             auto wing = context(seq, c.pos, c.is_rev);
             if (shared) wing.left |= flag;
             words.push_back({(k << color_bits) | tag, wing});
@@ -244,6 +258,7 @@ struct alignas(64) Queries {
                 if (!in_amr) amr_probes.push_back({k, amr_frag_id});
             }
         }
+        return {lo_k, hi_k};
     }
 };
 
@@ -280,7 +295,7 @@ struct Tally {
     uint64_t distinct = 0, one_color = 0, two_color = 0, color_pairs = 0;
     uint64_t tested = 0, matches = 0, stops = 0, full = 0, test_loci = 0;
     uint64_t other_tests = 0, other_matches = 0, other_stops = 0, other_full = 0;
-    uint64_t site_matches = 0, site_stops = 0;
+    uint64_t site_matches = 0, site_stops = 0, pair_tests = 0, pair_stops = 0, pair_both = 0;
     void merge(const Tally& x) noexcept {
         possible += x.possible; observed += x.observed; total += x.total;
         one += x.one; two += x.two; three += x.three; pairs += x.pairs;
@@ -290,6 +305,7 @@ struct Tally {
         other_tests += x.other_tests; other_matches += x.other_matches;
         other_stops += x.other_stops; other_full += x.other_full;
         site_matches += x.site_matches; site_stops += x.site_stops;
+        pair_tests += x.pair_tests; pair_stops += x.pair_stops; pair_both += x.pair_both;
     }
 };
 
@@ -304,7 +320,7 @@ inline void add_words(T* total, const T* delta, size_t words) noexcept {
     }
 }
 
-constexpr uint32_t groups = 1024;
+constexpr uint32_t groups = full_set;
 struct Coverage {
     uint64_t possible = 0, observed = 0, distinct = 0, color_pairs = 0;
     void merge(const auto& x) noexcept {
@@ -346,6 +362,8 @@ struct Observation {
     double loc = 0, loc_eq = 0, loc_ne = 0, peer_eq = 0, peer_ne = 0;
     double an = 0, ad = 0, am = 0, apairs = 0, negn = 0, negd = 0, neg = 0, div = 0;
     double bins = 0, bin_d2 = 0, gap = 0, kuipd = 0, kuipv = 0;
+    double pair_tests = 0, pair_stops = 0, pair_both = 0;
+    double bin_m2 = 0;           // sum over windows of squared molecule counts
 };
 
 struct Composition {
@@ -364,12 +382,40 @@ struct Composition {
     }
 };
 
+// Marks a species in a SharedEc that carries the landmarks but is not indexed at their density: it can explain
+// their hits, but they are not counted among its own.
+constexpr uint32_t bystander_flag = 1U << 31;
+struct SharedEc {
+    std::vector<uint32_t> sp;
+    bool operator==(const SharedEc& o) const noexcept { return sp == o.sp; }
+    bool operator<(const SharedEc& o) const noexcept { return sp < o.sp; }
+};
+struct SharedEcHash {
+    size_t operator()(const SharedEc& e) const noexcept {
+        uint64_t h = lit::splitmix64(e.sp.size());
+        for (size_t i = 0; i < e.sp.size(); ++i) {
+            h ^= lit::splitmix64(uint64_t(e.sp[i]) + 0x9e3779b97f4a7c15ULL * (i + 1ULL));
+        }
+        return static_cast<size_t>(h);
+    }
+};
+struct SharedEcVal {
+    uint64_t loci = 0;
+    uint64_t distinct = 0;
+    uint64_t color_pairs = 0;
+};
+struct SharedEcEntry {
+    SharedEc key;
+    SharedEcVal val;
+};
+
 struct Evidence {
     std::vector<uint64_t> overlap;
     std::vector<Composition> reference;
     uint64_t query_centers = 0, matching = 0, window_spill_bytes = 0;
     std::vector<Observation> values;
     std::vector<AmrHostHit> amr_host_hits;
+    std::vector<SharedEcEntry> shared_ecs;
 };
 
 // A matched private center contributes one occupied position plus its
@@ -385,15 +431,14 @@ struct WindowLog : PartitionedRuns<WindowHit> {
         const size_t count = (genomes + band_size - 1) / band_size;
         init_blocks(count, frame_bytes(count));
     }
-    void observe(const Landmark& r, bool local, uint64_t distinct) {
+    void observe(const Landmark& r, uint32_t genome, bool local, uint64_t distinct) {
         check(!local || (distinct > 0 && distinct <= colors), "invalid position count");
-        push(r.genome() / band_size, {r.locus, local ? static_cast<uint32_t>(distinct) : 0U});
+        push(genome / band_size, {r.locus, local ? static_cast<uint32_t>(distinct) : 0U});
     }
 };
 
 inline std::vector<size_t> window_offsets(const MappedIndex& idx) {
     std::vector<size_t> offset(idx.hdr.n_genomes + 1);
-    check(idx.hdr.n_genomes <= id_mask + 1, "panel exceeds locus identifier width");
     for (uint32_t g = 0; g < idx.hdr.n_genomes; ++g) {
         const auto count = idx.genomes[g].n_bins_total;
         check(count > 0 && count <= MAX_GENOME_BINS, "bad window count");
@@ -419,9 +464,9 @@ struct Windows {
         hash.append(reinterpret_cast<const uint8_t*>(possible.data()), possible.size() * sizeof(uint32_t));
     }
     void clear() { bins.assign(possible.size(), Bin{}); }
-    void add(WindowHit hit) {
-        const uint32_t g = hit.locus & id_mask;
-        const size_t k = offset[g] + (hit.locus >> 20) - base;
+    void add(WindowHit hit, Locus at) {
+        const uint32_t g = at.genome(hit.locus);
+        const size_t k = offset[g] + at.bin(hit.locus) - base;
         check(k < bins.size(), "invalid position band");
         auto& x = bins[k];
         check(x.all < UINT32_MAX, "too many markers in one window");
@@ -436,6 +481,7 @@ struct Windows {
         x.n = p.possible; x.d = p.observed; x.m = p.distinct; x.M = p.total; x.one = p.one_color;
         x.pairs = p.color_pairs; x.eq = p.matches; x.ne = p.stops; x.loc = p.test_loci;
         x.loc_eq = p.site_matches / unit; x.loc_ne = p.site_stops / unit;
+        x.pair_tests = p.pair_tests; x.pair_stops = p.pair_stops; x.pair_both = p.pair_both;
         x.peer_eq = p.other_matches; x.peer_ne = p.other_stops;
         x.an = a.possible; x.ad = a.observed; x.am = a.distinct; x.apairs = a.color_pairs;
         x.negn = controls; x.negd = r.control_seen; x.neg = r.control_total;
@@ -454,6 +500,7 @@ struct Windows {
                 else first = lo;
                 x.bins += 1;
                 x.bin_d2 += double(b.seen) * b.seen;
+                x.bin_m2 += double(b.dose) * double(b.dose);
                 dn = std::min(dn, d / x.d - lo / x.n);
                 mn = std::min(mn, m / x.m - lo / x.n);
                 d += b.seen; m += b.dose;
@@ -471,15 +518,25 @@ struct Windows {
 };
 
 struct Extension {
-    uint64_t tests = 0, matches = 0, stops = 0;
-    void compare(uint32_t a, uint32_t b) noexcept {
-        if (!(a & b & valid)) return;
+    uint64_t tests = 0, matches = 0, stops = 0, pair_tests = 0, pair_stops = 0, pair_both = 0;
+    uint64_t compare(uint32_t a, uint32_t b) noexcept {
+        if (!(a & b & valid)) return 2ULL;
         const auto diff = (a ^ b) & bases;
         ++tests;
         matches += static_cast<uint64_t>(std::countr_zero(diff | flag) / 2);
-        stops += (diff != 0U) ? 1ULL : 0ULL;
+        const uint64_t st = (diff != 0U) ? 1ULL : 0ULL;
+        stops += st;
+        return st;
     }
-    void pair(Context a, Context b) noexcept { compare(a.left, b.left); compare(a.right, b.right); }
+    void pair(Context a, Context b) noexcept {
+        const uint64_t sl = compare(a.left, b.left);
+        const uint64_t sr = compare(a.right, b.right);
+        if (sl <= 1ULL && sr <= 1ULL) {
+            ++pair_tests;
+            pair_stops += sl + sr;
+            pair_both += (sl & sr);
+        }
+    }
 };
 
 inline Tally witness(const Landmark& r, const Word* q, const Word* last, Row* recipient) noexcept {
@@ -510,6 +567,7 @@ inline Tally witness(const Landmark& r, const Word* q, const Word* last, Row* re
     t.one_color = (t.distinct == 1); t.two_color = (t.distinct == 2);
     t.color_pairs = t.distinct * (t.distinct - 1);
     t.tested = ordered.tests; t.matches = ordered.matches; t.stops = ordered.stops;
+    t.pair_tests = ordered.pair_tests; t.pair_stops = ordered.pair_stops; t.pair_both = ordered.pair_both;
     t.full = ordered.tests - ordered.stops; t.test_loci = ordered.tests > 0;
     t.other_tests = between.tests; t.other_matches = between.matches;
     t.other_stops = between.stops; t.other_full = between.tests - between.stops;
@@ -545,7 +603,7 @@ struct ReferenceTable {
     // The mapped payload from the given word on, or null when streaming.
     const uint64_t* at(uint64_t word) const noexcept {
         if (mapping == MAP_FAILED) return nullptr;
-        return reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(mapping) + delta + data_offset) + word;
+        return reinterpret_cast<const uint64_t*>(static_cast<const uint8_t*>(mapping) + delta + data_offset(refs.dir.size())) + word;
     }
 
     struct Cursor {
@@ -567,7 +625,7 @@ struct ReferenceTable {
                     n += r.dir[end++].words();
                 }
                 chunk.resize(std::max<uint64_t>(1, n));
-                r.read_rel(data_offset + first * sizeof(uint64_t), chunk.data(), n * sizeof(uint64_t));
+                r.read_rel(data_offset(r.dir.size()) + first * sizeof(uint64_t), chunk.data(), n * sizeof(uint64_t));
             }
             return chunk.data() + (k - first);
         }
@@ -649,7 +707,73 @@ struct alignas(64) Partial {
     WindowLog windows;
     ReductionTile<Row> sums;
     ReductionTile<Composition> reference;
+    struct ArenaEc {
+        uint64_t hash = 0;
+        uint32_t off = 0;
+        uint32_t len = 0;
+        SharedEcVal val{};
+        uint32_t next = UINT32_MAX;
+    };
+    struct FlatEcTable {
+        std::vector<SharedEcVal> k1;
+        std::vector<uint32_t> pool;
+        std::vector<ArenaEc> entries;
+        std::vector<uint32_t> head;
+
+        void add_k1(uint32_t sp, size_t n_species, uint64_t m) {
+            if (k1.empty()) k1.assign(n_species, SharedEcVal{});
+            if (sp < k1.size()) {
+                auto& v = k1[sp];
+                ++v.loci; v.distinct += m; v.color_pairs += m * (m - 1ULL);
+            }
+        }
+        void rehash(size_t new_cap) {
+            head.assign(new_cap, UINT32_MAX);
+            const size_t mask = new_cap - 1U;
+            for (uint32_t i = 0; i < entries.size(); ++i) {
+                const size_t b = static_cast<size_t>(entries[i].hash) & mask;
+                entries[i].next = head[b];
+                head[b] = i;
+            }
+        }
+        void add_multi(const uint32_t* sps, uint32_t k, uint64_t m) {
+            uint64_t h = lit::splitmix64(k);
+            for (uint32_t i = 0; i < k; ++i) {
+                h ^= lit::splitmix64(uint64_t(sps[i]) + 0x9e3779b97f4a7c15ULL * (i + 1ULL));
+            }
+            if (head.empty()) {
+                pool.reserve(4096);
+                entries.reserve(1024);
+                head.assign(2048, UINT32_MAX);
+            }
+            const size_t mask = head.size() - 1U;
+            for (uint32_t idx = head[static_cast<size_t>(h) & mask]; idx != UINT32_MAX; idx = entries[idx].next) {
+                auto& e = entries[idx];
+                if (e.hash == h && e.len == k &&
+                    std::memcmp(pool.data() + e.off, sps, k * sizeof(uint32_t)) == 0) {
+                    ++e.val.loci;
+                    e.val.distinct += m;
+                    e.val.color_pairs += m * (m - 1ULL);
+                    return;
+                }
+            }
+            if (entries.size() * 2U >= head.size()) rehash(head.size() * 2U);
+            const uint32_t off = static_cast<uint32_t>(pool.size());
+            pool.insert(pool.end(), sps, sps + k);
+            const uint32_t idx = static_cast<uint32_t>(entries.size());
+            const size_t b = static_cast<size_t>(h) & (head.size() - 1U);
+            entries.push_back({h, off, k, {1ULL, m, m * (m - 1ULL)}, head[b]});
+            head[b] = idx;
+        }
+        void clear() {
+            std::vector<SharedEcVal>().swap(k1);
+            std::vector<uint32_t>().swap(pool);
+            std::vector<ArenaEc>().swap(entries);
+            std::vector<uint32_t>().swap(head);
+        }
+    };
     std::vector<AmrHostHit> amr_hits;
+    FlatEcTable shared_ecs;
     uint64_t matching = 0, loaded = 0;
 };
 
@@ -657,27 +781,33 @@ struct alignas(64) Partial {
 struct alignas(64) PageBuffers {
     Sorted block;
     std::vector<uint8_t> matched;
+    std::vector<uint32_t> ec_scratch;
 };
 
-inline void intersect(const MappedIndex& front, const uint64_t* data, const Directory& d,
+inline void intersect(const MappedIndex& front, Locus at, uint32_t bucket, std::span<const uint32_t> g2sp,
+                      const uint64_t* data, const Directory& d,
                       Word* first, Word* last,
                       const AmrHostProbe* ap_first, const AmrHostProbe* ap_last,
-                      Partial& out, std::vector<uint8_t>& matched) {
+                      Partial& out, PageBuffers& buf) {
     for (uint32_t i = 0; i < d.detail; ++i) {
         Landmark position;
         std::memcpy(&position, data + 2 * i, sizeof(position));
-        check(position.genome() < front.hdr.n_genomes, "invalid reference composition owner");
-        auto& comp = out.reference[position.genome()];
+        const uint32_t g = at.genome(position.locus);
+        check(g < front.hdr.n_genomes, "invalid reference composition owner");
+        auto& comp = out.reference[g];
         comp.add(position.left);
         comp.add(position.right);
     }
     const uint64_t* const data_base = data;
     if (first != last) {
         std::sort(first, last);
+        auto& matched = buf.matched;
         matched.assign(static_cast<size_t>(last - first), 0);
         const auto check_location = [&](const Landmark& r) {
-            check(r.genome() < front.hdr.n_genomes && r.bin() < front.genomes[r.genome()].n_bins_total,
+            const uint32_t g = at.genome(r.locus);
+            check(g < front.hdr.n_genomes && at.bin(r.locus) < front.genomes[g].n_bins_total,
                   "invalid marker position");
+            return g;
         };
         const auto sweep = [&]<class Item>(uint64_t n, auto visit) {
             constexpr auto stride = sizeof(Item) / sizeof(uint64_t);
@@ -695,7 +825,7 @@ inline void intersect(const MappedIndex& front, const uint64_t* data, const Dire
                 auto* stop = q + 1;
                 while (stop != last && stop->suffix() == target) ++stop;
                 if (!matched[static_cast<size_t>(q - first)]) {
-                    out.matching += static_cast<uint64_t>(stop - q);
+                    if (bucket < buckets) out.matching += static_cast<uint64_t>(stop - q);
                     matched[static_cast<size_t>(q - first)] = 1;
                 }
                 do {
@@ -709,24 +839,77 @@ inline void intersect(const MappedIndex& front, const uint64_t* data, const Dire
             data = end;
         };
         sweep.template operator()<Landmark>(d.detail, [&](const Landmark& r, Word* q, Word* end) {
-            check_location(r);
+            const uint32_t g = check_location(r);
             check(!r.decoy() && r.singleton(), "unexpected private marker flags");
-            auto& row = out.sums[r.genome()];
+            auto& row = out.sums[g];
             const auto t = witness(r, q, end, &row);
             row.exclusive.merge(t);
             row.all.merge(t);
-            out.windows.observe(r, true, t.distinct);
+            out.windows.observe(r, g, true, t.distinct);
         });
+        const size_t n_species = front.hdr.n_species;
         const auto owners = [&](uint64_t n, bool single) {
+            auto& cur_sp = buf.ec_scratch;
+            cur_sp.clear();
+            uint32_t cur_suf = 0;
+            uint64_t cur_m = 0;
+            bool cur_active = false;
+            auto flush_ec = [&]() {
+                if (!cur_active || cur_sp.empty()) return;
+                if (cur_sp.size() == 1U) {
+                    if (!(cur_sp[0] & bystander_flag)) out.shared_ecs.add_k1(cur_sp[0], n_species, cur_m);
+                    return;
+                }
+                if (cur_sp.size() == 2U && ((cur_sp[0] | cur_sp[1]) & bystander_flag) == 0U) {
+                    if (cur_sp[0] > cur_sp[1]) std::swap(cur_sp[0], cur_sp[1]);
+                    if (cur_sp[0] != cur_sp[1]) {
+                        out.shared_ecs.add_multi(cur_sp.data(), 2U, cur_m);
+                        return;
+                    }
+                    cur_sp.pop_back();
+                } else {
+                    std::sort(cur_sp.begin(), cur_sp.end());
+                    cur_sp.erase(std::unique(cur_sp.begin(), cur_sp.end()), cur_sp.end());
+                }
+                const auto own_end = std::lower_bound(cur_sp.begin(), cur_sp.end(), bystander_flag);
+                const size_t n_own = static_cast<size_t>(own_end - cur_sp.begin());
+                if (!n_own) return;
+                cur_sp.erase(std::remove_if(own_end, cur_sp.end(), [&](uint32_t s) {
+                    return std::binary_search(cur_sp.begin(), cur_sp.begin() + static_cast<ptrdiff_t>(n_own), s & ~bystander_flag);
+                }), cur_sp.end());
+                if (cur_sp.size() == 1U) {
+                    out.shared_ecs.add_k1(cur_sp[0], n_species, cur_m);
+                } else {
+                    out.shared_ecs.add_multi(cur_sp.data(), static_cast<uint32_t>(cur_sp.size()), cur_m);
+                }
+            };
             sweep.template operator()<Short>(n, [&](const Short& a, Word* q, Word* end) {
                 const Landmark r{a.suffix, a.locus, 0, 0};
-                check_location(r);
-                auto& t = out.sums[r.genome()].all;
+                const uint32_t g = check_location(r);
                 uint64_t m = 1;
                 for (auto* p = q + 1; p != end; ++p) m += (p->color() != (p - 1)->color()) ? 1ULL : 0ULL;
-                ++t.observed; t.distinct += m; t.color_pairs += m * (m - 1);
-                if (single) out.windows.observe(r, false, m);
+                const bool counted = !bystander(bucket, a.suffix, front.genomes[g]);
+                if (counted) {
+                    auto& t = out.sums[g].all;
+                    ++t.observed; t.distinct += m; t.color_pairs += m * (m - 1);
+                }
+                if (single) {
+                    if (counted) out.windows.observe(r, g, false, m);
+                    if (cur_active && a.suffix != cur_suf) {
+                        flush_ec();
+                        cur_active = false;
+                    }
+                    if (!cur_active) {
+                        cur_active = true;
+                        cur_suf = a.suffix;
+                        cur_m = m;
+                        cur_sp.clear();
+                    }
+                    const uint32_t sp_i = g2sp[g] | (counted ? 0U : bystander_flag);
+                    if (cur_sp.empty() || cur_sp.back() != sp_i) cur_sp.push_back(sp_i);
+                }
             });
+            if (single) flush_ec();
         };
         owners(d.shared, true);
         owners(d.repeat, false);
@@ -762,7 +945,7 @@ inline void intersect(const MappedIndex& front, const uint64_t* data, const Dire
                 do {
                     Item r;
                     std::memcpy(&r, sec, sizeof(r));
-                    const uint32_t g = r.locus & id_mask;
+                    const uint32_t g = at.genome(r.locus);
                     if (g < front.hdr.n_genomes) {
                         const uint32_t sp = front.genomes[g].species_idx;
                         for (const AmrHostProbe* p = ap; p != ap_stop; ++p) {
@@ -815,18 +998,20 @@ class SharedPages {
     std::mutex mutex_;
     std::condition_variable changed_;
 
-    static uint64_t words(const LinkedIndex& r, uint32_t page) noexcept {
-        const uint32_t b = page * page_buckets, stop = std::min(buckets, b + page_buckets);
-        return (stop == buckets ? r.head.words : r.dir[stop].first) - r.dir[b].first;
+    const uint32_t nb_;
+    static uint64_t words(const LinkedIndex& r, uint32_t nb, uint32_t page) noexcept {
+        const uint32_t b = page * page_buckets, stop = std::min(nb, b + page_buckets);
+        const uint64_t end = (stop == static_cast<uint32_t>(r.dir.size())) ? r.head.words : r.dir[stop].first;
+        return end - r.dir[b].first;
     }
     const uint64_t* load(uint32_t page, std::vector<uint64_t>& data) const {
         const auto& r = table_.refs;
-        const uint32_t b = page * page_buckets, stop = std::min(buckets, b + page_buckets);
+        const uint32_t b = page * page_buckets, stop = std::min(nb_, b + page_buckets);
         const uint64_t* base = table_.at(r.dir[b].first);
         if (!base) {
-            const auto n = words(r, page);
+            const auto n = words(r, nb_, page);
             data.resize(std::max<uint64_t>(1, n));
-            r.read_rel(data_offset + r.dir[b].first * sizeof(uint64_t), data.data(), n * sizeof(uint64_t));
+            r.read_rel(data_offset(r.dir.size()) + r.dir[b].first * sizeof(uint64_t), data.data(), n * sizeof(uint64_t));
             base = data.data();
         }
         for (uint32_t i = b; verify_ && i < stop; ++i) {
@@ -839,14 +1024,17 @@ public:
     // `users` is the number of times each page will be requested. A
     // streamed page stays resident until its last user releases it, so the
     // byte budget bounds how many pages can be live together.
-    SharedPages(const ReferenceTable& table, size_t users, uint64_t budget, bool verify)
-        : table_(table), verify_(verify), pages_(n_pages), limit_(n_pages) {
+    SharedPages(const ReferenceTable& table, uint32_t nb, size_t users, uint64_t budget, bool verify)
+        : table_(table), verify_(verify), nb_(nb) {
+        const uint32_t np = (nb + page_buckets - 1) / page_buckets;
+        pages_.resize(np);
+        limit_ = np;
         uint64_t largest = 1;
-        for (uint32_t p = 0; p < n_pages; ++p) {
+        for (uint32_t p = 0; p < np; ++p) {
             pages_[p].users = users;
-            largest = std::max(largest, words(table.refs, p) * sizeof(uint64_t));
+            largest = std::max(largest, words(table.refs, nb, p) * sizeof(uint64_t));
         }
-        if (!table.at(0)) limit_ = static_cast<size_t>(std::clamp<uint64_t>(budget / largest, 1, n_pages));
+        if (!table.at(0)) limit_ = static_cast<size_t>(std::clamp<uint64_t>(budget / largest, 1, std::max<uint32_t>(1, np)));
     }
     // Requests arrive in page order, so whoever holds a live page can always
     // finish with it, and a waiting page is admitted in the end.
@@ -891,12 +1079,16 @@ public:
 // index is read once however many samples there are. A lone sample reads it
 // tile by tile; several share whole pages.
 template<class Fn>
-inline void sweep(const ReferenceTable& table, size_t samples, int threads, int workers, uint64_t budget, bool verify, Fn fn) {
+inline void sweep(const ReferenceTable& table, size_t samples, int threads, int workers, uint64_t budget, bool verify, Fn fn,
+                  uint32_t limit_buckets = 0) {
     if (!samples) return;
     const auto& refs = table.refs;
+    const uint32_t nb = limit_buckets ? std::min<uint32_t>(limit_buckets, static_cast<uint32_t>(refs.dir.size()))
+                                      : static_cast<uint32_t>(refs.dir.size());
+    const uint32_t np = (nb + page_buckets - 1) / page_buckets;
     std::unique_ptr<SharedPages> shared;
-    if (samples > 1) shared = std::make_unique<SharedPages>(table, samples, budget, verify);
-    const size_t tasks = size_t(n_pages) * samples;
+    if (samples > 1) shared = std::make_unique<SharedPages>(table, nb, samples, budget, verify);
+    const size_t tasks = size_t(np) * samples;
     std::atomic<size_t> next{0};
     std::atomic<bool> failed{false};
     std::exception_ptr error;
@@ -918,7 +1110,7 @@ inline void sweep(const ReferenceTable& table, size_t samples, int threads, int 
                     fn(b, sample, tid, [&](uint32_t i) { return base + (refs.dir[i].first - refs.dir[b].first); });
                     shared->release(page);
                 } else {
-                    ReferenceTable::Cursor cursor{table, chunk, std::min<uint32_t>(buckets, b + page_buckets)};
+                    ReferenceTable::Cursor cursor{table, chunk, std::min<uint32_t>(nb, b + page_buckets)};
                     fn(b, sample, tid, [&](uint32_t i) {
                         const auto* p = cursor(i);
                         const auto& d = refs.dir[i];
@@ -991,21 +1183,29 @@ inline std::vector<Evidence> collect(const MappedIndex& front, const LinkedIndex
         std::vector<Row> sums;
         std::vector<Partial> parts;
         std::unique_ptr<PartialPool> pool;
+        uint64_t total_words = 0;
         uint64_t expected_hits = 0;
         std::atomic<uint64_t> seen_hits{0};
     };
     std::vector<Run> runs(n);
+    std::vector<uint32_t> g2sp(ng);
+    for (uint32_t g = 0; g < ng; ++g) g2sp[g] = front.genomes[g].species_idx;
+    const auto nb = static_cast<uint32_t>(refs.dir.size());
     // Enough accumulators that threads rarely wait for one another.
     const size_t each = (static_cast<size_t>(std::max(1, joiners)) + n - 1) / std::max<size_t>(1, n);
     for (size_t s = 0; s < n; ++s) {
         auto& out = result[s];
         auto& run = runs[s];
+        uint64_t dense_words = 0;
         for (auto& q : *samples[s].input) {
             if (!q.words.error.empty()) throw std::runtime_error(q.words.error);
-            out.query_centers += q.words.length;
+            run.total_words += q.words.length;
+            dense_words += q.dense_words;
             run.probes.insert(run.probes.end(), q.amr_probes.begin(), q.amr_probes.end());
             std::vector<AmrHostProbe>().swap(q.amr_probes);
         }
+        // Read-level rates are per sampled syncmer, whatever the short genomes add.
+        out.query_centers = run.total_words - dense_words;
         std::sort(run.probes.begin(), run.probes.end());
         out.values.resize(ng);
         out.reference.resize(ng);
@@ -1032,7 +1232,7 @@ inline std::vector<Evidence> collect(const MappedIndex& front, const LinkedIndex
             const auto lease = run.pool->take();
             auto& part = lease.part;
             part.loaded += query.keys.size();
-            const uint32_t stop = std::min<uint32_t>(buckets, b + page_buckets);
+            const uint32_t stop = std::min<uint32_t>(nb, b + page_buckets);
             for (uint32_t i = b; i < stop; ++i) {
                 const auto& d = refs.dir[i];
                 const auto* a = bucket(i);
@@ -1050,8 +1250,8 @@ inline std::vector<Evidence> collect(const MappedIndex& front, const LinkedIndex
                         ap_hi = ap_lo + (it_hi - it_lo);
                     }
                 }
-                intersect(front, a, d, q + query.bounds[i - b], q + query.bounds[i - b + 1],
-                          ap_lo, ap_hi, part, mine.matched);
+                intersect(front, refs.at, i, g2sp, a, d, q + query.bounds[i - b], q + query.bounds[i - b + 1],
+                          ap_lo, ap_hi, part, mine);
             }
         });
     }
@@ -1070,10 +1270,48 @@ inline std::vector<Evidence> collect(const MappedIndex& front, const LinkedIndex
             run.expected_hits += part.windows.length;
             if (part.windows.spill) out.window_spill_bytes += part.windows.spill->off;
         }
-        check(out.query_centers == loaded, "incomplete query pages");
+        check(run.total_words == loaded, "incomplete query pages");
         if (!samples[s].keep_pages) samples[s].input->clear();
         std::sort(out.amr_host_hits.begin(), out.amr_host_hits.end());
         out.amr_host_hits.erase(std::unique(out.amr_host_hits.begin(), out.amr_host_hits.end()), out.amr_host_hits.end());
+        {
+            const size_t n_sp = front.hdr.n_species;
+            std::vector<SharedEcVal> merged_k1;
+            std::unordered_map<SharedEc, SharedEcVal, SharedEcHash> merged_multi;
+            for (auto& part : run.parts) {
+                if (!part.shared_ecs.k1.empty()) {
+                    if (merged_k1.empty()) merged_k1.resize(n_sp);
+                    for (size_t sp = 0; sp < std::min(n_sp, part.shared_ecs.k1.size()); ++sp) {
+                        const auto& v = part.shared_ecs.k1[sp];
+                        if (v.loci) {
+                            merged_k1[sp].loci += v.loci;
+                            merged_k1[sp].distinct += v.distinct;
+                            merged_k1[sp].color_pairs += v.color_pairs;
+                        }
+                    }
+                }
+                for (const auto& e : part.shared_ecs.entries) {
+                    SharedEc key;
+                    key.sp.assign(part.shared_ecs.pool.data() + e.off, part.shared_ecs.pool.data() + e.off + e.len);
+                    auto& dst = merged_multi[std::move(key)];
+                    dst.loci += e.val.loci;
+                    dst.distinct += e.val.distinct;
+                    dst.color_pairs += e.val.color_pairs;
+                }
+                part.shared_ecs.clear();
+            }
+            for (uint32_t sp = 0; sp < static_cast<uint32_t>(merged_k1.size()); ++sp) {
+                if (merged_k1[sp].loci) {
+                    SharedEc key; key.sp.push_back(sp);
+                    out.shared_ecs.push_back({std::move(key), merged_k1[sp]});
+                }
+            }
+            for (auto& [ek, ev_v] : merged_multi) out.shared_ecs.push_back({ek, ev_v});
+            if (!out.shared_ecs.empty()) {
+                std::sort(out.shared_ecs.begin(), out.shared_ecs.end(),
+                          [](const SharedEcEntry& a, const SharedEcEntry& b) noexcept { return a.key < b.key; });
+            }
+        }
     }
 
     // Replay every position event exactly once. Unobserved intervals still
@@ -1115,7 +1353,7 @@ inline std::vector<Evidence> collect(const MappedIndex& front, const LinkedIndex
                     windows.clear();
                     for (auto& part : run.parts) {
                         part.windows.consume_commutative(band, scratch, [&](WindowHit hit) {
-                            windows.add(hit);
+                            windows.add(hit, refs.at);
                             ++seen;
                         });
                     }
@@ -1162,6 +1400,7 @@ struct StrainRequest {
     const std::vector<uint8_t>* species = nullptr;     // species wanted in this pass
     const std::vector<uint32_t>* candidates = nullptr; // candidate genomes per species
     const std::vector<uint8_t>* genomes = nullptr;     // candidate genomes
+    std::vector<uint32_t>* private_n = nullptr;        // out: private sampled landmarks of each candidate
     bool consume_pages = false;
     std::vector<MultiStrainPage> pages;
 };
@@ -1183,7 +1422,8 @@ inline void collect_multistrain(
         std::vector<std::pair<uint32_t, uint32_t>> wing_scratch;
     };
     std::vector<MsWorker> workers(static_cast<size_t>(std::max(1, threads)));
-    for (auto& r : requests) r.pages.resize(n_pages);
+    constexpr uint32_t sampled_pages = (buckets + page_buckets - 1) / page_buckets;
+    for (auto& r : requests) r.pages.resize(sampled_pages);
     ReferenceTable table(refs, streaming);
     sweep(table, requests.size(), threads, threads, budget, false, [&](uint32_t b, size_t s, int tid, auto bucket) {
             auto& request = requests[s];
@@ -1208,19 +1448,27 @@ inline void collect_multistrain(
                 for (uint32_t idx_l = 0; idx_l < d.detail;) {
                     Landmark pos0;
                     std::memcpy(&pos0, a + 2U * idx_l, sizeof(pos0));
-                    const uint32_t sp0 = front.genomes[pos0.genome()].species_idx;
+                    const uint32_t g0 = refs.at.genome(pos0.locus);
+                    const uint32_t sp0 = front.genomes[g0].species_idx;
                     const bool want_sp = (sp0 < sp_batch_mask.size() && sp_batch_mask[sp0] != 0U);
                     uint32_t idx_r = idx_l + 1U;
                     w.cand_ow.clear();
-                    if (want_sp && g_is_cand[pos0.genome()] != 0U) {
+                    if (want_sp && g_is_cand[g0] != 0U) {
                         w.cand_ow.push_back({pos0.locus, pos0.left, pos0.right});
+                        if (request.private_n) {
+                            std::atomic_ref<uint32_t>((*request.private_n)[g0]).fetch_add(1U, std::memory_order_relaxed);
+                        }
                     }
                     while (idx_r < d.detail) {
                         Landmark pos;
                         std::memcpy(&pos, a + 2U * idx_r, sizeof(pos));
                         if (pos.suffix != pos0.suffix) break;
-                        if (want_sp && g_is_cand[pos.genome()] != 0U) {
+                        const uint32_t g = refs.at.genome(pos.locus);
+                        if (want_sp && g_is_cand[g] != 0U) {
                             w.cand_ow.push_back({pos.locus, pos.left, pos.right});
+                            if (request.private_n) {
+                                std::atomic_ref<uint32_t>((*request.private_n)[g]).fetch_add(1U, std::memory_order_relaxed);
+                            }
                         }
                         ++idx_r;
                     }
@@ -1280,7 +1528,7 @@ inline void collect_multistrain(
                     msp.loci.push_back({sp0, pos0.suffix, ow_off, static_cast<uint32_t>(w.cand_ow.size()), obs_off, obs_cnt});
                 }
             }
-    });
+    }, buckets);
     for (auto& r : requests) {
         if (r.consume_pages) std::vector<Queries>().swap(*r.input);
     }
