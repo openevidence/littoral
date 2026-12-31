@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.4.0] - 2026-12-31
+
+Precompiled binary wheel release (`manylinux_2_28` `x86_64` and `macos-15` `arm64` via `cibuildwheel`, alongside source sdist) and statistical calibration refinements for high-depth accessory-deletion conspecifics, close-congener precision, and single-copy chromosomal abundance. Zero index format changes (`Format v5` and `Format v4` `.lit` archives load identically with zero rebuild).
+
+### Added
+- **Precompiled PyPI binary wheels (`setup.py`, `.github/workflows/publish.yml`):** Publishes stripped platform-tagged wheels (`manylinux_2_28_x86_64` and `macosx_15_0_arm64`) bundling the native C++20/OpenMP + vendored `zlib-ng` engine so `pip install littoral` runs immediately without a local C++ compiler, while keeping source `sdist` compilation as a transparent fallback.
+
+### Fixed
+- **Objective Jeffreys `Beta(1/2, 1/2)` marginal flank log-Bayes factor (`landmark_model.hpp`):** Replaces the point-estimate flank KL term in `flank_evidence()` with 64-point Gauss-Chebyshev quadrature of the objective Jeffreys $\text{Beta}(\tfrac{1}{2}, \tfrac{1}{2})$ marginal log-Bayes factor over $a \in [\text{boundary}, 1]$, rejecting low-depth zero-collision ($m = d$) absent-sister fluctuations (`LINN_LSO` `4/37 -> 1/37`, `sim2` `6 -> 2` false calls, `9-Mock` F1 `0.914 -> 0.917` & reconciled precision `0.942 -> 0.950`) while remaining strictly positive at $100\%$ identity for any read count $\ge 1$ (`16/16` clinical spikes, `99/100` 5-read viral/plasmid recall).
+- **High-depth conspecific accessory-deletion projection & symmetric co-infection calling (`landmark_model.hpp`):** Projects whole-genome spatial non-uniformity onto private-landmark spill-over by $w_{\text{lk}}^2 = \max(x.n / x.\text{an},\, 1 - x.\text{ad} / x.\text{an})^2$ instead of subtracting raw whole-genome `spatial` from private `leak`, preventing high-depth (`10x–70x`) conspecific strains lacking `15–25%` accessory plasmids or islands from being dropped in favor of a sister species while preserving exact reference-order (`role_swap`) symmetry on co-present close sisters and still rejecting localized HGT islands and amplicon panels.
+- **Species identity boundary, Gamma support bound, and non-vanishing `Q40` cross-talk (`landmark_model.hpp`):** Enforces `identity >= SPECIES_ANI_CUTOFF` (`0.95`) explicitly across direct calls and `rescue()`, bounds Gamma selection-bias $\text{tilt} \le 1 - \text{apart}$ on noisy long reads, blends single-window `retention()` smoothly with Poisson collision baseline, and prevents `rho_derived` collapse at `quality == 1.0` via Jeffreys base-error smoothing plus empirical unlinked-species background (`max(min(rate_disp, rate_xtalk), rate_bleed)`).
+- **Single-copy accessory-loss abundance & joint novel-clade EM (`landmark_model.hpp`):** Estimates chromosomal copy depth from Good-Turing singleton coverage blended smoothly with `poisson_occupied_share()`, tracks shared-landmark span directly (`n_sh_vec[sp]`) so multicopy shared cassettes never inflate abundance under accessory loss, and includes uncalled novel `< 95%`-ANI clades ascending to genus or family rank in shared-landmark EM.
+
 ## [1.3.0] - 2026-12-30
 
 Format v5 capacity & small-genome sensitivity release, unified zero-cliff species evidence law (`1 -> 0` open heuristic constants), and paired-end AMR host-linkage fix (`Fixes #38`). Existing Format v4 `.lit` archives continue to load directly with zero rebuild required.

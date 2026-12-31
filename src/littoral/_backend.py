@@ -192,21 +192,49 @@ def _pick_c_compiler(cxx: str) -> Optional[str]:
     return None
 
 
-def _probe_openmp(cxx: str) -> bool:
-    """Return True if the selected compiler supports OpenMP compile + link."""
-    if sys.platform == "darwin" or os.environ.get("LITTORAL_NO_OPENMP") == "1":
-        return False
+def _openmp_flags(cxx: str) -> Tuple[List[str], List[str]]:
+    """Return (cflags, ldflags) for OpenMP on Linux/macOS, or -Wno-unknown-pragmas fallback."""
+    if os.environ.get("LITTORAL_NO_OPENMP") == "1":
+        return ["-Wno-unknown-pragmas"], []
     code = "#include <omp.h>\nint main(){ return omp_get_max_threads() > 0 ? 0 : 1; }\n"
+    candidates: List[Tuple[List[str], List[str]]] = [(["-fopenmp"], ["-fopenmp"])]
+    if sys.platform == "darwin":
+        prefixes: List[str] = []
+        for env_var in ("LIBOMP_PREFIX", "HOMEBREW_PREFIX"):
+            val = os.environ.get(env_var)
+            if val:
+                prefixes.append(val if env_var == "LIBOMP_PREFIX" else os.path.join(val, "opt", "libomp"))
+        prefixes.extend(["/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"])
+        brew = shutil.which("brew")
+        if brew:
+            proc_b = subprocess.run([brew, "--prefix", "libomp"], capture_output=True, text=True)
+            if proc_b.returncode == 0 and proc_b.stdout.strip():
+                prefixes.insert(0, proc_b.stdout.strip())
+        seen_p: set[str] = set()
+        for pref in prefixes:
+            if not pref or pref in seen_p:
+                continue
+            seen_p.add(pref)
+            inc = Path(pref) / "include"
+            lib = Path(pref) / "lib"
+            if (inc / "omp.h").is_file() and _has_lib(lib, "omp"):
+                ld = [f"-L{lib}", "-lomp"]
+                if os.environ.get("CIBUILDWHEEL") != "1" and _has_shared_lib(lib, "omp"):
+                    ld.append(f"-Wl,-rpath,{lib}")
+                candidates.append((["-Xpreprocessor", "-fopenmp", f"-I{inc}"], ld))
     with tempfile.TemporaryDirectory(prefix="littoral_omp_") as td:
         src = Path(td) / "t.cpp"
         out = Path(td) / "t"
         src.write_text(code, encoding="utf-8")
-        proc = subprocess.run(
-            [cxx, "-std=c++20", "-fopenmp", str(src), "-o", str(out)],
-            capture_output=True,
-            text=True,
-        )
-        return proc.returncode == 0
+        for cf, lf in candidates:
+            proc = subprocess.run(
+                [cxx, "-std=c++20", *cf, str(src), *lf, "-o", str(out)],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode == 0:
+                return cf, lf
+    return ["-Wno-unknown-pragmas"], []
 
 
 def _probe_c_header(cc: str, header: str) -> bool:
@@ -537,6 +565,12 @@ def _env_variant_tag() -> str:
         parts.append("nozng")
     if os.environ.get("LITTORAL_NO_OPENMP") == "1":
         parts.append("noomp")
+    if os.environ.get("LITTORAL_DEBUG") == "1":
+        parts.append("dbg")
+    cxx_ov = os.environ.get("CXX", "").strip()
+    flags_ov = os.environ.get("CXXFLAGS", "").strip()
+    if cxx_ov or flags_ov:
+        parts.append("cxx" + hashlib.sha256(f"{cxx_ov}\0{flags_ov}".encode("utf-8")).hexdigest()[:12])
     return ("-" + "-".join(parts)) if parts else ""
 
 
@@ -555,11 +589,18 @@ def build_native(force: bool = False, output_path: Optional[Path] = None) -> Pat
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(f".tmp.{os.getpid()}")
     cmd: List[str] = [cxx, "-std=c++20", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-pthread"]
+    _dbg = os.environ.get("LITTORAL_DEBUG") == "1" or "-fsanitize=" in os.environ.get("CXXFLAGS", "")
+    if not _dbg:
+        cmd.append("-g0")
     if sys.platform.startswith("linux"):
         cmd += ["-fPIE", "-pie"]
-    if _probe_openmp(cxx):
-        cmd.append("-fopenmp")
-    zng_flags = _detect_zlib_ng(cxx)
+        if not _dbg:
+            cmd.append("-Wl,-s")
+    elif sys.platform == "darwin" and not _dbg:
+        cmd.append("-Wl,-S")
+    omp_cflags, omp_ldflags = _openmp_flags(cxx)
+    cmd += omp_cflags
+    zng_flags = None if os.environ.get("CIBUILDWHEEL") == "1" else _detect_zlib_ng(cxx)
     if zng_flags is None:
         zng_flags = _build_vendored_zlib_ng(cxx)
     if zng_flags is not None:
@@ -570,7 +611,7 @@ def build_native(force: bool = False, output_path: Optional[Path] = None) -> Pat
     embed_s = dst.parent / f"amr_ref_embed_{os.getpid()}.S"
     subprocess.run([sys.executable, str(NATIVE_DIR / "embed_amr.py"), str(NATIVE_DIR / "amr_ref.z"), str(embed_s)], check=True)
     try:
-        cmd += ["-I", str(NATIVE_DIR), *z_cflags, str(NATIVE_DIR / "main.cpp"), str(embed_s), *z_ldflags, "-o", str(tmp)]
+        cmd += ["-I", str(NATIVE_DIR), *z_cflags, str(NATIVE_DIR / "main.cpp"), str(embed_s), *z_ldflags, *omp_ldflags, "-o", str(tmp)]
         proc = subprocess.run(cmd, capture_output=True, text=True)
     finally:
         embed_s.unlink(missing_ok=True)
@@ -594,7 +635,7 @@ def get_binary() -> Path:
         return p
     bundled = Path(__file__).resolve().parent / "_littoral"
     sig_file = bundled.with_suffix(".digest")
-    if bundled.is_file() and os.access(bundled, os.X_OK) and sig_file.is_file():
+    if not _env_variant_tag() and bundled.is_file() and os.access(bundled, os.X_OK) and sig_file.is_file():
         if sig_file.read_text(encoding="ascii").strip() == _source_digest():
             return bundled
     return build_native(force=False)

@@ -1,3 +1,4 @@
+include setup.py
 include LICENSE CITATION.cff CHANGELOG.md METHOD.md CLAIM.md README.md CMakeLists.txt
 include third_party/zlib-ng/LICENSE.md
 recursive-include src/littoral/_native *.hpp *.cpp *.c *.h LICENSE.md

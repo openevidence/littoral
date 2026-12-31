@@ -1,26 +1,26 @@
 {
-"species.tsv": [
-"species_taxid\torganism_name\tcalled\tsequence_abundance\ttaxonomic_abundance\testimated_reads\tunique_reads\tbreadth_obs\tbreadth_exp\tuniformity_ratio\testimated_ani\tlog10_bf\tq_value\tn_bins_obs\tn_bins_total\tbest_strain_id",
-"9000\tBIG\t1\t0.90364633\t0.52950295\t1491.22\t484\t0.896000\t0.910797\t0.9838\t0.99946\t1527.725\t0\t224\t250\tBIG",
-"9002\tSMALL\t1\t0.09635367\t0.47049705\t159.01\t90\t1.000000\t0.958911\t1.0429\t0.99911\t197.320\t7.1801e-198\t30\t30\tSMALL",
-"9001\tREL\t0\t0.00000000\t0.00000000\t0.00\t1\t0.005000\t0.005000\t1.0000\t0.93183\t0.000\t1.000000\t1\t200\tREL"
-],
-"strains.tsv": [
-"genome_id\tspecies_taxid\torganism_name\tcalled\tsequence_abundance\ttaxonomic_abundance\testimated_reads\tunique_reads\tbreadth_obs\tbreadth_exp\testimated_ani\tq_value",
-"BIG\t9000\tBIG\t1\t0.90364633\t0.52950295\t1491.22\t484\t0.896000\t0.856279\t0.99946\t0",
-"SMALL\t9002\tSMALL\t1\t0.09635367\t0.47049705\t159.01\t90\t1.000000\t0.952695\t0.99911\t7.1801e-198",
-"REL\t9001\tREL\t0\t0.00000000\t0.00000000\t0.00\t1\t0.005000\t0.005000\t0.93183\t1.000000"
-],
-"taxonomy.tsv": [
-"rank\ttaxid\tname\tcalled\tsequence_abundance\ttaxonomic_abundance\testimated_reads\testimated_ani\tq_value\tparent_taxid\tlineage",
-"species\t9000\tBIG\t1\t0.90364633\t0.52950295\t1491.22\t0.99946\t0\t5000\tg__G0;s__BIG",
-"species\t9002\tSMALL\t1\t0.09635367\t0.47049705\t159.01\t0.99911\t7.1801e-198\t5002\tg__G2;s__SMALL",
-"genus\t5000\tG0\t1\t0.90364633\t0.52950295\t1491.22\t0.99946\t0\t1\tg__G0",
-"genus\t5002\tG2\t1\t0.09635367\t0.47049705\t159.01\t0.99911\t7.1801e-198\t1\tg__G2",
-"family\t1\tF\t1\t1.00000000\t1.00000000\t1650.23\t0.99943\t0\t1\t"
-],
-"amr.tsv": [
-"gene_id\tgene_symbol\tcalled\tcoverage_frac\tmean_depth\testimated_reads\testimated_ani\tq_value\thost_species_taxid\thost_species_name\thost_linkage_reads\thost_posterior\tlinkage_class",
-"1|P1|N1|1|1|blaX-1|blaX|desc\tblaX\t1\t0.960993\t10.449\t59.00\t1.00000\t2.6355e-234\t0\t-\t0\t0.000000\tunlinked"
-]
+  "species.tsv": [
+    "species_taxid\torganism_name\tcalled\tsequence_abundance\ttaxonomic_abundance\testimated_reads\tunique_reads\tbreadth_obs\tbreadth_exp\tuniformity_ratio\testimated_ani\tlog10_bf\tq_value\tn_bins_obs\tn_bins_total\tbest_strain_id",
+    "9000\tBIG\t1\t0.90366730\t0.52956294\t1491.58\t484\t0.896000\t0.910797\t0.9838\t0.99946\t1527.725\t0\t224\t250\tBIG",
+    "9002\tSMALL\t1\t0.09633270\t0.47043706\t159.01\t90\t1.000000\t0.958911\t1.0429\t0.99911\t197.320\t7.1801e-198\t30\t30\tSMALL",
+    "9001\tREL\t0\t0.00000000\t0.00000000\t0.00\t1\t0.005000\t0.005000\t1.0000\t0.93183\t0.000\t1.000000\t1\t200\tREL"
+  ],
+  "strains.tsv": [
+    "genome_id\tspecies_taxid\torganism_name\tcalled\tsequence_abundance\ttaxonomic_abundance\testimated_reads\tunique_reads\tbreadth_obs\tbreadth_exp\testimated_ani\tq_value",
+    "BIG\t9000\tBIG\t1\t0.90366730\t0.52956294\t1491.58\t484\t0.896000\t0.856279\t0.99946\t0",
+    "SMALL\t9002\tSMALL\t1\t0.09633270\t0.47043706\t159.01\t90\t1.000000\t0.952695\t0.99911\t7.1801e-198",
+    "REL\t9001\tREL\t0\t0.00000000\t0.00000000\t0.00\t1\t0.005000\t0.005000\t0.93183\t1.000000"
+  ],
+  "taxonomy.tsv": [
+    "rank\ttaxid\tname\tcalled\tsequence_abundance\ttaxonomic_abundance\testimated_reads\testimated_ani\tq_value\tparent_taxid\tlineage",
+    "species\t9000\tBIG\t1\t0.90366730\t0.52956294\t1491.58\t0.99946\t0\t5000\tg__G0;s__BIG",
+    "species\t9002\tSMALL\t1\t0.09633270\t0.47043706\t159.01\t0.99911\t7.1801e-198\t5002\tg__G2;s__SMALL",
+    "genus\t5000\tG0\t1\t0.90366730\t0.52956294\t1491.58\t0.99946\t0\t1\tg__G0",
+    "genus\t5002\tG2\t1\t0.09633270\t0.47043706\t159.01\t0.99911\t7.1801e-198\t1\tg__G2",
+    "family\t1\tF\t1\t1.00000000\t1.00000000\t1650.59\t0.99943\t0\t1\t"
+  ],
+  "amr.tsv": [
+    "gene_id\tgene_symbol\tcalled\tcoverage_frac\tmean_depth\testimated_reads\testimated_ani\tq_value\thost_species_taxid\thost_species_name\thost_linkage_reads\thost_posterior\tlinkage_class",
+    "1|P1|N1|1|1|blaX-1|blaX|desc\tblaX\t1\t0.960993\t10.449\t59.00\t1.00000\t2.6355e-234\t0\t-\t0\t0.000000\tunlinked"
+  ]
 }
