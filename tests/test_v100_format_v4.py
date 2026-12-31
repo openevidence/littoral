@@ -146,7 +146,7 @@ def test_v100_format_v4_end_to_end_contracts_invariance_and_nulls(tmp_path: Path
     sm_s4 = littoral.profile(ix, r1, o_s4, r2=r2, threads=4, index_mode="stream")
     littoral.profile(ix, r1, o_emit, r2=r2, threads=4, index_mode="mmap", emit_reads=True, emit_unclassified=True)
 
-    assert sm_m4["index_format_version"] == 4
+    assert sm_m4["index_format_version"] == 5
     assert sm_m4["amr_status"] == "ok" and sm_m4["amr_warning"] == ""
     assert sm_m4["n_reads_host"] >= 900
     assert _tsv_hashes(o_m1) == _tsv_hashes(o_m4) == _tsv_hashes(o_s4)
@@ -423,7 +423,7 @@ def test_v100_r4_amr_header_bloom_corrupt_v4_and_symlink_guards(tmp_path: Path) 
     magic_len = 16
     meta_len = struct.unpack_from("<Q", raw, magic_len)[0]
     hdr_off = (magic_len + 8 + meta_len + 7) & ~7
-    assert struct.unpack_from("<I", raw, hdr_off)[0] == 4  # FORMAT_VERSION_V4
+    assert struct.unpack_from("<I", raw, hdr_off)[0] == 5  # FORMAT_VERSION_V5
     # IndexHeaderDiskV3 offsets: 14*4=56B uint32s; off_prefix is 21st uint64 (offset 56 + 20*8 = 216);
     # header_checksum is 32nd uint64 (offset 56 + 31*8 = 304), total struct size = 312.
     struct.pack_into("<Q", raw, hdr_off + 216, 0)  # off_prefix = 0 < body_start!

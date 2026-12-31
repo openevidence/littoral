@@ -75,11 +75,20 @@ inline const char* index_mode_name(IndexMode m) noexcept {
 // A thread count of zero means every thread the OpenMP runtime offers: the
 // OMP_NUM_THREADS of a scheduler or workflow engine, else the usable processors.
 inline int resolve_threads(int requested) noexcept {
-    if (requested > 0) return requested;
     #ifdef _OPENMP
-    return std::clamp(omp_get_max_threads(), 1, 1024);
+    const int limit = omp_get_thread_limit();
+    if (requested > 0) return limit > 0 ? std::min(requested, limit) : requested;
+    const int cap = limit > 0 ? std::min(1024, limit) : 1024;
+    return std::clamp(omp_get_max_threads(), 1, cap);
     #else
-    return 1;
+    int limit = 0;
+    if (const char* s = std::getenv("OMP_THREAD_LIMIT"); s && *s) {
+        char* end = nullptr;
+        const long v = std::strtol(s, &end, 10);
+        if (end != s && *end == '\0' && v > 0 && v <= 1024L) limit = static_cast<int>(v);
+    }
+    const int n = requested > 0 ? requested : 1;
+    return limit > 0 ? std::min(n, limit) : n;
     #endif
 }
 
@@ -168,16 +177,10 @@ struct AmrHostEcVal {
     uint64_t mate_count = 0;
 };
 
-struct ChimProbeRec {
-    uint64_t hk = 0ULL;
-    std::vector<uint64_t> k1, k2;
-    bool operator<(const ChimProbeRec& o) const {
-        if (hk != o.hk) return hk < o.hk;
-        if (k1 != o.k1) return k1 < o.k1;
-        return k2 < o.k2;
-    }
+struct PeMateKeys {
+    uint64_t a_lo = 0ULL, a_hi = 0ULL, b_lo = 0ULL, b_hi = 0ULL;
 };
-static constexpr size_t MAX_CHIM_PROBES = 4096U;
+static_assert(sizeof(PeMateKeys) == 32);
 
 struct SpEval {
     uint32_t sp = 0, best_g = 0;
@@ -284,8 +287,8 @@ inline double get_cgroup_memory_peak_mb() noexcept {
 }
 
 // Pure O(main_tbl / P) runtime/memory scaling rule: 100% bit-identical for every P >= 1.
-inline int open_unlinked_tmp(const char* tag, std::string& err) {
-    const char* td = std::getenv("TMPDIR");
+inline int open_unlinked_tmp(const char* tag, std::string& err, const char* preferred_dir) {
+    const char* td = (preferred_dir && preferred_dir[0] != '\0') ? preferred_dir : std::getenv("TMPDIR");
     std::string base = (td && td[0] != '\0') ? std::string(td) : std::string("/tmp");
     while (base.size() > 1 && base.back() == '/') base.pop_back();
     std::string tmpl = base + "/littoral_" + tag + "_XXXXXX";
@@ -597,6 +600,8 @@ struct alignas(64) ThreadScratch {
     std::vector<std::pair<uint64_t, rx::Window>> rx_wins;
     std::vector<std::pair<uint32_t, int>> rx_gene_scores;
     std::vector<std::pair<uint32_t, int>> rx_raw_cnts;
+    static constexpr size_t PE_BUF_CAP = 2048U;
+    std::vector<PeMateKeys> pe_buf;
 
     void release_scratch() {
         for (size_t k = 0; k < CLS_TILE; ++k) {
@@ -610,6 +615,7 @@ struct alignas(64) ThreadScratch {
         std::vector<std::pair<uint32_t, int>>().swap(rx_gene_scores);
         std::vector<std::pair<uint32_t, int>>().swap(rx_raw_cnts);
         std::vector<uint32_t>().swap(tile_amr_alleles);
+        std::vector<PeMateKeys>().swap(pe_buf);
     }
 };
 
@@ -911,7 +917,7 @@ struct IndexSession {
     std::string amr_warning;
 
     // Resolve mmap vs stream mode from available RAM vs index size, then validate & open the
-    // Format v4 index BEFORE touching any reads (so empty FASTQ + missing/corrupt/legacy index -> clean exit 2!).
+    // index BEFORE touching any reads (so empty FASTQ + missing/corrupt/legacy index -> clean exit 2!).
     int open(const ProfileConfig& cfg) {
         active_mode = cfg.index_mode;
         {
@@ -986,8 +992,14 @@ public:
     std::vector<StrainTask> strain_tasks() const;
     linked::StrainRequest strain_request(const std::vector<uint32_t>& batch, bool last);
     void solve_strains(const std::vector<uint32_t>& batch, std::vector<linked::MultiStrainPage>& ms_pages, int threads);
-    // Attribution among relatives that stay above species rank.
-    void settle();
+    // Attribution among relatives that stay above species rank, plus AMR allele calling.
+    void settle(int threads);
+    bool needs_pe_chimera() const noexcept {
+        return is_pe && n_called_amr > 0U && called_sp_list.size() >= 2U && pe_spool_count > 0ULL;
+    }
+    const std::vector<uint8_t>& called_species_mask() const noexcept { return pe_called_sp_mask; }
+    linked::IntegerPages& pe_called_map() noexcept { return *pe_map; }
+    void resolve_pe_chimera(int threads);
     // Second pass over the reads, with the owner of every center of a found genome.
     bool wants_reads() const noexcept { return need_emit; }
     std::vector<uint8_t> found_genomes() const;
@@ -1036,7 +1048,25 @@ private:
     linked::Inference fit;
     std::vector<uint64_t> s_raw_best, a_raw_best;
     std::unordered_map<pdetail::AmrHostEcKey, pdetail::AmrHostEcVal, pdetail::AmrHostEcKeyHash> amr_host_ec_map;
-    uint64_t pe_both_sp = 0ULL, pe_diff_sp = 0ULL;
+    uint64_t pe_both_sp = 0ULL, pe_diff_sp = 0ULL, pe_spool_count = 0ULL;
+    std::atomic<uint64_t> pe_spool_off{0ULL};
+    std::unique_ptr<linked::Spool> pe_spool;
+    std::unique_ptr<linked::IntegerPages> pe_map;
+    std::vector<uint8_t> pe_called_sp_mask;
+    std::vector<uint32_t> called_sp_list;
+    uint32_t n_called_species = 0U, n_called_amr = 0U;
+    struct AmrRow {
+        uint32_t a = 0;
+        std::string sym;
+        bool called = false;
+        double cov_frac = 0.0, mean_depth = 0.0, est_reads = 0.0, est_ani = 0.0, q_val = 1.0;
+        uint64_t host_taxid = 0;
+        std::string host_name = "-";
+        uint64_t host_link_reads = 0;
+        double host_posterior = 0.0;
+        const char* linkage_class = "unlinked";
+    };
+    std::vector<AmrRow> amr_rows;
     std::vector<uint64_t> pe_sp_cnt;
     double eps_hat = 0.0, eps_lo = 0.0, eps_hi = 0.0;
     EmResult em;
@@ -1046,7 +1076,7 @@ private:
     std::vector<double> g_uniq_best, g_uniq_st;
     std::vector<uint32_t> g_obs_bins_best;
     double total_decoy_uniq = 0.0, r_bg_decoy = 0.0;
-    double tot_mic_em_xtalk = 0.0, amr_q_bp_eff = 0.0, mu_xtalk = 0.0;
+    double tot_mic_em_xtalk = 0.0, amr_q_bp_eff = 0.0;
     std::vector<pdetail::SpEval> sp_eval;
     std::vector<uint64_t> lof_filtered_taxids;
     std::vector<double> sp_abund_scale;
@@ -1056,11 +1086,11 @@ private:
 
     // Strain resolution.
     std::vector<uint32_t> need_ms_sp;
-    std::vector<uint32_t> sp_cand_cnt;
+    std::vector<uint32_t> sp_cand_cnt, private_n;
     std::vector<uint8_t> g_is_cand, batch_mask, g_active;
 
     // Second pass.
-    linked::IntegerPages owners{linked::buckets};
+    linked::IntegerPages owners{linked::max_buckets};
     lit::StagedFile reads_file;
     std::array<lit::BlockGzip, 2> unclassified_files, nonhost_files;
 };
@@ -1166,7 +1196,7 @@ inline int SampleRun::ingest(int threads) {
         return drc;
     }
     if (session.samples == 1U && r1.size() == 1U) {
-        pass.warm_next(session.markers->fd, session.markers->base_off + linked::data_offset,
+        pass.warm_next(session.markers->fd, session.markers->base_off + linked::data_offset(session.markers->dir.size()),
                        session.markers->head.words * sizeof(uint64_t));
     }
 
@@ -1179,10 +1209,24 @@ inline int SampleRun::ingest(int threads) {
 
     const size_t nworkers = pass.workers();
     observations = std::vector<linked::Queries>(nworkers);
-    for (auto& q : observations) q.words.init(nworkers, cfg.stripe_ram_budget, session.stream_compact);
+    for (auto& q : observations) {
+        q.words.init(nworkers, cfg.stripe_ram_budget, session.stream_compact);
+        q.sampler = session.markers->sampler;
+    }
     th_amr_frags.resize(nworkers);
     amr_ids_per_lane = (1U << 30U) / static_cast<uint32_t>(nworkers);
-    std::vector<std::vector<pdetail::ChimProbeRec>> th_chim_heap(nworkers);
+    if (has_amr && is_pe) {
+        pe_spool = std::make_unique<linked::Spool>();
+        pe_spool->fd = pdetail::open_unlinked_tmp("pe", err, cfg.out_dir.c_str());
+        if (pe_spool->fd < 0) { std::cerr << "error: " << err << "\n"; return lit::EXIT_INPUT_ERR; }
+    }
+    auto flush_pe_buf = [&](std::vector<pdetail::PeMateKeys>& buf) {
+        if (buf.empty() || !pe_spool) return;
+        const uint64_t bytes = buf.size() * sizeof(pdetail::PeMateKeys);
+        const uint64_t off = pe_spool_off.fetch_add(bytes, std::memory_order_relaxed);
+        linked::check(lit::pwrite_exact(pe_spool->fd, buf.data(), bytes, off), "cannot write temporary PE mate keys");
+        buf.clear();
+    };
     std::vector<pdetail::ThreadScratch> tscratch(nworkers);
     for (auto& ts : tscratch) ts.bloom_q.reserve(1024);
     uint64_t rx_frag_base = 0ULL;
@@ -1290,7 +1334,7 @@ inline int SampleRun::ingest(int threads) {
                 // every confirmation, including the soft decision near n.
                 for (; i < end && lo < bounds.after_last_false; ++i) {
                     const auto& b = ts.bloom_q[i];
-                    if (hi < bounds.first_true && n - hi >= min_eligible && !linked::selected(b.h)) continue;
+                    if (hi < bounds.first_true && n - hi >= min_eligible && !session.markers->sampler.wants(b.h)) continue;
                     if (bitmap.confirm(b.h)) ++lo;
                     else { bit(b) = 0; --hi; }
                 }
@@ -1428,37 +1472,16 @@ inline int SampleRun::ingest(int threads) {
                     const uint32_t qhi0 = (afid != UINT32_MAX) ? st.amr_link[k].q_hi[0] : 0U;
                     const uint32_t qlo1 = (afid != UINT32_MAX) ? st.amr_link[k].q_lo[1] : UINT32_MAX;
                     const uint32_t qhi1 = (afid != UINT32_MAX) ? st.amr_link[k].q_hi[1] : 0U;
-                    if (afid == UINT32_MAX && has_amr && is_pe && (st.mate_ok[k] == 3U) && mh != 0ULL) {
-                        const uint64_t hk_ch = lit::splitmix64(mh);
-                        auto& heap = th_chim_heap[static_cast<size_t>(tid)];
-                        if (heap.size() < pdetail::MAX_CHIM_PROBES || hk_ch <= heap.front().hk) {
-                            pdetail::ChimProbeRec rec;
-                            rec.hk = hk_ch;
-                            for (size_t j = 0; j < ts.s1[k].size(); ++j) {
-                                const uint64_t kk = ts.s1[k][j].hash >> KEY54_SHIFT;
-                                if (linked::selected(ts.s1[k][j].hash) && (ts.h1[k].empty() || !ts.h1[k][j])) rec.k1.push_back(kk);
-                            }
-                            for (size_t j = 0; j < ts.s2[k].size(); ++j) {
-                                const uint64_t kk = ts.s2[k][j].hash >> KEY54_SHIFT;
-                                if (linked::selected(ts.s2[k][j].hash) && (ts.h2[k].empty() || !ts.h2[k][j])) rec.k2.push_back(kk);
-                            }
-                            if (!rec.k1.empty() && !rec.k2.empty()) {
-                                std::sort(rec.k1.begin(), rec.k1.end());
-                                std::sort(rec.k2.begin(), rec.k2.end());
-                                if (rec.k2 < rec.k1) std::swap(rec.k1, rec.k2);
-                                if (heap.size() < pdetail::MAX_CHIM_PROBES) {
-                                    heap.push_back(std::move(rec));
-                                    std::push_heap(heap.begin(), heap.end());
-                                } else if (rec < heap.front()) {
-                                    std::pop_heap(heap.begin(), heap.end());
-                                    heap.back() = std::move(rec);
-                                    std::push_heap(heap.begin(), heap.end());
-                                }
-                            }
-                        }
+                    std::pair<uint64_t, uint64_t> kr1{UINT64_MAX, 0ULL}, kr2{UINT64_MAX, 0ULL};
+                    if (st.mate_ok[k] & 1U) kr1 = q.add(ts.s1[k], ts.h1[k], a1.seq_sv(i0 + k), tag, overlap, afid, qlo0, qhi0);
+                    if (st.mate_ok[k] & 2U) kr2 = q.add(ts.s2[k], ts.h2[k], pa2->seq_sv(i0 + k), tag, overlap, afid, qlo1, qhi1);
+                    if (pe_spool && afid == UINT32_MAX && (st.mate_ok[k] == 3U) &&
+                        kr1.first != UINT64_MAX && kr2.first != UINT64_MAX) {
+                        if (kr2 < kr1) std::swap(kr1, kr2);
+                        if (ts.pe_buf.empty()) ts.pe_buf.reserve(pdetail::ThreadScratch::PE_BUF_CAP);
+                        ts.pe_buf.push_back({kr1.first, kr1.second, kr2.first, kr2.second});
+                        if (ts.pe_buf.size() == pdetail::ThreadScratch::PE_BUF_CAP) flush_pe_buf(ts.pe_buf);
                     }
-                    if (st.mate_ok[k] & 1U) q.add(ts.s1[k], ts.h1[k], a1.seq_sv(i0 + k), tag, overlap, afid, qlo0, qhi0);
-                    if (st.mate_ok[k] & 2U) q.add(ts.s2[k], ts.h2[k], pa2->seq_sv(i0 + k), tag, overlap, afid, qlo1, qhi1);
                 }
             }
         };
@@ -1490,6 +1513,7 @@ inline int SampleRun::ingest(int threads) {
 
     // 6. Merge associative Pass-1 thread sums & release Pass-1 scratch before Pass 2.
     for (auto& ts : tscratch) {
+        flush_pe_buf(ts.pe_buf);
         ts.release_scratch();
         n_reads_input += ts.n_reads_input;
         n_bases_input += ts.n_bases_input;
@@ -1507,20 +1531,11 @@ inline int SampleRun::ingest(int threads) {
     pdetail::trim_heap();
     for (const auto& q : observations) if (!q.words.error.empty()) throw std::runtime_error(q.words.error);
     for (const auto& q : observations) if (q.words.spill) stat_spill_bytes += q.words.spill->off;
-    if (has_amr && is_pe && !observations.empty()) {
-        std::vector<pdetail::ChimProbeRec> all_chim;
-        for (auto& h : th_chim_heap) {
-            for (auto& r : h) all_chim.push_back(std::move(r));
-            std::vector<pdetail::ChimProbeRec>().swap(h);
-        }
-        if (!all_chim.empty()) {
-            std::sort(all_chim.begin(), all_chim.end());
-            if (all_chim.size() > pdetail::MAX_CHIM_PROBES) all_chim.resize(pdetail::MAX_CHIM_PROBES);
-            for (uint32_t ci = 0; ci < static_cast<uint32_t>(all_chim.size()); ++ci) {
-                for (uint64_t kk : all_chim[ci].k1) observations[0].amr_probes.push_back({kk, linked::CHIM_PROBE_BIT | ci});
-                for (uint64_t kk : all_chim[ci].k2) observations[0].amr_probes.push_back({kk, linked::CHIM_PROBE_BIT | linked::CHIM_MATE1_BIT | ci});
-            }
-        }
+    if (pe_spool) {
+        pe_spool->off = pe_spool_off.load(std::memory_order_relaxed);
+        pe_spool_count = pe_spool->off / sizeof(pdetail::PeMateKeys);
+        stat_spill_bytes += pe_spool->off;
+        if (pe_spool_count == 0ULL) pe_spool.reset();
     }
     any_multi_sp = false;
     {
@@ -1537,7 +1552,9 @@ inline void SampleRun::analyze(linked::Evidence&& evidence) {
     ev = std::move(evidence);
     stat_spill_bytes += ev.window_spill_bytes;
     std::vector<linked::Reference> reference(ng);
-    for (uint32_t g = 0; g < ng; ++g) reference[g] = {idx.genomes[g].genome_bp, idx.genomes[g].species_idx};
+    for (uint32_t g = 0; g < ng; ++g) {
+        reference[g] = {idx.genomes[g].genome_bp, idx.genomes[g].species_idx, linked::sampling_unit(idx.genomes[g])};
+    }
     linked::Experiment sample{n_reads_input, n_bases_input, n_reads_micro, n_reads_host, n_reads_lc,
         global_qerr_fp, global_qerr_cnt, 0ULL, 0ULL, 0ULL, is_pe ? 2ULL : 1ULL};
     fit = linked::infer(sample, ev, reference, ns, alpha_fdr);
@@ -1598,27 +1615,13 @@ inline void SampleRun::analyze(linked::Evidence&& evidence) {
     }
     std::unordered_map<uint64_t, uint32_t>().swap(rx_raw_hist);
 
-    // Populate live AMR host-species linkage & empirical PE chimera rate from Pass-2 landmark hits.
+    // Populate live AMR host-species linkage from Pass-2 landmark hits.
     if (!ev.amr_host_hits.empty()) {
-        std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> chim_m;
         size_t hi = 0;
         while (hi < ev.amr_host_hits.size()) {
             const uint32_t afid = ev.amr_host_hits[hi].amr_frag_id;
             size_t hj = hi + 1;
             while (hj < ev.amr_host_hits.size() && ev.amr_host_hits[hj].amr_frag_id == afid) ++hj;
-            if ((afid & linked::CHIM_PROBE_BIT) != 0U) {
-                if (hj - hi == 1U) {
-                    const uint32_t cidx = afid & ~(linked::CHIM_PROBE_BIT | linked::CHIM_MATE1_BIT);
-                    auto& pr = chim_m[cidx];
-                    if (pr.first == 0U && pr.second == 0U) { pr.first = UINT32_MAX; pr.second = UINT32_MAX; }
-                    uint32_t& slot = ((afid & linked::CHIM_MATE1_BIT) != 0U) ? pr.second : pr.first;
-                    const uint32_t sp_h = ev.amr_host_hits[hi].sp;
-                    if (slot == UINT32_MAX) slot = sp_h;
-                    else if (slot != sp_h) slot = UINT32_MAX - 1U;
-                }
-                hi = hj;
-                continue;
-            }
             const uint32_t tid_f = afid / amr_ids_per_lane;
             const uint32_t loc_f = afid % amr_ids_per_lane;
             if (tid_f < th_amr_frags.size() && loc_f < th_amr_frags[tid_f].size() &&
@@ -1637,15 +1640,6 @@ inline void SampleRun::analyze(linked::Evidence&& evidence) {
                 }
             }
             hi = hj;
-        }
-        for (const auto& [cid, pr] : chim_m) {
-            (void)cid;
-            if (pr.first < ns && pr.second < ns) {
-                ++pe_both_sp;
-                if (pr.first != pr.second) ++pe_diff_sp;
-                ++pe_sp_cnt[pr.first];
-                ++pe_sp_cnt[pr.second];
-            }
         }
     }
     std::vector<std::vector<std::pair<int, std::vector<uint32_t>>>>().swap(th_amr_frags);
@@ -1667,7 +1661,8 @@ inline void SampleRun::analyze(linked::Evidence&& evidence) {
             const auto& xg = ev.values[g];
             const auto& zg = fit.genomes[g];
             const int tier = (zg.margin > 0.0) ? 3 : (zg.genus_ok ? 2 : (zg.genus_or_family_ok ? 1 : 0));
-            const double sc = (tier == 3 || tier == 0) ? zg.margin : zg.rank_margin;
+            // A called species is represented by its closest genome.
+            const double sc = tier == 3 ? zg.identity : (tier == 0 ? zg.margin : zg.rank_margin);
             return std::tuple(tier, sc, xg.d, xg.m);
         };
         uint32_t g = members.front();
@@ -1712,6 +1707,7 @@ inline void SampleRun::analyze(linked::Evidence&& evidence) {
     // for called multi-assembly species (O(1)-RAM post-infer() streaming sweep; 0 bytes on nulls!).
     if (any_multi_sp) {
         sp_cand_cnt.assign(ns, 0U);
+        private_n.assign(ng, 0U);
         g_is_cand.assign(ng, 0U);
         g_active.assign(ng, 0U);
         for (uint32_t sp = 0; sp < ns; ++sp) {
@@ -1747,10 +1743,14 @@ inline std::vector<SampleRun::StrainTask> SampleRun::strain_tasks() const {
 inline linked::StrainRequest SampleRun::strain_request(const std::vector<uint32_t>& batch, bool last) {
     batch_mask.assign(ns, 0U);
     for (uint32_t sp : batch) batch_mask[sp] = 1U;
-    return {&observations, &batch_mask, &sp_cand_cnt, &g_is_cand, last, {}};
+    return {&observations, &batch_mask, &sp_cand_cnt, &g_is_cand, &private_n, last, {}};
 }
 
 inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::vector<linked::MultiStrainPage>& ms_pages, int threads) {
+    // Strains are compared at the sampled landmarks (see collect_multistrain).
+    auto strain_n = [&](uint32_t g) noexcept {
+        return std::max(1.0, static_cast<double>(private_n[g]));
+    };
     auto wing_mm = [](uint32_t aL, uint32_t aR, uint32_t bL, uint32_t bR, uint32_t& tested) noexcept -> uint32_t {
         uint32_t mm = 0U;
         if ((aL & bL & linked::valid) != 0U) {
@@ -1832,12 +1832,12 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
                 bool has_active_owner = false;
                 bool identical_active = false;
                 for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
-                    const uint32_t og = ow->locus & linked::id_mask;
+                    const uint32_t og = session.markers->at.genome(ow->locus);
                     if (og == gm) ow_gm = ow;
                 }
                 if (!ow_gm) continue;
                 for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
-                    const uint32_t og = ow->locus & linked::id_mask;
+                    const uint32_t og = session.markers->at.genome(ow->locus);
                     if (g_active[og] == 0U) continue;
                     has_active_owner = true;
                     uint32_t tr = 0U;
@@ -1846,7 +1846,7 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
                     if (dr < d_min_ref) d_min_ref = dr;
                 }
                 if (identical_active) continue;
-                const uint32_t bin_g = std::min<uint32_t>(ow_gm->locus >> 20U, n_bins_gm - 1U);
+                const uint32_t bin_g = std::min<uint32_t>(session.markers->at.bin(ow_gm->locus), n_bins_gm - 1U);
                 n_diag += 1.0;
                 bin_poss[bin_g] = 1U;
                 if (has_active_owner) {
@@ -1883,7 +1883,7 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
                             : -std::numeric_limits<double>::infinity();
                         double best_act_llr = -std::numeric_limits<double>::infinity();
                         for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
-                            const uint32_t og = ow->locus & linked::id_mask;
+                            const uint32_t og = session.markers->at.genome(ow->locus);
                             if (g_active[og] == 0U) continue;
                             uint32_t tw_a = 0U;
                             const uint32_t hw_a = wing_mm(w->left, w->right, ow->left, ow->right, tw_a);
@@ -1927,7 +1927,7 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
                     }
                 }
             }
-            const double n_tot_gm = std::max(1.0, ev.values[gm].n);
+            const double n_tot_gm = strain_n(gm);
             if (n_diag <= 0.0 || d_diag <= 0.0) return -1.0;
             if (linked::quotient(d_diag, n_tot_gm) < cut_fam || linked::quotient(d_diag, n_diag) < cut_fam) return -1.0;
             const double fdr_cut = alpha_fdr / static_cast<double>(cands.size());
@@ -2067,7 +2067,7 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
             for (size_t u = 0; u < ka; ++u) {
                 const uint32_t gu = active[u];
                 act_slot[gu] = static_cast<uint32_t>(u);
-                log_inv_n[u] = -std::log(std::max(1.0, ev.values[gu].n));
+                log_inv_n[u] = -std::log(strain_n(gu));
                 eta_sum += std::clamp(1.0 - fit.quality * fit.genomes[gu].identity, eps_floor, UNIFORM_DNA_MM);
             }
             const double eta_em = std::clamp(eta_sum / static_cast<double>(ka), eps_floor, UNIFORM_DNA_MM);
@@ -2090,7 +2090,7 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
                     double max_ll = -std::numeric_limits<double>::infinity();
                     double min_ll = std::numeric_limits<double>::infinity();
                     for (const auto* ow = ow_beg; ow != ow_end; ++ow) {
-                        const uint32_t og = ow->locus & linked::id_mask;
+                        const uint32_t og = session.markers->at.genome(ow->locus);
                         auto it = act_slot.find(og);
                         if (it == act_slot.end()) continue;
                         const uint32_t u = it->second;
@@ -2326,7 +2326,7 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
             double mass_den = 0.0;
             for (size_t u = 0; u < ka; ++u) {
                 const uint32_t gu = active[u];
-                const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
+                const double copy_u = pi[u] / strain_n(gu);
                 mass_den += copy_u * static_cast<double>(idx.genomes[gu].genome_bp);
             }
             const double sp_mass = sp_em_bases[sp];
@@ -2341,7 +2341,7 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
                 double keep_den = 0.0;
                 for (size_t u = 0; u < ka; ++u) {
                     const uint32_t gu = active[u];
-                    const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
+                    const double copy_u = pi[u] / strain_n(gu);
                     const double wu = (copy_u * static_cast<double>(idx.genomes[gu].genome_bp)) / mass_den;
                     if (pi[u] > em_tol && sp_rds * wu >= 0.5) {
                         keep_u[u] = 1U;
@@ -2354,14 +2354,14 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
                     for (size_t u = 1; u < ka; ++u) if (pi[u] > pi[best_u]) best_u = u;
                     keep_u[best_u] = 1U;
                     const uint32_t gu = active[best_u];
-                    keep_den = (pi[best_u] / std::max(1.0, ev.values[gu].n)) * static_cast<double>(idx.genomes[gu].genome_bp);
+                    keep_den = (pi[best_u] / strain_n(gu)) * static_cast<double>(idx.genomes[gu].genome_bp);
                 }
                 uint32_t top_gu = active[0];
                 double top_mass = -1.0;
                 for (size_t u = 0; u < ka; ++u) {
                     if (!keep_u[u]) continue;
                     const uint32_t gu = active[u];
-                    const double copy_u = pi[u] / std::max(1.0, ev.values[gu].n);
+                    const double copy_u = pi[u] / strain_n(gu);
                     const double wu = (copy_u * static_cast<double>(idx.genomes[gu].genome_bp)) / keep_den;
                     const double b_u = sp_mass * wu;
                     const double r_u = sp_rds * wu;
@@ -2382,7 +2382,7 @@ inline void SampleRun::solve_strains(const std::vector<uint32_t>& b_sps, std::ve
     }
 }
 
-inline void SampleRun::settle() {
+inline void SampleRun::settle(int threads) {
     // Clade-resolved deduplication and C0-continuous excess-copy attribution for uncalled
     // rank-ascended relatives (!called_species): prevents k-fold congener extrapolation and
     // called+uncalled double-counting while preserving high-depth novel co-occurors.
@@ -2531,14 +2531,168 @@ inline void SampleRun::settle() {
         }
     }
 
-    mu_xtalk = RHO_XTALK * tot_mic_em_xtalk;
+    // Finalize species abundances & AMR allele calls before optional PE chimera & read-emission index sweeps.
+    double tot_sp_bases = 0.0, tot_sp_copies = 0.0;
+    for (uint32_t sp = 0; sp < ns; ++sp) {
+        if (!sp_eval[sp].called_species) continue;
+        const double sc = sp_abund_scale[sp];
+        tot_sp_bases += sp_em_bases[sp] * sc;
+        tot_sp_copies += (sp_em_bases[sp] * sc) / static_cast<double>(std::max<uint64_t>(1, idx.species[sp].rep_bp));
+    }
+    n_called_species = 0U;
+    called_sp_list.clear();
+    pe_called_sp_mask.assign(ns, 0U);
+    for (uint32_t sp = 0; sp < ns; ++sp) {
+        if (!sp_eval[sp].called_species) continue;
+        ++n_called_species;
+        const double sc = sp_abund_scale[sp];
+        const double sb = sp_em_bases[sp] * sc;
+        const double copies = sb / static_cast<double>(std::max<uint64_t>(1, idx.species[sp].rep_bp));
+        sp_eval[sp].seq_abund = (tot_sp_bases > 0.0) ? (sb / tot_sp_bases) : 0.0;
+        sp_eval[sp].tax_abund = (tot_sp_copies > 0.0) ? (copies / tot_sp_copies) : 0.0;
+        if (sp_eval[sp].seq_abund > 0.0) {
+            called_sp_list.push_back(sp);
+            pe_called_sp_mask[sp] = 1U;
+        }
+    }
+
+    amr_rows.clear();
+    n_called_amr = 0U;
+    if (has_amr) {
+        const double mu_xtalk_per_bp = r_bg_decoy;
+        std::vector<rx::Call> rx_calls = rx_readout.run(
+            threads, mu_xtalk_per_bp, alpha_fdr, cfg.alpha_rank, amr_q_bp_eff);
+        if (!rx_calls.empty()) {
+            std::vector<double> pvs(rx_calls.size());
+            for (size_t i = 0; i < rx_calls.size(); ++i) {
+                pvs[i] = std::clamp(rx_calls[i].q_val, std::numeric_limits<double>::min(), 1.0);
+            }
+            const auto qvs = bh_fdr(pvs, std::max<size_t>(rx_calls.size(), na));
+            for (size_t i = 0; i < rx_calls.size(); ++i) {
+                rx_calls[i].q_val = std::max(std::numeric_limits<double>::min(), qvs[i]);
+                if (rx_calls[i].called && qvs[i] > alpha_fdr) rx_calls[i].called = false;
+            }
+        }
+        std::map<std::pair<uint32_t, std::string>, size_t> row_by_a;
+        for (auto& c : rx_calls) {
+            const uint32_t a = rx_cat.genes[c.gene].orig_idx;
+            if (a >= na) continue;
+            const std::pair<uint32_t, std::string> rk{a, c.name};
+            auto it = row_by_a.find(rk);
+            if (it == row_by_a.end()) {
+                row_by_a[rk] = amr_rows.size();
+                AmrRow ar;
+                ar.a = a;
+                ar.sym = std::move(c.name);
+                ar.called = c.called;
+                ar.cov_frac = std::clamp(c.coverage, 0.0, 1.0);
+                ar.mean_depth = c.depth;
+                ar.est_reads = static_cast<double>(c.reads);
+                ar.est_ani = std::clamp(c.identity, 0.0, 1.0);
+                ar.q_val = c.called ? c.q_val : 1.0;
+                amr_rows.push_back(std::move(ar));
+            } else {
+                auto& ar = amr_rows[it->second];
+                if (c.called && !ar.called) { ar.called = true; ar.sym = std::move(c.name); ar.q_val = c.q_val; }
+                else if (c.called) ar.q_val = std::min(ar.q_val, c.q_val);
+                ar.cov_frac = std::max(ar.cov_frac, std::clamp(c.coverage, 0.0, 1.0));
+                ar.mean_depth += c.depth;
+                ar.est_reads += static_cast<double>(c.reads);
+                ar.est_ani = std::max(ar.est_ani, std::clamp(c.identity, 0.0, 1.0));
+            }
+        }
+        for (const auto& ar : amr_rows) {
+            if (ar.called) ++n_called_amr;
+        }
+    }
+    if (needs_pe_chimera()) {
+        pe_map = std::make_unique<linked::IntegerPages>(linked::max_buckets, cfg.out_dir);
+    } else {
+        pe_spool.reset();
+        pe_spool_count = 0ULL;
+    }
+}
+
+inline void SampleRun::resolve_pe_chimera(int threads) {
+    if (!pe_spool || !pe_map || pe_spool_count == 0ULL) {
+        pe_spool.reset();
+        pe_map.reset();
+        return;
+    }
+    const int nt = std::max(1, threads);
+    constexpr uint64_t CHUNK_RECS = 2048ULL;
+    const uint64_t n_chunks = (pe_spool_count + CHUNK_RECS - 1ULL) / CHUNK_RECS;
+    std::vector<uint64_t> th_both(static_cast<size_t>(nt), 0ULL), th_diff(static_cast<size_t>(nt), 0ULL);
+    std::vector<std::vector<uint64_t>> th_cnt(static_cast<size_t>(nt), std::vector<uint64_t>(ns, 0ULL));
+    std::atomic<uint64_t> next_chunk{0ULL};
+    std::atomic<bool> failed{false};
+    std::exception_ptr error;
+    std::mutex error_mutex;
+
+    auto resolve_mate = [&](linked::IntegerPages::Reader& rdr, uint64_t lo, uint64_t hi) -> uint32_t {
+        uint32_t s_lo = UINT32_MAX, s_hi = UINT32_MAX;
+        const bool f_lo = rdr.find(lo, s_lo);
+        if (f_lo && s_lo == UINT32_MAX) return UINT32_MAX;
+        if (hi == lo) return f_lo ? s_lo : UINT32_MAX;
+        const bool f_hi = rdr.find(hi, s_hi);
+        if (f_hi && s_hi == UINT32_MAX) return UINT32_MAX;
+        if (f_lo && f_hi) return (s_lo == s_hi) ? s_lo : UINT32_MAX;
+        return f_lo ? s_lo : (f_hi ? s_hi : UINT32_MAX);
+    };
+
+    const auto worker = [&](int tid) {
+        try {
+            linked::IntegerPages::Reader rdr(*pe_map);
+            std::vector<pdetail::PeMateKeys> buf(CHUNK_RECS);
+            uint64_t loc_both = 0ULL, loc_diff = 0ULL;
+            auto& loc_cnt = th_cnt[static_cast<size_t>(tid)];
+            for (uint64_t ci; !failed.load(std::memory_order_relaxed) && (ci = next_chunk.fetch_add(1ULL, std::memory_order_relaxed)) < n_chunks;) {
+                const uint64_t r0 = ci * CHUNK_RECS;
+                const uint64_t nr = std::min<uint64_t>(CHUNK_RECS, pe_spool_count - r0);
+                linked::check(lit::pread_exact(pe_spool->fd, buf.data(), nr * sizeof(pdetail::PeMateKeys),
+                                               r0 * sizeof(pdetail::PeMateKeys)),
+                              "cannot read temporary PE mate keys");
+                for (uint64_t i = 0; i < nr; ++i) {
+                    const uint32_t s1 = resolve_mate(rdr, buf[i].a_lo, buf[i].a_hi);
+                    if (s1 >= ns) continue;
+                    const uint32_t s2 = resolve_mate(rdr, buf[i].b_lo, buf[i].b_hi);
+                    if (s2 >= ns) continue;
+                    ++loc_both;
+                    if (s1 != s2) ++loc_diff;
+                    ++loc_cnt[s1];
+                    ++loc_cnt[s2];
+                }
+            }
+            th_both[static_cast<size_t>(tid)] = loc_both;
+            th_diff[static_cast<size_t>(tid)] = loc_diff;
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!error) error = std::current_exception();
+            failed.store(true, std::memory_order_relaxed);
+        }
+    };
+    #ifdef _OPENMP
+    #pragma omp parallel num_threads(nt)
+    worker(omp_get_thread_num());
+    #else
+    worker(0);
+    #endif
+    stat_spill_bytes += pe_map->spill().off;
+    pe_spool.reset();
+    pe_map.reset();
+    if (error) std::rethrow_exception(error);
+    for (int t = 0; t < nt; ++t) {
+        pe_both_sp += th_both[static_cast<size_t>(t)];
+        pe_diff_sp += th_diff[static_cast<size_t>(t)];
+        for (uint32_t sp = 0; sp < ns; ++sp) pe_sp_cnt[sp] += th_cnt[static_cast<size_t>(t)][sp];
+    }
 }
 
 // The genomes whose centers may claim a read: all of a called species, and any with an observed private center.
 inline std::vector<uint8_t> SampleRun::found_genomes() const {
     std::vector<uint8_t> found(ng, 0U);
     for (uint32_t g = 0; g < ng; ++g) {
-        found[g] = sp_eval[idx.genomes[g].species_idx].called_species || ev.values[g].d > 0.0;
+        found[g] = sp_eval[idx.genomes[g].species_idx].called_species ? 2U : (ev.values[g].d > 0.0 ? 1U : 0U);
     }
     return found;
 }
@@ -2694,9 +2848,11 @@ inline int SampleRun::emit_reads(int threads) {
                     w.hits.clear();
                     uint32_t n_seeds = 0U;
                     for (const auto* v : {&ts.s1[k], &ts.s2[k]}) {
+                        for (const auto& s : *v) session.markers->sampler.dense.prefetch(s.hash);
                         for (const auto& s : *v) {
+                            const uint64_t kk = session.markers->sampler.key(s.hash);
                             uint32_t g = 0U;
-                            if (!linked::selected(s.hash) || !w.owner.find(s.hash >> KEY54_SHIFT, g) || g >= ng) continue;
+                            if (kk == linked::no_key || !w.owner.find(kk, g) || g >= ng) continue;
                             ++n_seeds;
                             const auto hit = std::find_if(w.hits.begin(), w.hits.end(), [g](const auto& h) { return h.first == g; });
                             if (hit == w.hits.end()) w.hits.emplace_back(g, 1U);
@@ -2752,23 +2908,7 @@ inline int SampleRun::report(int threads) {
         n_reads_micro -= add_uncls;
         n_reads_uncls += add_uncls;
     }
-    double tot_sp_bases = 0.0, tot_sp_copies = 0.0;
-    for (uint32_t sp = 0; sp < ns; ++sp) {
-        if (!sp_eval[sp].called_species) continue;
-        double sc = sp_abund_scale[sp];
-        tot_sp_bases += sp_em_bases[sp] * sc;
-        tot_sp_copies += (sp_em_bases[sp] * sc) / static_cast<double>(std::max<uint64_t>(1, idx.species[sp].rep_bp));
-    }
-    for (uint32_t sp = 0; sp < ns; ++sp) {
-        if (!sp_eval[sp].called_species) continue;
-        double sc = sp_abund_scale[sp];
-        double sb = sp_em_bases[sp] * sc;
-        double copies = sb / static_cast<double>(std::max<uint64_t>(1, idx.species[sp].rep_bp));
-        sp_eval[sp].seq_abund = (tot_sp_bases > 0.0) ? (sb / tot_sp_bases) : 0.0;
-        sp_eval[sp].tax_abund = (tot_sp_copies > 0.0) ? (copies / tot_sp_copies) : 0.0;
-    }
-    uint32_t n_called_species = 0U;
-    for (uint32_t sp = 0; sp < ns; ++sp) if (sp_eval[sp].called_species) ++n_called_species;
+    (void)threads;
     double tot_g_bases = 0.0, tot_g_copies = 0.0;
     uint32_t n_called_strains = 0U;
     for (uint32_t g = 0; g < ng; ++g) {
@@ -2933,80 +3073,7 @@ inline int SampleRun::report(int threads) {
     int amr_em_passes = 1;
     int amr_em_iterations = 1;
     bool amr_em_converged = true;
-    struct AmrRow {
-        uint32_t a = 0;
-        std::string sym;
-        bool called = false;
-        double cov_frac = 0.0;
-        double mean_depth = 0.0;
-        double est_reads = 0.0;
-        double est_ani = 0.0;
-        double q_val = 1.0;
-        uint64_t host_taxid = 0;
-        std::string host_name = "-";
-        uint64_t host_link_reads = 0;
-        double host_posterior = 0.0;
-        const char* linkage_class = "unlinked";
-    };
-    std::vector<AmrRow> amr_rows;
-    uint32_t n_called_amr = 0;
-    if (has_amr) {
-        double tot_called_bp = 0.0, sum_ref_bp = 0.0;
-        for (uint32_t g = 0; g < ng; ++g) {
-            sum_ref_bp += static_cast<double>(idx.genomes[g].genome_bp);
-            if (g_called[g]) tot_called_bp += static_cast<double>(idx.genomes[g].genome_bp);
-        }
-        const double mean_ref_bp = (ng > 0U) ? (sum_ref_bp / static_cast<double>(ng)) : static_cast<double>(rx_cat.total_bp);
-        const double mu_xtalk_per_bp = mu_xtalk /
-            std::max({tot_called_bp, mean_ref_bp, static_cast<double>(rx_cat.total_bp), 1000.0});
-        std::vector<rx::Call> rx_calls = rx_readout.run(
-            threads, mu_xtalk_per_bp, alpha_fdr, cfg.alpha_rank, amr_q_bp_eff);
-        if (!rx_calls.empty()) {
-            std::vector<double> pvs(rx_calls.size());
-            for (size_t i = 0; i < rx_calls.size(); ++i) {
-                pvs[i] = std::clamp(rx_calls[i].q_val, std::numeric_limits<double>::min(), 1.0);
-            }
-            const auto qvs = bh_fdr(pvs, std::max<size_t>(rx_calls.size(), na));
-            for (size_t i = 0; i < rx_calls.size(); ++i) {
-                rx_calls[i].q_val = std::max(std::numeric_limits<double>::min(), qvs[i]);
-                if (rx_calls[i].called && qvs[i] > alpha_fdr) rx_calls[i].called = false;
-            }
-        }
-        std::map<std::pair<uint32_t, std::string>, size_t> row_by_a;
-        for (auto& c : rx_calls) {
-            const uint32_t a = rx_cat.genes[c.gene].orig_idx;
-            if (a >= na) continue;
-            const std::pair<uint32_t, std::string> rk{a, c.name};
-            auto it = row_by_a.find(rk);
-            if (it == row_by_a.end()) {
-                row_by_a[rk] = amr_rows.size();
-                AmrRow ar;
-                ar.a = a;
-                ar.sym = std::move(c.name);
-                ar.called = c.called;
-                ar.cov_frac = std::clamp(c.coverage, 0.0, 1.0);
-                ar.mean_depth = c.depth;
-                ar.est_reads = static_cast<double>(c.reads);
-                ar.est_ani = std::clamp(c.identity, 0.0, 1.0);
-                ar.q_val = c.called ? c.q_val : 1.0;
-                amr_rows.push_back(std::move(ar));
-            } else {
-                auto& ar = amr_rows[it->second];
-                if (c.called && !ar.called) { ar.called = true; ar.sym = std::move(c.name); ar.q_val = c.q_val; }
-                else if (c.called) ar.q_val = std::min(ar.q_val, c.q_val);
-                ar.cov_frac = std::max(ar.cov_frac, std::clamp(c.coverage, 0.0, 1.0));
-                ar.mean_depth += c.depth;
-                ar.est_reads += static_cast<double>(c.reads);
-                ar.est_ani = std::max(ar.est_ani, std::clamp(c.identity, 0.0, 1.0));
-            }
-        }
-        for (const auto& ar : amr_rows) {
-            if (ar.called) ++n_called_amr;
-        }
-    }
-    // Project fragment-level (AMR allele EC, flanking species EC) counts onto called AMR alleles only,
-    // retaining fragments that uniquely identify a single called AMR allele so conserved regions shared
-    // across co-present alleles (e.g. aadA1/aadA2) never bleed one host's flanks onto another allele.
+    // Native AMR host-species attribution (AMR allele calls & called_sp_list settled in settle()).
     std::vector<uint8_t> amr_called_mask(na, 0U);
     for (const auto& ar : amr_rows) {
         if (ar.called && ar.a < na) amr_called_mask[ar.a] = 1U;
@@ -3053,39 +3120,26 @@ inline int SampleRun::report(int threads) {
     }
     for (uint32_t a = 0; a < na; ++a) amr_host_off[static_cast<size_t>(a) + 1U] += amr_host_off[a];
 
-    // Background-calibrated Bayesian host attribution over called species:
-    //   1) Expected per-species false-linkage background mu_bg(a, s) =
-    //      decoy false-chain rate + exact 2-end PE chimera rate:
-    //        gamma_hat = min(1, pe_diff_sp / (pe_both_sp * D_pe)),  D_pe = 1 - sum_k p_k^2,
-    //        mu_chim(a, s) = 2 * gamma_hat * a_raw_best[a] * pi_s,
-    //      where p_k is the exact marginal share of species k among mates entering pe_both_sp.
-    //   2) Primary host s* must clear Poisson Bayes factor >= MIN_LOG10_BF against mu_bg(a, s*); else unlinked.
-    //   3) Single-host host_linked vs ambiguous_host:
-    //      exact closed-form truncated-Uniform Beta Bayes factor on background-subtracted excess (e_best, e_other)
-    //      with off-host bleed ceiling e_max = 1 - AMR_MIN_ANI (0.10).
+    // Compute PE cross-species heterozygosity strictly over called species (identically 0 for < 2 called species).
     double d_pe_het = 0.0;
-    if (is_pe && pe_both_sp > 0ULL) {
-        const double inv_2n = 1.0 / (2.0 * static_cast<double>(pe_both_sp));
-        double sum_p_sq = 0.0;
-        for (uint32_t sp = 0; sp < ns; ++sp) {
-            if (pe_sp_cnt[sp] > 0ULL) {
-                const double p_sp = static_cast<double>(pe_sp_cnt[sp]) * inv_2n;
-                sum_p_sq += p_sp * p_sp;
+    if (is_pe && pe_both_sp > 0ULL && called_sp_list.size() >= 2U) {
+        uint64_t called_mates = 0ULL;
+        for (uint32_t sp : called_sp_list) called_mates += pe_sp_cnt[sp];
+        if (called_mates > 0ULL) {
+            const double inv_m = 1.0 / static_cast<double>(called_mates);
+            double sum_p_sq = 0.0;
+            for (uint32_t sp : called_sp_list) {
+                if (pe_sp_cnt[sp] > 0ULL) {
+                    const double p_sp = static_cast<double>(pe_sp_cnt[sp]) * inv_m;
+                    sum_p_sq += p_sp * p_sp;
+                }
             }
+            d_pe_het = std::max(0.0, 1.0 - sum_p_sq);
         }
-        d_pe_het = std::max(0.0, 1.0 - sum_p_sq);
     }
     const double gamma_chim_hat = (is_pe && pe_both_sp > 0ULL && d_pe_het > 0.0)
         ? std::min(1.0, static_cast<double>(pe_diff_sp) / (static_cast<double>(pe_both_sp) * d_pe_het))
         : 0.0;
-    // Exact Przyborowski-Wilenski Two-Poisson FWER + normalized O(1)-RAM Single-Host (H1) vs Multi-Host (H2) posterior.
-    std::vector<uint32_t> called_sp_list;
-    called_sp_list.reserve(n_called_species);
-    for (uint32_t sp = 0; sp < ns; ++sp) {
-        if (sp_eval[sp].called_species && sp_eval[sp].seq_abund > 0.0) {
-            called_sp_list.push_back(sp);
-        }
-    }
     std::vector<double> sp_w_buf(ns, 0.0);
     std::vector<uint64_t> sp_u_buf(ns, 0ULL);
     std::vector<uint32_t> sp_touched;
@@ -3143,7 +3197,7 @@ inline int SampleRun::report(int threads) {
         auto two_poisson_log_p = [&](uint64_t k_obs, double decoy_mu, double pi_sum) noexcept -> double {
             if (k_obs == 0ULL) return 0.0;
             const double mu_tot = decoy_mu + chim_base * pi_sum;
-            if (is_pe && pe_diff_sp > 0ULL && pe_both_sp > 0ULL && d_pe_het > 0.0) {
+            if (is_pe && pe_both_sp > 0ULL && d_pe_het > 0.0) {
                 const double r_chim = (2.0 * static_cast<double>(a_raw_best[ar.a]) * pi_sum) /
                                       (static_cast<double>(pe_both_sp) * d_pe_het);
                 if (r_chim > 0.0) {
@@ -3316,7 +3370,7 @@ inline int SampleRun::report(int threads) {
         sp_buf.push_back('\t');
         sp_buf += pdetail::fmt_f(ev.called_species ? ev.tax_abund : 0.0, 8, nan_cnt, inf_cnt);
         sp_buf.push_back('\t');
-        sp_buf += pdetail::fmt_f(sp_em_reads[sp], 2, nan_cnt, inf_cnt);
+        sp_buf += pdetail::fmt_f(ev.called_species ? sp_em_reads[sp] : 0.0, 2, nan_cnt, inf_cnt);
         sp_buf.push_back('\t');
         sp_buf += std::to_string(static_cast<uint64_t>(std::llround(ev.uniq_sp)));
         sp_buf.push_back('\t');
@@ -3411,7 +3465,7 @@ inline int SampleRun::report(int threads) {
         tx_buf.push_back('\t');
         tx_buf += pdetail::fmt_f(t_ab, 8, nan_cnt, inf_cnt);
         tx_buf.push_back('\t');
-        tx_buf += pdetail::fmt_f(ta.reads, 2, nan_cnt, inf_cnt);
+        tx_buf += pdetail::fmt_f(ta.called ? ta.reads : 0.0, 2, nan_cnt, inf_cnt);
         tx_buf.push_back('\t');
         tx_buf += pdetail::fmt_f(ani, 5, nan_cnt, inf_cnt);
         tx_buf.push_back('\t');
@@ -3705,7 +3759,27 @@ inline int profile_group(std::vector<ProfileConfig>& configs, std::vector<int>& 
             });
         }
     }
-    each([](SampleRun& r, int) { r.settle(); return lit::EXIT_OK; });
+    each([](SampleRun& r, int inner) { r.settle(inner); return lit::EXIT_OK; });
+    {
+        std::vector<size_t> pe_ids;
+        for (const auto i : live()) if (runs[i]->needs_pe_chimera()) pe_ids.push_back(i);
+        if (!pe_ids.empty()) {
+            linked::ReferenceTable table(*session.markers, session.stream_compact);
+            std::vector<std::vector<linked::IntegerPages::Pair>> pairs(static_cast<size_t>(std::max(1, threads)));
+            const auto nb = static_cast<uint32_t>(session.markers->dir.size());
+            linked::sweep(table, pe_ids.size(), threads, threads, budget, false, [&](uint32_t b, size_t s, int tid, auto bucket) {
+                auto& mine = pairs[static_cast<size_t>(tid)];
+                const auto& mask = runs[pe_ids[s]]->called_species_mask();
+                for (uint32_t i = b, stop = std::min(nb, b + linked::page_buckets); i < stop; ++i) {
+                    const auto& d = session.markers->dir[i];
+                    if (d.detail + d.shared + d.repeat == 0U) continue;
+                    linked::bucket_called_species(bucket(i), d, session.idx, session.markers->at, i, mask, mine);
+                    runs[pe_ids[s]]->pe_called_map().write(i, mine);
+                }
+            });
+            each([](SampleRun& r, int inner) { if (r.needs_pe_chimera()) r.resolve_pe_chimera(inner); return lit::EXIT_OK; });
+        }
+    }
     pdetail::trim_heap();
 
     if (any_reads) {
@@ -3713,19 +3787,20 @@ inline int profile_group(std::vector<ProfileConfig>& configs, std::vector<int>& 
         std::vector<std::vector<uint8_t>> found;
         for (const auto i : live()) {
             auto genomes = runs[i]->found_genomes();
-            if (std::find(genomes.begin(), genomes.end(), uint8_t{1}) == genomes.end()) continue;
+            if (std::all_of(genomes.begin(), genomes.end(), [](uint8_t x) { return x == 0U; })) continue;
             ids.push_back(i);
             found.push_back(std::move(genomes));
         }
         {
             linked::ReferenceTable table(*session.markers, session.stream_compact);
             std::vector<std::vector<linked::IntegerPages::Pair>> pairs(static_cast<size_t>(std::max(1, threads)));
+            const auto nb = static_cast<uint32_t>(session.markers->dir.size());
             linked::sweep(table, ids.size(), threads, threads, budget, false, [&](uint32_t b, size_t s, int tid, auto bucket) {
                 auto& mine = pairs[static_cast<size_t>(tid)];
-                for (uint32_t i = b, stop = std::min(linked::buckets, b + linked::page_buckets); i < stop; ++i) {
+                for (uint32_t i = b, stop = std::min(nb, b + linked::page_buckets); i < stop; ++i) {
                     const auto& d = session.markers->dir[i];
                     if (d.detail + d.shared == 0U) continue;
-                    linked::bucket_owners(bucket(i), d, session.idx, found[s], mine);
+                    linked::bucket_owners(bucket(i), d, session.idx, session.markers->at, i, found[s], mine);
                     runs[ids[s]]->owner_map().write(i, mine);
                 }
             });

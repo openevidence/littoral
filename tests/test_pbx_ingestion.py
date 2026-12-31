@@ -672,3 +672,67 @@ def test_pbx_hostile_total_nnz_raises_pbx_error_not_memory_error(tmp_path: Path)
     with PbxReader(p_gene) as r:
         with pytest.raises(PbxError):
             r.read_counts_csr_arrays(force_gene_fallback=True)
+
+
+def test_pbx_deflate_bomb_prealloc_dos_rejected(tmp_path: Path):
+    """Crafted <=2 KB .pbx claiming raw_size > 1032x comp_size / nnz=10^9 rejects in <50 ms before allocating."""
+    import time
+    from littoral._pbx import _decompress, CODEC_DEFLATE
+
+    c_obj = zlib.compressobj(level=9, wbits=-15)
+    tiny = c_obj.compress(b"A" * 64) + c_obj.flush()
+    t0 = time.monotonic()
+    with pytest.raises(PbxError, match=r"impossible|1032x"):
+        _decompress(tiny, CODEC_DEFLATE, 1 << 30)
+    assert (time.monotonic() - t0) < 0.05
+
+    # Full <=2 KB .pbx file with large matrix dims so nnz=10^9 passes n_cells*n_genes yet violates RFC-1951 1032x bound
+    samples = ["s0", "s1"]
+    taxa = ["g0", "g1"]
+    mat = np.array([[1.0, 0.0], [0.0, 2.0]], dtype=np.float32)
+    base_pbx = tmp_path / "base_bomb.pbx"
+    _write_synthetic_pbx(base_pbx, mat, samples, taxa)
+    hdr_s = struct.Struct("<8sHHIQIIIIIIQII")
+    raw_bytes = bytearray(base_pbx.read_bytes())
+    h = list(hdr_s.unpack_from(raw_bytes, 0))
+    dir_off, dir_len = int(h[6]), int(h[7])
+    directory = json.loads(zlib.decompress(bytes(raw_bytes[dir_off : dir_off + dir_len]), -15).decode("utf-8"))
+    for k_tab in ("cells", "genes"):
+        directory["counts"][k_tab]["codec"] = CODEC_DEFLATE
+        directory["counts"][k_tab]["start"] = [0, 100000]
+        directory["counts"][k_tab]["offset"] = [0]
+        directory["counts"][k_tab]["crc"] = [0]
+        directory["counts"][k_tab]["values"] = [10**9]
+        directory["counts"][k_tab]["size"] = [len(tiny)]
+        directory["counts"][k_tab]["raw"] = [4 * 100000 + 3 * 10**9]
+    d_raw = json.dumps(directory, separators=(",", ":")).encode("utf-8")
+    co = zlib.compressobj(level=6, wbits=-15)
+    d_cmp = co.compress(d_raw) + co.flush()
+    body = bytes(raw_bytes[int(h[10]) :])
+    new_data_off = HEADER_LENGTH + len(d_cmp)
+    out = bytearray(new_data_off + len(body))
+    out[HEADER_LENGTH:new_data_off] = d_cmp
+    out[new_data_off:] = body
+    nh = list(h)
+    nh[4] = 100000  # n_cells
+    nh[5] = 100000  # n_genes
+    nh[6] = HEADER_LENGTH
+    nh[7] = len(d_cmp)
+    nh[8] = len(d_raw)
+    nh[9] = zlib.crc32(d_cmp) & 0xFFFFFFFF
+    nh[10] = new_data_off
+    nh[11] = len(out)
+    nh[12] = new_data_off
+    nh[13] = 0
+    nh[13] = zlib.crc32(hdr_s.pack(*nh)[: HEADER_LENGTH - 4]) & 0xFFFFFFFF
+    hdr_s.pack_into(out, 0, *nh)
+    bomb_p = tmp_path / "bomb_1kb.pbx"
+    bomb_p.write_bytes(bytes(out))
+    assert bomb_p.stat().st_size <= 2048
+    t1 = time.monotonic()
+    with PbxReader(bomb_p) as r:
+        with pytest.raises(PbxError, match=r"impossible|1032x"):
+            r.read_counts_csr_arrays(force_gene_fallback=False)
+        with pytest.raises(PbxError, match=r"impossible|1032x"):
+            r.read_counts_csr_arrays(force_gene_fallback=True)
+    assert (time.monotonic() - t1) < 0.05

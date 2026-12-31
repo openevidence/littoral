@@ -475,3 +475,162 @@ def test_dominant_species_chimera_null_stays_unlinked(tmp_path: Path):
     rows = {l.split("\t")[0]: l.split("\t") for l in (od / "amr.tsv").read_text().splitlines()[1:]}
     assert rows["blaX"][2] == "1", rows
     assert rows["blaX"][12] == "unlinked" and rows["blaX"][8] == "0", f"Chimera null false host call: {rows['blaX']}"
+
+
+def test_pe_zero_chimera_conditional_binomial_blocks_false_host_link(tmp_path: Path):
+    """GitHub #38: when pe_both_sp > 0 and d_pe_het > 0 (2+ called species) with pe_diff_sp == 0,
+    the exact Przyborowski-Wilenski conditional binomial test must evaluate over called-species
+    exposure T2 = pe_both_sp * D_pe (never plugging in gamma_chim = 0, and never inflating pe_both_sp
+    from an uncalled third species hotspot)."""
+    rng = random.Random(38038)
+    sp_a = "".join(rng.choices("ACGT", k=180_000))
+    sp_b = "".join(rng.choices("ACGT", k=180_000))
+    sp_c = "".join(rng.choices("ACGT", k=180_000))  # uncalled 3rd species with a 5 kb hotspot
+    amr = "".join(rng.choices("ACGT", k=1000))
+    (tmp_path / "a.fa").write_text(f">chrA\n{sp_a}\n")
+    (tmp_path / "b.fa").write_text(f">chrB\n{sp_b}\n")
+    (tmp_path / "c.fa").write_text(f">chrC\n{sp_c}\n")
+    (tmp_path / "amr.fa").write_text(f">blaCHIM-1\n{amr}\n")
+    (tmp_path / "tax.tsv").write_text(
+        "taxid\tparent_taxid\trank\tname\n1\t1\tno rank\troot\n"
+        "10\t1\tfamily\tFA\n100\t10\tgenus\tGA\n1001\t100\tspecies\tSpA\n"
+        "20\t1\tfamily\tFB\n200\t20\tgenus\tGB\n2001\t200\tspecies\tSpB\n"
+        "30\t1\tfamily\tFC\n300\t30\tgenus\tGC\n3001\t300\tspecies\tSpC\n"
+    )
+    (tmp_path / "man.tsv").write_text(
+        "genome_id\tpath\ttaxid\tspecies_taxid\tgenus_taxid\tfamily_taxid\tgroup\tgenome_bp\torganism_name\n"
+        f"gA\t{tmp_path/'a.fa'}\t1001\t1001\t100\t10\tbacteria\t{len(sp_a)}\tSpA\n"
+        f"gB\t{tmp_path/'b.fa'}\t2001\t2001\t200\t20\tbacteria\t{len(sp_b)}\tSpB\n"
+        f"gC\t{tmp_path/'c.fa'}\t3001\t3001\t300\t30\tbacteria\t{len(sp_c)}\tSpC\n"
+    )
+    ix = tmp_path / "idx38.lit"
+    bin_p = _bin()
+    subprocess.run([bin_p, "build", "--manifest", str(tmp_path / "man.tsv"), "--taxonomy", str(tmp_path / "tax.tsv"),
+                    "--amr", str(tmp_path / "amr.fa"), "--out", str(ix), "--threads", "2"], check=True, capture_output=True)
+    RC = str.maketrans("ACGT", "TGCA")
+    def rc(s): return s.translate(RC)[::-1]
+    r1s, r2s = [], []
+    # Two called species (80 pairs each => D_pe ~ 0.5, pe_diff_sp == 0)
+    for i in range(80):
+        o = (i * 2100) % 170_000
+        r1s.append(f"@a{i}\n{sp_a[o:o+150]}\n+\n{'I'*150}\n"); r2s.append(f"@a{i}\n{rc(sp_a[o+200:o+350])}\n+\n{'I'*150}\n")
+        r1s.append(f"@b{i}\n{sp_b[o:o+150]}\n+\n{'I'*150}\n"); r2s.append(f"@b{i}\n{rc(sp_b[o+200:o+350])}\n+\n{'I'*150}\n")
+    # 5,000 concordant pairs piled into a 5 kb hotspot of uncalled SpC (must NOT inflate pe_both_sp!)
+    for i in range(5000):
+        o = 10_000 + (i * 7) % 4500
+        r1s.append(f"@u{i}\n{sp_c[o:o+150]}\n+\n{'I'*150}\n"); r2s.append(f"@u{i}\n{rc(sp_c[o+200:o+350])}\n+\n{'I'*150}\n")
+    # High-depth unlinked AMR gene (600 pairs) + 14 spurious chimeric AMR <-> SpB pairs
+    for i in range(600):
+        o = (i * 11) % 650
+        r1s.append(f"@m{i}\n{amr[o:o+150]}\n+\n{'I'*150}\n"); r2s.append(f"@m{i}\n{rc(amr[o+180:o+330])}\n+\n{'I'*150}\n")
+    for i in range(14):
+        oa = 40 + (i * 53) % 750
+        ob = 5000 + i * 11000
+        r1s.append(f"@c{i}\n{amr[oa:oa+150]}\n+\n{'I'*150}\n"); r2s.append(f"@c{i}\n{rc(sp_b[ob:ob+150])}\n+\n{'I'*150}\n")
+    (tmp_path / "q1.fq").write_text("".join(r1s))
+    (tmp_path / "q2.fq").write_text("".join(r2s))
+    od = tmp_path / "out38"
+    subprocess.run([bin_p, "profile", "--index", str(ix), "--r1", str(tmp_path / "q1.fq"), "--r2", str(tmp_path / "q2.fq"),
+                    "--out-dir", str(od), "--threads", "2"], check=True, capture_output=True)
+    sp_rows = {l.split("\t")[0]: l.split("\t") for l in (od / "species.tsv").read_text().splitlines()[1:]}
+    assert sp_rows["1001"][2] == "1" and sp_rows["2001"][2] == "1" and sp_rows["3001"][2] == "0", sp_rows
+    rows = {l.split("\t")[0]: l.split("\t") for l in (od / "amr.tsv").read_text().splitlines()[1:]}
+    assert rows["blaCHIM-1"][2] == "1", rows
+    assert rows["blaCHIM-1"][12] == "unlinked", f"Expected unlinked under called-species conditional binomial, got {rows['blaCHIM-1']}"
+
+
+def test_dominant_species_clean_pe_host_linkage_scales_with_depth(tmp_path: Path):
+    """Uncapped called-species PE exposure keeps chromosomal AMR host linkage powered on clean
+    zero-chimera 99:1 and 99.5:0.5 dominant-species metagenomes."""
+    rng = random.Random(20261230)
+    amr = "".join(rng.choices("ACGT", k=1500))
+    sp_a_raw = "".join(rng.choices("ACGT", k=300_000))
+    sp_a = sp_a_raw[:150_000] + amr + sp_a_raw[150_000:]
+    sp_b = "".join(rng.choices("ACGT", k=300_000))
+    (tmp_path / "a.fa").write_text(f">chrA\n{sp_a}\n")
+    (tmp_path / "b.fa").write_text(f">chrB\n{sp_b}\n")
+    (tmp_path / "amr.fa").write_text(f">blaDOM-1\n{amr}\n")
+    (tmp_path / "tax.tsv").write_text(
+        "taxid\tparent_taxid\trank\tname\n1\t1\tno rank\troot\n"
+        "10\t1\tfamily\tFA\n100\t10\tgenus\tGA\n1001\t100\tspecies\tSpA\n"
+        "20\t1\tfamily\tFB\n200\t20\tgenus\tGB\n2001\t200\tspecies\tSpB\n"
+    )
+    (tmp_path / "man.tsv").write_text(
+        "genome_id\tpath\ttaxid\tspecies_taxid\tgenus_taxid\tfamily_taxid\tgroup\tgenome_bp\torganism_name\n"
+        f"gA\t{tmp_path/'a.fa'}\t1001\t1001\t100\t10\tbacteria\t{len(sp_a)}\tSpA\n"
+        f"gB\t{tmp_path/'b.fa'}\t2001\t2001\t200\t20\tbacteria\t{len(sp_b)}\tSpB\n"
+    )
+    ix = tmp_path / "dom.lit"
+    bin_p = _bin()
+    subprocess.run([bin_p, "build", "--manifest", str(tmp_path / "man.tsv"), "--taxonomy", str(tmp_path / "tax.tsv"),
+                    "--amr", str(tmp_path / "amr.fa"), "--out", str(ix), "--threads", "2"], check=True, capture_output=True)
+    RC = str.maketrans("ACGT", "TGCA")
+    def rc(s): return s.translate(RC)[::-1]
+    for tag, n_a, n_b in (("99_1", 50_000, 500), ("995_05", 100_000, 500)):
+        r1s, r2s = [], []
+        for i in range(n_a):
+            o = rng.randrange(len(sp_a) - 350)
+            r1s.append(f"@a{i}\n{sp_a[o:o+150]}\n+\n{'I'*150}\n")
+            r2s.append(f"@a{i}\n{rc(sp_a[o+200:o+350])}\n+\n{'I'*150}\n")
+        for i in range(n_b):
+            o = rng.randrange(sp_b.__len__() - 350)
+            r1s.append(f"@b{i}\n{sp_b[o:o+150]}\n+\n{'I'*150}\n")
+            r2s.append(f"@b{i}\n{rc(sp_b[o+200:o+350])}\n+\n{'I'*150}\n")
+        q1 = tmp_path / f"{tag}_1.fq"
+        q2 = tmp_path / f"{tag}_2.fq"
+        q1.write_text("".join(r1s))
+        q2.write_text("".join(r2s))
+        od = tmp_path / f"out_{tag}"
+        subprocess.run([bin_p, "profile", "--index", str(ix), "--r1", str(q1), "--r2", str(q2),
+                        "--out-dir", str(od), "--threads", "2"], check=True, capture_output=True)
+        rows = {l.split("\t")[0]: l.split("\t") for l in (od / "amr.tsv").read_text().splitlines()[1:]}
+        assert rows["blaDOM-1"][2] == "1", rows
+        assert rows["blaDOM-1"][12] == "host_linked" and rows["blaDOM-1"][8] == "1001", rows["blaDOM-1"]
+        assert float(rows["blaDOM-1"][11]) > 0.999, rows["blaDOM-1"]
+
+    # Also verify integrated prophage / short-plasmid bystander handling when a short virus (< 165 kb)
+    # sharing a 3 kb prophage segment with SpBac is co-called (in both manifest genome orderings):
+    # shared dense landmarks must map to UINT32_MAX (never exclusively to SpVir), keeping pe_diff_sp == 0!
+    rng_p = random.Random(99991)
+    prophage = "".join(rng_p.choices("ACGT", k=3000))
+    vir_tail = "".join(rng_p.choices("ACGT", k=2000))
+    sp_vir = prophage + vir_tail  # 5.0 kb short virus (< 9.2 kb -> 100% 1/9 bp dense landmarks)
+    bac_raw = "".join(rng_p.choices("ACGT", k=250_000))
+    sp_bac = bac_raw[:80_000] + prophage + bac_raw[80_000:180_000] + amr + bac_raw[180_000:]  # 254.5 kb >= 165 kb
+    (tmp_path / "bac.fa").write_text(f">chrBac\n{sp_bac}\n")
+    (tmp_path / "vir.fa").write_text(f">chrVir\n{sp_vir}\n")
+    (tmp_path / "tax_pv.tsv").write_text(
+        "taxid\tparent_taxid\trank\tname\n1\t1\tno rank\troot\n"
+        "10\t1\tfamily\tFBac\n100\t10\tgenus\tGBac\n1001\t100\tspecies\tSpBac\n"
+        "20\t1\tfamily\tFVir\n200\t20\tgenus\tGVir\n2001\t200\tspecies\tSpVir\n"
+    )
+    r1_pv, r2_pv = [], []
+    for i in range(60_000):
+        o = rng_p.randrange(len(sp_bac) - 500)
+        r1_pv.append(f"@pb{i}\n{sp_bac[o:o+150]}\n+\n{'I'*150}\n")
+        r2_pv.append(f"@pb{i}\n{rc(sp_bac[o+350:o+500])}\n+\n{'I'*150}\n")
+    for i in range(200):
+        o = rng_p.randrange(len(sp_vir) - 500)
+        r1_pv.append(f"@pv{i}\n{sp_vir[o:o+150]}\n+\n{'I'*150}\n")
+        r2_pv.append(f"@pv{i}\n{rc(sp_vir[o+350:o+500])}\n+\n{'I'*150}\n")
+    q1_pv = tmp_path / "pv_1.fq"
+    q2_pv = tmp_path / "pv_2.fq"
+    q1_pv.write_text("".join(r1_pv))
+    q2_pv.write_text("".join(r2_pv))
+    row_bac = f"gBac\t{tmp_path/'bac.fa'}\t1001\t1001\t100\t10\tbacteria\t{len(sp_bac)}\tSpBac\n"
+    row_vir = f"gVir\t{tmp_path/'vir.fa'}\t2001\t2001\t200\t20\tviral\t{len(sp_vir)}\tSpVir\n"
+    for ord_tag, man_rows in (("bac_first", row_bac + row_vir), ("vir_first", row_vir + row_bac)):
+        man_pv = tmp_path / f"man_{ord_tag}.tsv"
+        man_pv.write_text("genome_id\tpath\ttaxid\tspecies_taxid\tgenus_taxid\tfamily_taxid\tgroup\tgenome_bp\torganism_name\n" + man_rows)
+        ix_pv = tmp_path / f"pv_{ord_tag}.lit"
+        subprocess.run([bin_p, "build", "--manifest", str(man_pv), "--taxonomy", str(tmp_path / "tax_pv.tsv"),
+                        "--amr", str(tmp_path / "amr.fa"), "--out", str(ix_pv), "--threads", "2"], check=True, capture_output=True)
+        od_pv = tmp_path / f"out_pv_{ord_tag}"
+        subprocess.run([bin_p, "profile", "--index", str(ix_pv), "--r1", str(q1_pv), "--r2", str(q2_pv),
+                        "--out-dir", str(od_pv), "--threads", "2"], check=True, capture_output=True)
+        sp_pv = {l.split("\t")[0]: l.split("\t") for l in (od_pv / "species.tsv").read_text().splitlines()[1:]}
+        assert sp_pv["1001"][2] == "1" and sp_pv["2001"][2] == "1", (ord_tag, sp_pv)
+        ar_pv = {l.split("\t")[0]: l.split("\t") for l in (od_pv / "amr.tsv").read_text().splitlines()[1:]}
+        assert ar_pv["blaDOM-1"][2] == "1", ar_pv
+        assert ar_pv["blaDOM-1"][12] == "host_linked" and ar_pv["blaDOM-1"][8] == "1001", (ord_tag, ar_pv["blaDOM-1"])
+        assert float(ar_pv["blaDOM-1"][11]) > 0.999, (ord_tag, ar_pv["blaDOM-1"])

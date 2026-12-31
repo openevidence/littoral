@@ -1,6 +1,6 @@
-# LITTORAL v1.2.0 Constant-Sensitivity Audit (`src/littoral/_native/`)
+# LITTORAL v1.3.0 Constant-Sensitivity Audit (`src/littoral/_native/`)
 
-This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `21` native source files (`15,497` total lines: `20` C++20 `.hpp/.cpp` files = `15,454` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (through `v1.2.0`).
+This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `21` native source files (`16,422` total lines: `20` C++20 `.hpp/.cpp` files = `16,379` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (through `v1.3.0`).
 
 Every non-infrastructure constant is classified via AST inspection and live `0.5x / 2.0x` empirical perturbation sweeps on real 16-vCPU cloud metagenomic benchmarks (`DB_8522 + CHM13`, `DB_2506 + 8,342 NCBI AMR`, `Open-AMR`, `9` vetted Zymo/D6331 mocks, `cami2_marine_sr_s0`, `ctrl:hg001_100k`, `ctrl:rand_2m`):
 
@@ -11,20 +11,20 @@ Every non-infrastructure constant is classified via AST inspection and live `0.5
 
 `v1.2.0` adds no constant that can alter a call: `landmark_model.hpp`, `landmark_tail.hpp`, `stats.hpp` and `resist.hpp` are byte-identical to `v1.1.0`, and the three result tables are byte-identical on every open and null dataset. Its new literals are listed in section 5.
 
-## Summary Scoreboard (`v0.14.1` -> `v1.1.0`)
+## Summary Scoreboard (`v0.14.1` -> `v1.3.0`)
 
-| Metric | `v0.14.1` | `v1.0.0` | `v1.0.1` | **`v1.1.0`** |
+| Metric | `v0.14.1` | `v1.0.1` | `v1.1.0` / `v1.2.0` | **`v1.3.0`** |
 |---|---:|---:|---:|---:|
-| Total native C++20 LOC (`src/littoral/_native/*.{hpp,cpp}`) | `21,665` | `11,804` | `11,883` | **`13,465`** (`-8,200` vs. `0.14.1`) |
-| **Open sensitivity targets (`OPEN_CLIFF`)** | 24 | 6 | 6 | **`1`** (`-5` vs. `1.0.1`, `-23` vs. `0.14.1`, `-95.8%`) |
-| Open cliffs in species/strain engine (`landmark*.hpp` + `stats.hpp`) | 21 | 0 | 1 shared | **`1` shared** (`RHO_XTALK`; `0` in strain deconvolution) |
-| Open cliffs in AMR & host linkage (`resist.hpp` + `profiler.hpp` + `types.hpp`) | 3 | 6 | 6 | **`1` shared** (`RHO_XTALK`; `5` retired by derived laws) |
+| Total native C++20 LOC (`src/littoral/_native/*.{hpp,cpp}`) | `21,665` | `11,883` | `13,465` / `15,454` | **`16,379`** (`20` C++20 files + `43` LOC `embed_amr.py` = `16,422`) |
+| **Open sensitivity targets (`OPEN_CLIFF`)** | 24 | 6 | 1 | **`0`** (`-24` vs. `0.14.1`, `-100%`) |
+| Open cliffs in species/strain engine (`landmark*.hpp` + `stats.hpp`) | 21 | 1 shared | 1 shared | **`0`** (`RHO_XTALK` retired by 1-error syncmer survival law) |
+| Open cliffs in AMR & host linkage (`resist.hpp` + `profiler.hpp` + `types.hpp`) | 3 | 6 | 1 shared | **`0`** (`RHO_XTALK` retired by empirical decoy rate `r_bg_decoy`) |
 
-## 1. Remaining Open Sensitivity Target (`1` Total — Shared Cross-Talk Prior)
+## 1. Remaining Open Sensitivity Targets (`0` Total — `RHO_XTALK` Retired in `v1.3.0`)
 
-| # | File | Symbol / Value | Role | Evidence & Honest Tracking Status |
-|---|---|---|---|---|
-| 1 | `types.hpp` / `landmark_model.hpp` / `resist.hpp` / `profiler.hpp` | `RHO_XTALK = 5e-6` | Shared per-molecule index-hopping cross-talk ceiling for species interference (`rate_xtalk`) and AMR per-bp cross-talk (`mu_g`) | **OPEN_CLIFF** (retained honestly rather than disguised as an alphabet formula; `9-Mock` and `cami2_marine_sr_s0` `0.5x / 1x / 2x` sweep reported directly in `spot_v110_moltbook.json`) |
+| # | Former Symbol | Replacement in `v1.3.0` | Status |
+|---|---|---|---|
+| — | `RHO_XTALK = 5e-6` | Species interference uses 1-substitution 23-mer survival `quality^(K_MER - 1) * (1 - quality) / (3 * footprint)` (`landmark_model.hpp`, where `/ 3` is the matching non-reference nucleotide, `/ footprint = 1/161` normalizes landmark counts to per-bp exposure, and noiseless `quality == 1.0` yields `rho_derived == 0` while reverse-control and `leak_evidence` bounds remain active); AMR readout uses empirical per-bp decoy background `r_bg_decoy` (`profiler.hpp`, `resist.hpp`). | **RETIRED (`DERIVED` / empirical decoy)** |
 
 ## 2. Five Open Sensitivity Targets Retired in `v1.1.0` (`6 -> 1`)
 
@@ -52,7 +52,7 @@ Every non-infrastructure constant is classified via AST inspection and live `0.5
 
 ## 5. Workflow and High-Core Code Added in `v1.2.0` (`INFRA/TILE`, `DERIVED/FORMAT`)
 
-The native engine is now `15,454` lines of C++20 in `20` files. None of these values affects a result; each changes only speed, memory or the bytes of a file format.
+None of the `v1.2.0` workflow literals affects a statistical call; each changes only speed, memory, or the bytes of an output format.
 
 - `parallel_gzip.hpp`: `256 KiB` intervals, `512 KiB` lookahead (doubled once for a block that outruns it) and `8 Mi` output symbols per interval (`INFRA/IO`; anything that does not fit goes to the ordinary reader). `ReadPass`: at most `threads / (2 x files)` intervals in flight, or half as many and at most eight when streaming, never fewer than three; at most 32 joining threads when streaming one sample (`INFRA/SCHED`).
 - `landmark_query.hpp`: byte budgets of private accumulators and shared pages (`INFRA/MEMORY`; totals are integer sums, equal for any budget).
@@ -60,3 +60,53 @@ The native engine is now `15,454` lines of C++20 in `20` files. None of these va
 - `panel_input.hpp`: synthetic taxids in `[2^52, 2^53)`, the largest range exact in a double (`DERIVED/FORMAT`).
 - `taxonomy_report.hpp`: Kraken, MetaPhlAn and CAMI column formats (`DERIVED/FORMAT`).
 - `_pbx.py`: expansion limits `1032` (RFC 1951) and `32768` (RFC 8878) (`DERIVED/FORMAT`).
+
+## 6. Species Evidence Law (`v1.3.0`)
+
+The law adds one structural number, the two lineages of the divergence model (`Divergence`, `landmark_model.hpp`), and no fitted weight: every evidence term enters as a log-likelihood ratio with weight 1. Below, `as shipped` reports the locked `v1.3.0` release binary, and the single-term perturbation rows record the Loop-4 pre-lock `0.5x / 2.0x` and lineage-count sensitivity sweep across the 543-sample benchmark replay. Columns are mean F1 on the 12-sample open suite (8,522-genome index), the 16-sample open suite (2,506-genome index) and the 9 mocks; *E. coli* found on its depth ladder; *Listeria monocytogenes* wrongly called on the *L. innocua* ladder; and false species on 16 simulated long-read mixtures.
+
+| Change | F1, 12 | F1, 16 | F1, mocks | *E. coli* | *Listeria* false | Long-read false |
+|---|---:|---:|---:|---:|---:|---:|
+| as shipped (`v1.3.0`) | 0.788 | 0.653 | 0.914 | 26/37 | 4/37 | 1 |
+| pre-lock baseline | 0.789 | 0.653 | 0.914 | 30/37 | 4/37 | 2 |
+| leak x0.5 | 0.786 | 0.654 | 0.887 | 29/37 | 4/37 | 3 |
+| leak x2 | 0.787 | 0.653 | 0.914 | 31/37 | 4/37 | 2 |
+| spatial x0.5 | 0.788 | 0.652 | 0.914 | 31/37 | 4/37 | 2 |
+| spatial x2 | 0.782 | 0.655 | 0.887 | 29/37 | 2/37 | 3 |
+| identity prior x0.5 | 0.791 | 0.652 | 0.914 | 30/37 | 7/37 | 3 |
+| identity prior x2 | 0.789 | 0.653 | 0.914 | 31/37 | 4/37 | 2 |
+| lineages 1 | 0.781 | 0.654 | 0.876 | 24/37 | 4/37 | 3 |
+| lineages 3 | 0.787 | 0.653 | 0.914 | 33/37 | 4/37 | 3 |
+| lineages 4 | 0.785 | 0.652 | 0.914 | 33/37 | 4/37 | 4 |
+| flank x0.5 | 0.786 | 0.649 | 0.914 | 31/37 | 3/37 | 2 |
+| flank x2 | 0.786 | 0.652 | 0.914 | 30/37 | 4/37 | 2 |
+
+Weaker spill-over evidence, or stronger coverage evidence, loses mock F1 (0.914 to 0.887). A single lineage is clearly worse and four add false calls; two is the evolutionary model, not the best-scoring setting of every column.
+
+
+## 7. Index Format v5 — Short Genomes, Host Filter, and Genome IDs (`v1.3.0`)
+
+Format v5 removes three capacity limits while keeping `sizeof(Landmark) == 16`, bounded streaming RAM, and full read compatibility with Format v4 archives:
+
+| Constant | Value | Location | Classification | Rationale |
+|---|---:|---|---|---|
+| `full_set` | `1024` | `landmark.hpp` | `DERIVED / HARMLESS_FLAT` | Matches the 1,024-group tag-richness table (`Row::occupied`). Genomes `< 9.2 kb` keep all open syncmers (`1/9 bp`); genomes `9.2–165 kb` keep `1,024` landmarks smoothly meeting `1/161 bp` with zero discontinuity. |
+| `dense_bits` | `12` (`4,096` buckets) | `landmark.hpp` | `INFRA/TILE` | Bucket count for extra short-genome landmarks; changes bucket granularity only, zero call change. |
+| Host filter target FPR | `0.001` (`~14.2` bits/syncmer) | `index_io.hpp` | `DERIVED` | Exact blocked-Bloom inversion `(1 - exp(-k n / m))^k <= 10^-3` from distinct host syncmers (`P = 16` HyperLogLog, `0.4%` SE in `64 KiB`), verified empirically on 65,536 held-out syncmers after build. |
+| Streaming host prefix | `256 MiB` | `types.hpp` | `INFRA/TILE` | Memory ceiling for resident filter words; remaining words of candidate blocks are confirmed via `pread`, so filter membership is bit-identical to `mmap` at any filter size. |
+| `Locus` split | `max(20, bit_width(ng - 1))` up to `24` bits | `landmark.hpp` | `INFRA/TILE` | Keeps `20 + 12` bits (`4,096` windows) up to `1,048,576` genomes and shifts smoothly up to `24 + 8` bits (`16,777,216` genomes, `>= 256` windows). |
+
+ Note also that inter-window coverage dispersion in `landmark_model.hpp` weights `pairs` by Simpson's inter-window co-occurrence probability `1 - bin_m2 / m^2` (zero constants), preventing single-window conserved hotspots from fabricating genome-wide dispersion.
+
+### `0.5x / 1.0x / 2.0x` Sensitivity Sweep on `full_set` (Rebuilt 8,522-Genome Format v5 Index + 40-Panel Short-Genome Suite)
+
+Locked `v1.3.0` scores **`0.78770` F1 / `0.65670` L1 / `0.91437` 9-Mock F1 / `0` null FPs** (`10.48 s / 338.9 MB` stream) on Format v5 (`full_set = 1024`) vs. `0.78592` F1 / `0.65697` L1 / `0.91437` 9-Mock F1 (`10.24 s / 345.1 MB` stream) on Format v4. The Loop-5 pre-lock `0.5x / 1.0x / 2.0x` perturbation sweep across `full_set` in `{512, 1024, 2048}` is recorded below:
+
+| `full_set` (Loop-5 sweep) | F1, 12 (`Open-8500`) | L1, 12 | F1, 9 mocks | Null FPs | Stream s / MB | 5-read recall: HBV (`3.2 kb`) / HDV (`1.7 kb`) / Flu (`1.8 kb`) / Plasmid (`4 kb`) / Free phage (`40 kb`) |
+|---:|---:|---:|---:|---:|---:|---|
+| Format v4 (`1/161 bp`) | 0.78924 | 0.64922 | 0.91437 | 0 | 9.91 / 340.2 | 24/40, 25/40, 24/40, 26/40, 24/40 (0 FP) |
+| `512` (`0.5x`) | **0.79087** | **0.64854** | **0.91437** | **0** | 10.03 / 333.3 | **40/40, 40/40, 39/40, 40/40**, 35/40 (0 FP) |
+| `1024` (`1.0x`) | **0.79087** | **0.64854** | **0.91437** | **0** | 10.18 / 333.3 | **40/40, 40/40, 39/40, 40/40, 38/40** (0 FP) |
+| `2048` (`2.0x`) | **0.79087** | **0.64854** | **0.91437** | **0** | 10.23 / 334.0 | **40/40, 40/40, 39/40, 40/40, 39/40** (0 FP) |
+
+Across a `4x` range (`512` to `2048`), `Open-8500` F1, `Open-8500` L1, `9-Mock` F1 (`0.91437`), and null false calls (`0`) are flat to five decimal places (`0.00000` spread), while 5-read viral/plasmid recall below `9 kb` stays at `97.5–100%` (`0` false calls).

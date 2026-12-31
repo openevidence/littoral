@@ -15,7 +15,7 @@
 #define LITTORAL_MAX_AMR_KEYS ((1ULL << 48) - 1ULL)
 #endif
 #ifndef LITTORAL_MAX_ENTITIES
-#define LITTORAL_MAX_ENTITIES (static_cast<uint64_t>(0xFFFFFFU))
+#define LITTORAL_MAX_ENTITIES (1ULL << 24)
 #endif
 #ifndef LITTORAL_MAX_GENOME_VIRT_BP
 #define LITTORAL_MAX_GENOME_VIRT_BP ((1ULL << 25) << 12)
@@ -185,10 +185,9 @@ inline bool parse_and_validate_index_header(int fd, uint64_t file_size, const st
     out.body_end = file_size - sizeof(IDX_END_MAGIC);
     if (fmt_ver >= 1U && fmt_ver < FORMAT_VERSION_V4) {
         err = "legacy Format v" + std::to_string(fmt_ver) +
-              " index detected; rebuild with 'littoral build' in LITTORAL 1.0.0 for the 10x-smaller single-file Format v4 index";
+              " index detected; rebuild with 'littoral build' in LITTORAL 1.0.0 for the 10x-smaller single-file index";
         return false;
-    } else if (fmt_ver == FORMAT_VERSION_V4) {
-        const bool is_v4_hdr = (fmt_ver == FORMAT_VERSION_V4);
+    } else if (fmt_ver == FORMAT_VERSION_V4 || fmt_ver == FORMAT_VERSION_V5) {
         const uint64_t tail_bytes_v3 = sizeof(IndexHeaderDiskV3) + sizeof(IDX_END_MAGIC);
         if (meta_len > (1ULL << 20) || hdr_off > file_size - tail_bytes_v3) {
             err = "corrupt v3 index metadata length or header offset";
@@ -213,10 +212,9 @@ inline bool parse_and_validate_index_header(int fd, uint64_t file_size, const st
             err = "index header checksum mismatch";
             return false;
         }
-        const uint32_t known_flags = is_v4_hdr ? HDR_FLAGS_KNOWN_V4 : HDR_FLAGS_KNOWN_V3;
         if (out.hdr.k_mer != K_MER || out.hdr.s_mer != S_MER || out.hdr.t_off != T_OFF ||
-            out.hdr.reserved0 != 0U || (out.hdr.flags & ~known_flags) != 0U ||
-            (is_v4_hdr && (out.hdr.flags & HDR_FLAG_HAS_LANDMARKS) == 0U)) {
+            (out.hdr.id_bits != 0U) != (fmt_ver == FORMAT_VERSION_V5) ||
+            (out.hdr.flags & ~HDR_FLAGS_KNOWN_V4) != 0U || (out.hdr.flags & HDR_FLAG_HAS_LANDMARKS) == 0U) {
             err = "incompatible index format/parameters or flags";
             return false;
         }
@@ -250,12 +248,13 @@ inline bool parse_and_validate_index_header(int fd, uint64_t file_size, const st
         return false;
     }
     const auto& hdr = out.hdr;
-    if (hdr.has_host && (hdr.host_n_blocks == 0ULL || (hdr.host_n_blocks & (hdr.host_n_blocks - 1ULL)) != 0ULL)) {
+    if (hdr.has_host && (hdr.host_n_blocks == 0ULL ||
+                         (hdr.format_version < FORMAT_VERSION_V5 && !std::has_single_bit(hdr.host_n_blocks)))) {
         err = "corrupt host bloom block count";
         return false;
     }
     const bool is_v2 = (hdr.format_version == FORMAT_VERSION_V2);
-    const bool is_v4 = (hdr.format_version == FORMAT_VERSION_V4);
+    const bool is_v4 = (hdr.format_version >= FORMAT_VERSION_V4);
     const uint64_t genome_disk_sz = is_v2 ? sizeof(GenomeDiskV2) : sizeof(GenomeDiskV3);
     const uint64_t prefix_elem_sz = is_v2 ? sizeof(uint32_t) : sizeof(uint64_t);
     const uint64_t prefix_align = is_v2 ? 4ULL : 8ULL;
@@ -286,9 +285,15 @@ inline bool parse_and_validate_index_header(int fd, uint64_t file_size, const st
         return false;
     }
     if (is_v4) {
-        const uint64_t front_max = std::max<uint64_t>({e_gen, e_sp, e_tx, e_amr, e_str, e_sk, e_hb});
+        uint64_t e_dense = 0;
+        if (hdr.format_version >= FORMAT_VERSION_V5 &&
+            !check_sec(hdr.off_dense_filter, hdr.n_dense_blocks, 64ULL, 64, e_dense)) {
+            err = "corrupt dense-landmark filter offset";
+            return false;
+        }
+        const uint64_t front_max = std::max<uint64_t>({e_gen, e_sp, e_tx, e_amr, e_str, e_sk, e_hb, e_dense});
         if (hdr.off_prefix < out.body_start || hdr.off_prefix > out.body_end || front_max > hdr.off_prefix) {
-            err = "corrupt Format v4 off_prefix or overlapping front metadata";
+            err = "corrupt off_prefix or overlapping front metadata";
             return false;
         }
     } else if (require_ordered_columns) {
@@ -324,7 +329,7 @@ inline bool parse_and_validate_index_header(int fd, uint64_t file_size, const st
             return false;
         }
         if (is_v4 && (std::max<uint64_t>({e_ap, e_aks, e_avl, e_aov}) > hdr.off_prefix)) {
-            err = "AMR section overlaps Format v4 landmark payload";
+            err = "AMR section overlaps landmark payload";
             return false;
         }
         out.tail_start = amr_min;
@@ -333,7 +338,7 @@ inline bool parse_and_validate_index_header(int fd, uint64_t file_size, const st
     }
     if ((hdr.flags & HDR_FLAG_HAS_CHUNK_INDEX) != 0U) {
         uint64_t e_ci = 0;
-        if (!check_sec(hdr.off_chunk_index, hdr.n_chunk_entries, sizeof(ChunkIndexEntryV3), 8, e_ci)) {
+        if (!check_sec(hdr.off_dense_filter, hdr.n_dense_blocks, sizeof(ChunkIndexEntryV3), 8, e_ci)) {
             err = "corrupt chunk index section offsets";
             return false;
         }
@@ -363,7 +368,6 @@ public:
 
     int fd() const noexcept { return fd_; }
     uint64_t body_end() const noexcept { return body_end_; }
-    bool is_v4() const noexcept { return hdr.format_version == FORMAT_VERSION_V4 && (hdr.flags & HDR_FLAG_HAS_LANDMARKS) != 0U; }
 
     bool open(const std::string& path, std::string& err, bool map_main_body = true, bool copy_host = false) {
         close();
@@ -391,8 +395,8 @@ public:
         body_end_ = parsed.body_end;
         canonical_contigs = parsed.canonical_contigs;
         const bool is_v2 = (hdr.format_version == FORMAT_VERSION_V2);
-        const bool is_v4 = (hdr.format_version == FORMAT_VERSION_V4);
-        // Format v2/v3 verify full body_checksum upfront; Format v4 verifies front [body_start, off_prefix)
+        const bool is_v4 = (hdr.format_version >= FORMAT_VERSION_V4);
+        // Format v2/v3 verify full body_checksum upfront; Format v4/v5 verify the front [body_start, off_prefix)
         // upfront and verifies every landmark bucket's d.hash + dir/tally/bin hashes read-once in LinkedIndex.
         {
             const uint64_t chk_end = is_v4 ? hdr.off_prefix : parsed.body_end;
@@ -454,8 +458,16 @@ public:
         // Map the host section or retain an exact first-stage projection for streaming.
         if (hdr.has_host && hdr.host_n_blocks > 0) {
             const uint64_t bytes = hdr.host_n_blocks * 64ULL;
+            if (hdr.format_version >= FORMAT_VERSION_V5) host_bloom.n_blocks = hdr.host_n_blocks;
+            else host_bloom.block_mask = hdr.host_n_blocks - 1ULL;
             if (copy_host) {
-                stream_host_buf_.resize(static_cast<size_t>(hdr.host_n_blocks) * 4);
+                host_tail_.plan(hdr.host_n_blocks, HOST_RESIDENT_WORDS);
+                host_tail_.fd = fd_;
+                host_tail_.origin = hdr.off_host_bloom;
+                host_tail_.failed.store(false, std::memory_order_relaxed);
+                host_bloom.tail = &host_tail_;
+                const size_t keep = host_tail_.keep;
+                stream_host_buf_.assign(static_cast<size_t>(host_tail_.rows) * keep, 0ULL);
                 std::vector<uint64_t> buffer(index_io_tile / sizeof(uint64_t));
                 for (uint64_t b = 0; b < hdr.host_n_blocks;) {
                     const auto n = std::min<uint64_t>(buffer.size() / 8, hdr.host_n_blocks - b);
@@ -463,15 +475,12 @@ public:
                         close(); return false;
                     }
                     for (size_t i = 0; i < n; ++i) {
-                        std::memcpy(stream_host_buf_.data() + (b + i) * 4, buffer.data() + i * 8, 32);
+                        uint64_t* row = stream_host_buf_.data() + host_bloom.resident(b + i);
+                        for (size_t w = 0; w < keep; ++w) row[w] |= buffer[i * 8 + w];
                     }
                     b += n;
                 }
-                host_tail_.fd = fd_;
-                host_tail_.origin = hdr.off_host_bloom;
-                host_tail_.failed.store(false, std::memory_order_relaxed);
                 host_bloom.words = stream_host_buf_.data();
-                host_bloom.tail = &host_tail_;
             } else {
                 if (!host_slice_.map(fd_, hdr.off_host_bloom, bytes, MADV_RANDOM, err)) {
                     close();
@@ -479,8 +488,17 @@ public:
                 }
                 host_bloom.words = reinterpret_cast<const uint64_t*>(host_slice_.data());
             }
-            host_bloom.block_mask = hdr.host_n_blocks - 1ULL;
             host_bloom.valid = true;
+        }
+        // Additional landmarks of short genomes, the ones a read's syncmer is looked up at only if listed here.
+        if (hdr.format_version >= FORMAT_VERSION_V5 && hdr.n_dense_blocks > 0) {
+            dense_buf_.resize(static_cast<size_t>(hdr.n_dense_blocks) * 8);
+            if (!lit::pread_exact(fd_, dense_buf_.data(), dense_buf_.size() * sizeof(uint64_t), hdr.off_dense_filter, &err)) {
+                close(); return false;
+            }
+            dense_filter.words = dense_buf_.data();
+            dense_filter.n_blocks = hdr.n_dense_blocks;
+            dense_filter.valid = true;
         }
 
         main_tbl = RadixTableView{};
@@ -636,6 +654,8 @@ public:
         release_query_tables();
         invalidate_main_table();
         meta_slice_.unmap();
+        std::vector<uint64_t>().swap(dense_buf_);
+        dense_filter = BloomView{};
         std::vector<uint8_t>().swap(stream_meta_buf_);
         std::vector<GenomeDiskV3>().swap(compat_genomes_);
         std::vector<uint8_t>().swap(genome_pos_shifts_);
@@ -668,6 +688,7 @@ public:
     const char* str_pool = nullptr;
     const uint32_t* sketch_hashes = nullptr;
     BloomView host_bloom{};
+    BloomView dense_filter{};
     RadixTableView main_tbl{};
     RadixTableView amr_tbl{};
     const uint8_t* amr_tail_ptr = nullptr;
@@ -677,6 +698,7 @@ public:
     std::vector<uint8_t> stream_meta_buf_;
     BloomTail host_tail_;
     std::vector<uint64_t> stream_host_buf_;
+    std::vector<uint64_t> dense_buf_;
     std::vector<uint8_t> stream_amr_buf_;
     std::vector<GenomeDiskV3> compat_genomes_;
     std::vector<uint8_t> genome_pos_shifts_;
@@ -964,12 +986,6 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
             species[si].name_str_off = no;
             species[si].name_str_len = nl;
         }
-        double sf = (r.genome_bp < SMALL_GENOME_BP) ? FRAC_DENSE : FRAC_BASE;
-        genomes[g].sample_frac = sf;
-        genomes[g].sample_thresh = threshold_from_frac(sf);
-        double est_k = std::max(1.0, static_cast<double>(r.genome_bp) / static_cast<double>(W_SYN) * sf);
-        double ani_f = std::min(1.0, static_cast<double>(TARGET_SKETCH_SIZE) / est_k);
-        genomes[g].ani_sketch_thresh = threshold_from_frac(sf * ani_f);
         genomes[g].n_bins_total = compute_n_bins(std::max<uint64_t>(1, r.genome_bp));
         sp_bps[si].push_back(r.genome_bp);
     }
@@ -981,37 +997,13 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
 
     // 3. Build host blocked Bloom filter (parallel across host files).
     if (!cfg.host_paths.empty()) {
-        uint64_t est_bp = 0;
         for (const auto& hp : cfg.host_paths) {
             struct stat st {};
             if (stat(hp.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
                 std::cerr << "error: cannot stat host FASTA: " << hp << "\n";
                 return lit::EXIT_INPUT_ERR;
             }
-            est_bp += static_cast<uint64_t>(st.st_size) * (lit::ends_with_ci(hp, ".gz") ? 4ULL : 1ULL);
         }
-        uint64_t est_seeds = std::max<uint64_t>(1ULL << 16, est_bp / static_cast<uint64_t>(W_SYN));
-        // Cap at 512 MiB (2^32 bits = 2^23 blocks of 64 bytes).
-        uint64_t target_bits = std::clamp<uint64_t>(detail::next_pow2(est_seeds * 16ULL), 1ULL << 23, 1ULL << 32);
-        uint64_t n_blocks = target_bits >> 9;
-        bloom.init(n_blocks);
-
-        int host_err = 0;
-        std::string host_err_msg;
-        std::mutex err_mtx;
-        std::mutex q_mtx;
-        std::condition_variable q_cv;
-        auto set_host_err = [&](const std::string& msg) {
-            {
-                std::lock_guard<std::mutex> lk(err_mtx);
-                if (!host_err) host_err_msg = msg;
-                __atomic_store_n(&host_err, 1, __ATOMIC_RELAXED);
-            }
-            {
-                std::lock_guard<std::mutex> qlk(q_mtx);
-            }
-            q_cv.notify_all();
-        };
         auto insert_chunk_prefetched = [&](const std::string& chunk, std::vector<uint64_t>& hbuf) {
             constexpr size_t HBUF_CAP = 4096;
             constexpr size_t PF = 24;
@@ -1034,6 +1026,24 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
             flush_h();
         };
 
+        // One pass over the host files; `consume` receives overlapping chunks from many threads.
+        auto scan_host = [&](auto&& consume) -> int {
+        int host_err = 0;
+        std::string host_err_msg;
+        std::mutex err_mtx;
+        std::mutex q_mtx;
+        std::condition_variable q_cv;
+        auto set_host_err = [&](const std::string& msg) {
+            {
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (!host_err) host_err_msg = msg;
+                __atomic_store_n(&host_err, 1, __ATOMIC_RELAXED);
+            }
+            {
+                std::lock_guard<std::mutex> qlk(q_mtx);
+            }
+            q_cv.notify_all();
+        };
         // Stream host FASTA/FASTQ in 4 MiB overlapping chunks (overlap = K_MER - 1 so every
         // k-mer spanning a chunk boundary is covered; Bloom OR is idempotent and order-invariant).
         // Avoids buffering 250 Mb chromosomes and fans out Bloom insertions across all threads.
@@ -1064,7 +1074,7 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
         auto submit_buf = [&](std::string&& s) {
             if (s.size() < static_cast<size_t>(K_MER)) return;
             if (n_workers == 0) {
-                insert_chunk_prefetched(s, inline_hbuf);
+                consume(s, inline_hbuf);
                 return;
             }
             std::unique_lock<std::mutex> lk(q_mtx);
@@ -1147,7 +1157,7 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
                         work_q.pop_front();
                     }
                     q_cv.notify_all();
-                    insert_chunk_prefetched(chunk, hbuf);
+                    consume(chunk, hbuf);
                     if (chunk.capacity() <= HOST_CHUNK_BP * 2ULL) {
                         std::lock_guard<std::mutex> lk(q_mtx);
                         if (free_q.size() < q_cap) free_q.push_back(std::move(chunk));
@@ -1200,7 +1210,21 @@ inline int prepare_panel(const BuildConfig& cfg, PreparedPanel& panel) {
             std::cerr << "error reading host: " << host_err_msg << "\n";
             return lit::EXIT_INPUT_ERR;
         }
-        host_fpr = bloom.compute_exact_fpr();
+        return lit::EXIT_OK;
+        };
+
+        // Size the filter from the distinct syncmers of the host, then check the rate it really has.
+        DistinctCounter distinct;
+        int rc = scan_host([&](const std::string& chunk, std::vector<uint64_t>&) {
+            extract_open_syncmers(chunk.data(), chunk.size(), [&](uint32_t, bool, uint64_t h) { distinct.add(h); });
+        });
+        for (uint64_t n = bloom_blocks(distinct.estimate()); rc == lit::EXIT_OK; n += n / 4) {
+            bloom.init(n);
+            rc = scan_host(insert_chunk_prefetched);
+            host_fpr = bloom.compute_exact_fpr();
+            if (host_fpr <= BLOOM_FPR_TARGET) break;
+        }
+        if (rc != lit::EXIT_OK) return rc;
     }
     return lit::EXIT_OK;
 }

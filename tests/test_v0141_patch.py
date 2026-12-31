@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
     const uint64_t hdr_off = litd::align_up(sizeof(litd::IDX_MAGIC) + sizeof(uint64_t) + mlen, 8ULL);
     const uint64_t body_start = ph.body_start;
     litd::IndexHeaderDiskV3 hdr = ph.hdr;
-    assert(hdr.format_version == 4U && hdr.has_amr != 0U);
+    assert(hdr.format_version == 5U && hdr.has_amr != 0U);
     assert((hdr.flags & litd::HDR_FLAG_HAS_LITAMR01) != 0U);
 
     hdr.flags &= ~(litd::HDR_FLAG_HAS_LITAMR01 | litd::HDR_FLAG_HAS_CHUNK_INDEX);

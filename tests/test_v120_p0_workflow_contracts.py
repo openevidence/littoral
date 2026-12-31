@@ -257,12 +257,14 @@ def test_thread_count_follows_the_scheduler_unless_given(world: SimpleNamespace,
     base = ["profile", "--index", world.idx, "--r1", world.sample[0], "--out-dir"]
     threads = lambda od: json.loads((od / "summary.json").read_text())["threads"]  # noqa: E731
     openmp = os.environ.get("LITTORAL_NO_OPENMP") != "1" and sys.platform != "darwin"
-    _cli(*base, tmp_path / "env", env={"OMP_NUM_THREADS": "5"})
+    clean = {k: v for k, v in os.environ.items() if k not in ("OMP_NUM_THREADS", "OMP_THREAD_LIMIT")}
+    subprocess.run([str(littoral.get_binary()), *map(str, base), str(tmp_path / "env")],
+                   check=True, env={**clean, "OMP_NUM_THREADS": "5"})
     assert threads(tmp_path / "env") == (5 if openmp else 1)
-    _cli(*base, tmp_path / "given", "--threads", 3, env={"OMP_NUM_THREADS": "5"})
+    subprocess.run([str(littoral.get_binary()), *map(str, base), str(tmp_path / "given"), "--threads", "3"],
+                   check=True, env={**clean, "OMP_NUM_THREADS": "5"})
     assert threads(tmp_path / "given") == 3
-    env = {k: v for k, v in os.environ.items() if k != "OMP_NUM_THREADS"}
-    subprocess.run([str(littoral.get_binary()), *map(str, base), str(tmp_path / "free")], check=True, env=env)
+    subprocess.run([str(littoral.get_binary()), *map(str, base), str(tmp_path / "free")], check=True, env=clean)
     usable = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 1
     assert threads(tmp_path / "free") == (min(1024, usable) if openmp else 1)
     assert _digests(tmp_path / "env") == _digests(tmp_path / "given") == _digests(tmp_path / "free")

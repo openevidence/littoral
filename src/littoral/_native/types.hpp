@@ -19,7 +19,7 @@
 
 namespace litd {
 
-static constexpr const char* VERSION_STR = "1.2.0";
+static constexpr const char* VERSION_STR = "1.3.0";
 static constexpr char IDX_MAGIC[16] = {
     'L','I','T','T','O','R','A','L','_','I','D','X','_','0','0','1'
 };
@@ -29,6 +29,7 @@ static constexpr char IDX_END_MAGIC[16] = {
 static constexpr uint32_t FORMAT_VERSION_V2 = 2;
 static constexpr uint32_t FORMAT_VERSION = 3;
 static constexpr uint32_t FORMAT_VERSION_V4 = 4;
+static constexpr uint32_t FORMAT_VERSION_V5 = 5;
 
 // Canonical open-syncmer parameters: odd k and s, exact center t = (k - s) / 2.
 // Window size w_s = k - s + 1 = 9 -> base syncmer density 1/9.
@@ -42,12 +43,6 @@ static constexpr int K_SHIFT = 2 * (K_MER - 1);
 static constexpr int S_SHIFT = 2 * (S_MER - 1);
 
 // Nested fractional sketching thresholds (applied to 64-bit syncmer hash).
-// Small genomes (< 500 kb) and AMR CDS genes keep all syncmers (f = 1.0, density 1/9);
-// larger genomes keep the lower half (f = 0.5, density 1/18).
-static constexpr uint64_t SMALL_GENOME_BP = 500000ULL;
-static constexpr double FRAC_BASE = 0.5;
-static constexpr double FRAC_DENSE = 1.0;
-
 // Virtual contig separation gap (bp) so no chain or concordant pair crosses contigs.
 // Format v4 uses direct landmark coordinates (legacy Format v3 contig-gap/pos-shift constants retired). // 8 bp positional quantization
 
@@ -89,7 +84,6 @@ static constexpr uint32_t MAX_AMR_POSTINGS = 1024;
 static constexpr uint32_t MIN_GENOME_BINS = 16;
 static constexpr uint32_t MAX_GENOME_BINS = 4096;
 static constexpr uint64_t TARGET_BIN_BP = 1000;
-static constexpr uint32_t TARGET_SKETCH_SIZE = 4096;
 
 static constexpr uint32_t MIN_AMR_BINS = 8;
 static constexpr uint32_t MAX_AMR_BINS = 256;
@@ -105,7 +99,6 @@ static constexpr double SPECIES_ANI_CUTOFF = 0.95;
 static constexpr double GENUS_ANI_CUTOFF = 0.86;
 static constexpr double FAMILY_ANI_CUTOFF = 0.78;
 static constexpr double ALPHA_RANK = 0.05;
-static constexpr double RHO_XTALK = 5e-6;
 // Legacy Format v3 LCA/dedup-bitset constants retired in Format v4.
 static constexpr uint32_t BIN_WORDS = MAX_GENOME_BINS / 64;
 
@@ -233,18 +226,6 @@ inline void decode_overflow_hdr(uint32_t fmt_ver, uint64_t v, uint64_t& off, uin
     }
 }
 
-inline uint64_t threshold_from_frac(double f) noexcept {
-    if (f >= 1.0) return std::numeric_limits<uint64_t>::max();
-    if (f <= 0.0) return 0ULL;
-    // Exact 0.5 avoids float rounding drift at 2^64.
-    if (f == 0.5) return (1ULL << 63) - 1ULL;
-    long double v = static_cast<long double>(f) * static_cast<long double>(std::numeric_limits<uint64_t>::max());
-    if (v >= static_cast<long double>(std::numeric_limits<uint64_t>::max())) {
-        return std::numeric_limits<uint64_t>::max();
-    }
-    return static_cast<uint64_t>(v);
-}
-
 inline uint32_t compute_n_bins(uint64_t bp) noexcept {
     uint64_t b = bp / TARGET_BIN_BP;
     if (b < MIN_GENOME_BINS) {
@@ -296,26 +277,50 @@ struct CountCertificate {
 };
 
 // A block is the conjunction of eight one-bit tests, one in each word.
-// In streaming mode only its first half is resident. A zero there already
-// proves absence; every other probe reads the second half from the same fd.
-// In particular this does not replace the block by a smaller Bloom filter.
+// In streaming mode only the first `keep` words of a block are resident, and when even one word per block
+// exceeds the memory budget, blocks that are congruent modulo `rows` share the bitwise OR of theirs. A zero
+// there already proves absence; every other probe reads the block itself from the same fd. The answer is
+// always that of the full filter.
 struct BloomTail {
     int fd = -1;
     uint64_t origin = 0;
+    uint32_t keep = 4;
+    uint64_t rows = 0;
     std::atomic<bool> failed{false};
+
+    void plan(uint64_t n_blocks, uint64_t budget_words) noexcept {
+        keep = static_cast<uint32_t>(std::clamp<uint64_t>(budget_words / n_blocks, 1ULL, 4ULL));
+        rows = std::min(n_blocks, budget_words);
+    }
 };
+// Resident words of a streamed host filter (256 MiB).
+static constexpr uint64_t HOST_RESIDENT_WORDS = (256ULL << 20) / sizeof(uint64_t);
+// 32 keys per 512-bit block hold the false-positive rate of eight one-bit tests below this target.
+static constexpr uint64_t BLOOM_KEYS_PER_BLOCK = 32;
+static constexpr double BLOOM_FPR_TARGET = 1e-3;
 
 struct BloomView {
     const uint64_t* words = nullptr;
-    uint64_t block_mask = 0; // n_blocks - 1 (n_blocks is power of 2)
+    uint64_t block_mask = 0; // Format v4: n_blocks - 1 (a power of two), low hash bits select the block
     bool valid = false;
     BloomTail* tail = nullptr;
+    uint64_t n_blocks = 0;   // Format v5: any block count, selected by multiply-shift
 
     bool readable() const noexcept {
         return !tail || !tail->failed.load(std::memory_order_relaxed);
     }
     inline void prefetch(uint64_t h) const noexcept {
-        if (valid) prefetch_r(words + (h & block_mask) * (tail ? 4 : 8));
+        if (valid) prefetch_r(words + (tail ? resident(block(h)) : block(h) * 8));
+    }
+    // Multiply-shift maps a mixed hash onto any number of blocks.
+    static inline uint64_t scale(uint64_t h, uint64_t n) noexcept {
+        return static_cast<uint64_t>((static_cast<unsigned __int128>(h * 0x9E3779B97F4A7C15ULL) * n) >> 64);
+    }
+    inline uint64_t block(uint64_t h) const noexcept {
+        return n_blocks ? scale(h, n_blocks) : (h & block_mask);
+    }
+    inline uint64_t resident(uint64_t blk) const noexcept {
+        return (tail->rows && blk >= tail->rows ? blk % tail->rows : blk) * tail->keep;
     }
     static inline uint64_t half(const uint64_t* w, uint64_t h) noexcept {
         return ((w[0] >> ((h >> 0) & 63)) & (w[1] >> ((h >> 6) & 63)) &
@@ -325,44 +330,81 @@ struct BloomView {
     // mapped mode. confirm() is only called for a surviving candidate.
     inline bool candidate(uint64_t h) const noexcept {
         if (!valid) return false;
-        const uint64_t blk = h & block_mask;
+        const uint64_t blk = block(h);
         const uint64_t h2 = lit::splitmix64(h ^ 0xA0761D6478BD642FULL);
-        if (tail) return half(words + blk * 4, h2);
+        if (tail) {
+            const auto* r = words + resident(blk);
+            if (tail->keep == 4) return half(r, h2);
+            for (uint32_t i = 0; i < tail->keep; ++i) {
+                if (((r[i] >> ((h2 >> (6U * i)) & 63)) & 1ULL) == 0ULL) return false;
+            }
+            return true;
+        }
         const auto* w = words + blk * 8;
         return half(w, h2) & half(w + 4, h2 >> 24);
     }
     inline bool confirm(uint64_t h) const noexcept {
         if (!tail) return true;
-        const uint64_t blk = h & block_mask;
+        const uint64_t blk = block(h);
         const uint64_t h2 = lit::splitmix64(h ^ 0xA0761D6478BD642FULL);
-        uint64_t other[4];
-        if (!lit::pread_exact(tail->fd, other, sizeof(other), tail->origin + blk * 64 + sizeof(other))) {
+        uint64_t w[8] = {};
+        const size_t skip = tail->keep == 4 ? 4 : 0;
+        if (!lit::pread_exact(tail->fd, w + skip, (8 - skip) * sizeof(uint64_t),
+                              tail->origin + blk * 64 + skip * sizeof(uint64_t))) {
             // Workers cannot throw inside an OpenMP region. The owner checks
             // this flag before accepting any batch or committing a replay.
             tail->failed.store(true, std::memory_order_relaxed);
             return false;
         }
-        return half(other, h2 >> 24);
+        return (skip || half(w, h2)) && half(w + 4, h2 >> 24);
     }
     inline bool contains(uint64_t h) const noexcept {
         return candidate(h) && confirm(h);
     }
 };
 
+// Distinct hashes in a stream (HyperLogLog, 65,536 registers: 0.4% standard error in 64 KiB).
+class DistinctCounter {
+    static constexpr int P = 16;
+    std::vector<std::atomic<uint8_t>> reg_ = std::vector<std::atomic<uint8_t>>(size_t(1) << P);
+public:
+    void add(uint64_t h) noexcept {
+        const uint64_t x = lit::splitmix64(h ^ 0x6A09E667F3BCC909ULL);
+        const auto rank = static_cast<uint8_t>(std::countl_zero((x << P) | (1ULL << (P - 1))) + 1);
+        auto& r = reg_[x >> (64 - P)];
+        uint8_t seen = r.load(std::memory_order_relaxed);
+        while (seen < rank && !r.compare_exchange_weak(seen, rank, std::memory_order_relaxed)) {}
+    }
+    double estimate() const noexcept {
+        const double m = static_cast<double>(reg_.size());
+        double sum = 0., empty = 0.;
+        for (const auto& r : reg_) {
+            const int v = r.load(std::memory_order_relaxed);
+            sum += std::ldexp(1., -v);
+            empty += v == 0;
+        }
+        const double raw = 0.7213 / (1. + 1.079 / m) * m * m / sum;
+        return (raw <= 2.5 * m && empty > 0.) ? m * std::log(m / empty) : raw;
+    }
+};
+
+inline uint64_t bloom_blocks(double distinct) noexcept {
+    return std::max<uint64_t>(1ULL << 14, static_cast<uint64_t>(std::ceil(distinct / double(BLOOM_KEYS_PER_BLOCK))));
+}
+
 class BlockedBloomBuilder {
 public:
-    void init(uint64_t n_blocks_pow2) {
-        n_blocks_ = n_blocks_pow2;
-        block_mask_ = n_blocks_ - 1ULL;
+    void init(uint64_t n_blocks) {
+        n_blocks_ = n_blocks;
         data_.assign(static_cast<size_t>(n_blocks_ << 3), 0ULL);
     }
 
     inline void prefetch_write(uint64_t h) const noexcept {
-        prefetch_w(data_.data() + ((h & block_mask_) << 3));
+        prefetch_w(data_.data() + (BloomView::scale(h, n_blocks_) << 3));
     }
 
     inline void insert_atomic(uint64_t h) noexcept {
-        uint64_t blk = h & block_mask_;
+        const uint64_t blk = BloomView::scale(h, n_blocks_);
         uint64_t h2 = lit::splitmix64(h ^ 0xA0761D6478BD642FULL);
         uint64_t* w = data_.data() + (blk << 3);
         for (int i = 0; i < 8; ++i) {
@@ -376,7 +418,7 @@ public:
     BloomView view() const noexcept {
         BloomView v;
         v.words = data_.data();
-        v.block_mask = block_mask_;
+        v.n_blocks = n_blocks_;
         v.valid = n_blocks_ > 0;
         return v;
     }
@@ -398,11 +440,10 @@ public:
     const uint64_t* data() const noexcept { return data_.data(); }
     uint64_t n_blocks() const noexcept { return n_blocks_; }
     size_t byte_size() const noexcept { return data_.size() * sizeof(uint64_t); }
-    void clear() { std::vector<uint64_t>().swap(data_); n_blocks_ = 0; block_mask_ = 0; }
+    void clear() { std::vector<uint64_t>().swap(data_); n_blocks_ = 0; }
 
 private:
     uint64_t n_blocks_ = 0;
-    uint64_t block_mask_ = 0;
     std::vector<uint64_t> data_;
 };
 
@@ -750,7 +791,7 @@ struct IndexHeaderDiskV3 {
     uint32_t prefix_bits;
     uint32_t amr_prefix_bits;
     uint32_t flags;
-    uint32_t reserved0;
+    uint32_t id_bits;          // Format v5: genome-id width of a landmark locus (0 in v4: 20)
     uint64_t hdr_off;
     uint64_t meta_len;
     uint64_t total_bp;
@@ -763,7 +804,7 @@ struct IndexHeaderDiskV3 {
     uint64_t n_overflow;
     uint64_t n_amr_keys;
     uint64_t n_amr_overflow;
-    uint64_t n_chunk_entries;
+    uint64_t n_dense_blocks;   // Format v5: 64-byte blocks of the dense-landmark filter
     uint64_t off_genomes;
     uint64_t off_species;
     uint64_t off_taxa;
@@ -779,7 +820,7 @@ struct IndexHeaderDiskV3 {
     uint64_t off_amr_key_suf;
     uint64_t off_amr_val;
     uint64_t off_amr_overflow;
-    uint64_t off_chunk_index;
+    uint64_t off_dense_filter;
     uint64_t total_file_bytes;
     uint64_t body_checksum;
     uint64_t header_checksum;
@@ -804,7 +845,7 @@ inline IndexHeaderDiskV3 header_v2_to_v3(const IndexHeaderDiskV2& h2, uint64_t h
     h3.prefix_bits = static_cast<uint32_t>(PREFIX_BITS);
     h3.amr_prefix_bits = static_cast<uint32_t>(AMR_PREFIX_BITS);
     h3.flags = canonical_contigs_ ? HDR_FLAG_CANONICAL_CONTIGS : 0U;
-    h3.reserved0 = 0U;
+    h3.id_bits = 0U;
     h3.hdr_off = hdr_off_;
     h3.meta_len = meta_len_;
     h3.total_bp = h2.total_bp;
@@ -817,7 +858,7 @@ inline IndexHeaderDiskV3 header_v2_to_v3(const IndexHeaderDiskV2& h2, uint64_t h
     h3.n_overflow = h2.n_overflow;
     h3.n_amr_keys = h2.n_amr_keys;
     h3.n_amr_overflow = h2.n_amr_overflow;
-    h3.n_chunk_entries = 0ULL;
+    h3.n_dense_blocks = 0ULL;
     h3.off_genomes = h2.off_genomes;
     h3.off_species = h2.off_species;
     h3.off_taxa = h2.off_taxa;
@@ -833,7 +874,7 @@ inline IndexHeaderDiskV3 header_v2_to_v3(const IndexHeaderDiskV2& h2, uint64_t h
     h3.off_amr_key_suf = h2.off_amr_key_suf;
     h3.off_amr_val = h2.off_amr_val;
     h3.off_amr_overflow = h2.off_amr_overflow;
-    h3.off_chunk_index = 0ULL;
+    h3.off_dense_filter = 0ULL;
     h3.total_file_bytes = h2.total_file_bytes;
     h3.body_checksum = h2.body_checksum;
     h3.header_checksum = h2.header_checksum;

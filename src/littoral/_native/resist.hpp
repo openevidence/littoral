@@ -1908,10 +1908,8 @@ private:
                 if (has_term_chim(last_cov, L)) proven_absent_tail += (L - last_cov);
             }
         }
-        // Per-base-pair library cross-talk null intensity mu_g (honestly parameterized by RHO_XTALK).
-        const double mu_win_per_bp = (litd::RHO_XTALK * static_cast<double>(win.size())) /
-                                     std::max(1.0, static_cast<double>(cat.total_bp));
-        const double mu_g = std::max(mu_xtalk_per_bp_, mu_win_per_bp) * static_cast<double>(L);
+        // Per-base-pair empirical decoy background intensity mu_g (zero hardcoded cross-talk constant).
+        const double mu_g = mu_xtalk_per_bp_ * static_cast<double>(L);
         if (strong_cov * 2U < L) {
             if (uniq_place_grps < 3U) return false;
             const double pv_raw = litd::poisson_sf(uniq_place_grps, std::max(std::numeric_limits<double>::min(), mu_g));

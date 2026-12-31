@@ -37,12 +37,13 @@ private:
     std::vector<uint64_t> present_;
     std::deque<Page> pages_;
     Spool data_;
+    std::string spill_dir_;
     std::mutex mutex_;
 
     // With mutex_ held.
     void start() {
         std::string error;
-        data_.fd = pdetail::open_unlinked_tmp("output", error);
+        data_.fd = pdetail::open_unlinked_tmp("output", error, spill_dir_.empty() ? nullptr : spill_dir_.c_str());
         if (data_.fd < 0) throw std::runtime_error(error);
         check(rows_ <= UINT32_MAX && groups_ <= (SIZE_MAX - 63) / slots_, "output map size overflow");
         bounds_.resize(groups_);
@@ -53,7 +54,7 @@ private:
     }
 
 public:
-    explicit IntegerPages(size_t groups) : groups_(groups) {}
+    explicit IntegerPages(size_t groups, std::string spill_dir = {}) : groups_(groups), spill_dir_(std::move(spill_dir)) {}
     IntegerPages(const IntegerPages&) = delete;
     IntegerPages& operator=(const IntegerPages&) = delete;
     const Spool& spill() const noexcept { return data_; }
@@ -134,14 +135,16 @@ public:
 // genome (the first in file order) when all marked owners are of one species,
 // or UINT32_MAX. Both sections are sorted by the low word of the center.
 inline void bucket_owners(const uint64_t* payload, const Directory& d, const MappedIndex& front,
+                          Locus at, uint32_t bucket,
                           const std::vector<uint8_t>& marked, std::vector<IntegerPages::Pair>& out) {
     out.clear();
     const auto ng = front.hdr.n_genomes;
     const uint64_t* sh = payload + uint64_t(d.detail) * 2ULL;
     const auto locus = [](const uint64_t* p) { Short x; std::memcpy(&x, p, sizeof(x)); return x; };
     uint32_t i = 0, j = 0;
-    const auto add = [&](uint32_t key, uint32_t g) {
-        if (g >= ng || !marked[g]) return;
+    const auto add = [&](uint32_t key, uint32_t g, bool shared_sec) {
+        const uint8_t m = g < ng ? marked[g] : 0U;
+        if (!m || (shared_sec && m == 1U && bystander(bucket, key, front.genomes[g]))) return;
         if (out.empty() || out.back().key != key) out.push_back({key, g});
         else if (auto& v = out.back().value; v != UINT32_MAX && front.genomes[v].species_idx != front.genomes[g].species_idx) v = UINT32_MAX;
     };
@@ -152,13 +155,71 @@ inline void bucket_owners(const uint64_t* payload, const Directory& d, const Map
         for (; i < d.detail; ++i) {
             const auto x = locus(payload + 2ULL * i);
             if (x.suffix != key) break;
-            add(key, x.locus & id_mask);
+            add(key, at.genome(x.locus), false);
         }
         for (; j < d.shared; ++j) {
             const auto x = locus(sh + j);
             if (x.suffix != key) break;
-            add(key, x.locus & id_mask);
+            add(key, at.genome(x.locus), true);
         }
     }
+}
+// For one bucket, map every center owned by at least one called species (called_sp[sp] != 0)
+// across detail, shared, and repeat sections to that sole called species, or UINT32_MAX if >= 2
+// called species carry it (including dense-landmark bystanders on larger called chromosomes).
+inline void bucket_called_species(const uint64_t* payload, const Directory& d, const MappedIndex& front,
+                                  Locus at, uint32_t bucket,
+                                  const std::vector<uint8_t>& called_sp, std::vector<IntegerPages::Pair>& out) {
+    out.clear();
+    const auto ng = front.hdr.n_genomes;
+    const auto ns = front.hdr.n_species;
+    const uint64_t* sh = payload + uint64_t(d.detail) * 2ULL;
+    const uint64_t* rp = sh + uint64_t(d.shared);
+    const auto locus = [](const uint64_t* p) { Short x; std::memcpy(&x, p, sizeof(x)); return x; };
+    uint32_t i = 0, j = 0, k = 0;
+    uint32_t cur_key = 0U, any_sp = 0U;
+    bool has_cur = false, has_own = false, multi_sp = false;
+    const auto flush_key = [&]() {
+        if (has_cur && has_own) out.push_back({cur_key, multi_sp ? UINT32_MAX : any_sp});
+        has_cur = false;
+        has_own = false;
+        multi_sp = false;
+    };
+    const auto add = [&](uint32_t key, uint32_t g, bool check_bys) {
+        if (g >= ng) return;
+        const uint32_t sp = front.genomes[g].species_idx;
+        if (sp >= ns || !called_sp[sp]) return;
+        if (!has_cur || cur_key != key) {
+            flush_key();
+            has_cur = true;
+            cur_key = key;
+            any_sp = sp;
+        } else if (any_sp != sp) {
+            multi_sp = true;
+        }
+        if (!(check_bys && bystander(bucket, key, front.genomes[g]))) has_own = true;
+    };
+    while (i < d.detail || j < d.shared || k < d.repeat) {
+        const uint32_t a = i < d.detail ? locus(payload + 2ULL * i).suffix : UINT32_MAX;
+        const uint32_t b = j < d.shared ? locus(sh + j).suffix : UINT32_MAX;
+        const uint32_t c = k < d.repeat ? locus(rp + k).suffix : UINT32_MAX;
+        const uint32_t key = std::min({a, b, c});
+        for (; i < d.detail; ++i) {
+            const auto x = locus(payload + 2ULL * i);
+            if (x.suffix != key) break;
+            add(key, at.genome(x.locus), false);
+        }
+        for (; j < d.shared; ++j) {
+            const auto x = locus(sh + j);
+            if (x.suffix != key) break;
+            add(key, at.genome(x.locus), true);
+        }
+        for (; k < d.repeat; ++k) {
+            const auto x = locus(rp + k);
+            if (x.suffix != key) break;
+            add(key, at.genome(x.locus), true);
+        }
+    }
+    flush_key();
 }
 } // namespace litd::linked

@@ -1,9 +1,9 @@
 #pragma once
-// landmark_build.hpp - Sharded low-RAM single-file Format v4 (.lit) builder.
+// landmark_build.hpp - Sharded low-RAM single-file Format v5 (.lit) builder.
 //
-// Partitions the 45,777 landmark buckets across 64 immediately-unlinked shard files,
+// Partitions the landmark buckets across 64 immediately-unlinked shard files,
 // extracts genomes in bounded parallel batches, and streams packed buckets shard-by-shard
-// directly into a single atomic checksummed Format v4 .lit archive (< 2 GiB peak RAM even
+// directly into a single atomic checksummed .lit archive (< 2 GiB peak RAM even
 // for 8,522+ reference genomes, supporting --host Bloom and --amr with embedded LITAMR01).
 #include "landmark.hpp"
 #include <atomic>
@@ -43,7 +43,7 @@ inline bool write_fd_all(int fd, const void* data, uint64_t bytes, std::string& 
         const ssize_t n = ::write(fd, p, chunk);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
-            err = "write failed on Format v4 index/shard";
+            err = "write failed on index/shard";
             return false;
         }
         p += static_cast<size_t>(n);
@@ -59,7 +59,7 @@ inline bool pwrite_fd_all(int fd, uint64_t off, const void* data, uint64_t bytes
         const ssize_t n = ::pwrite(fd, p, chunk, static_cast<off_t>(off));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
-            err = "pwrite failed on Format v4 index";
+            err = "pwrite failed on index";
             return false;
         }
         p += static_cast<size_t>(n);
@@ -71,14 +71,18 @@ inline bool pwrite_fd_all(int fd, uint64_t off, const void* data, uint64_t bytes
 
 struct ExtractedGenome {
     std::vector<ShardLandmarkRec> recs;
+    std::vector<uint64_t> dense;     // hashes of the landmarks kept beyond the sampled ones
     uint64_t raw = 0, host = 0, duplicates = 0, actual_bp = 0;
     uint32_t windows = 0;
+    uint64_t top = 0;                // largest hash kept
 };
 
+// The landmarks this genome keeps, the sampled ones of its reversed control and, given the filter of all dense
+// landmarks, the places where it carries one it does not keep. `bystander_only` repeats just the last.
 inline void extract_genome_landmarks(ExtractedGenome& out, uint32_t g,
                                      const detail::ManifestRow& row,
-                                     GenomeDisk& meta,
-                                     const BloomView& host) {
+                                     GenomeDisk& meta, Locus at,
+                                     const BloomView& host, const BloomView& dense, bool bystander_only = false) {
     lit::SeqReader sr;
     std::string err;
     if (!sr.open(row.path, err)) throw std::runtime_error(err);
@@ -92,9 +96,10 @@ inline void extract_genome_landmarks(ExtractedGenome& out, uint32_t g,
         contigs.push_back({h, std::move(rec.seq)});
     }
     if (!sr.ok()) throw std::runtime_error(err);
-    check(letters > 0ULL, "empty genome sequence during Format v4 build");
+    check(letters > 0ULL, "empty genome sequence during index build");
     out.actual_bp = letters;
-    if (row.genome_bp == 0ULL) meta.n_bins_total = compute_n_bins(letters);
+    if (row.genome_bp == 0ULL) meta.n_bins_total = std::min(compute_n_bins(letters), at.windows());
+    const uint64_t top = out.top = top_hash(letters);
     std::sort(contigs.begin(), contigs.end(), [](const Contig& a, const Contig& b) {
         if (a.seq.size() != b.seq.size()) return a.seq.size() < b.seq.size();
         if (a.hash != b.hash) return a.hash < b.hash;
@@ -103,19 +108,25 @@ inline void extract_genome_landmarks(ExtractedGenome& out, uint32_t g,
 
     struct Rec { uint64_t key; uint32_t bin, left, right; };
     std::vector<Rec> xs;
-    xs.reserve(static_cast<size_t>((letters * 2ULL) / footprint + 64ULL));
+    xs.reserve(static_cast<size_t>((letters * 2ULL) / footprint + std::min<uint64_t>(letters / W_SYN, full_set) + 64ULL));
     uint64_t real_off = 0ULL;
     for (auto& c : contigs) {
         for (uint32_t rev = 0U; rev < 2U; ++rev) {
             if (rev) std::reverse(c.seq.begin(), c.seq.end());
             extract_open_syncmers(c.seq.data(), c.seq.size(), [&](uint32_t pos, bool r, uint64_t hash) {
-                const uint64_t k = hash >> KEY54_SHIFT;
-                if (k >= limit) return;
+                uint64_t k = hash >> KEY54_SHIFT;
+                if (k >= limit) {
+                    if (rev || (hash <= top ? bystander_only : !dense.contains(hash))) return;
+                    k = dense_key(hash);
+                } else if (bystander_only) {
+                    return;
+                }
                 ++out.raw;
                 if (host.valid && host.contains(hash)) { ++out.host; return; }
                 uint32_t bin = static_cast<uint32_t>(((real_off + pos) * meta.n_bins_total) / letters);
                 if (bin >= meta.n_bins_total) bin = meta.n_bins_total - 1U;
                 const auto v = context(c.seq, pos, r);
+                if (k >= limit && hash <= top) out.dense.push_back(hash);
                 xs.push_back({(k << 1) | rev, bin, v.left | (rev ? flag : 0U), v.right | flag});
             });
         }
@@ -140,19 +151,19 @@ inline void extract_genome_landmarks(ExtractedGenome& out, uint32_t g,
         if (!(x.key & 1ULL)) occupied[x.bin >> 6] |= 1ULL << (x.bin & 63U);
     }
     for (auto bits : occupied) out.windows += static_cast<uint32_t>(std::popcount(bits));
-    check(out.raw == out.host + out.duplicates + w, "key accounting mismatch during Format v4 build");
+    check(out.raw == out.host + out.duplicates + w, "key accounting mismatch during index build");
 
     out.recs.resize(w);
     for (size_t i = 0; i < w; ++i) {
         const auto& x = xs[i];
         out.recs[i] = {
             static_cast<uint32_t>(x.key >> 33),
-            Landmark{static_cast<uint32_t>(x.key >> 1), g | (x.bin << 20), x.left, x.right}
+            Landmark{static_cast<uint32_t>(x.key >> 1), at.pack(g, x.bin), x.left, x.right}
         };
     }
 }
 
-inline int build_index_v4(const BuildConfig& cfg) {
+inline int build_index(const BuildConfig& cfg) {
     if (lit::is_symlink_path(cfg.out_path)) {
         std::cerr << "error: refusing symlink index output path: " << cfg.out_path << "\n";
         return lit::EXIT_SAFETY_ERR;
@@ -168,10 +179,9 @@ inline int build_index_v4(const BuildConfig& cfg) {
     auto& bloom = panel.bloom;
     const double host_fpr = panel.host_fpr;
     const uint32_t ng = static_cast<uint32_t>(rows.size());
-    if (ng > id_mask + 1U) {
-        std::cerr << "error: genome count exceeds Format v4 20-bit locus width (" << (id_mask + 1U) << ")\n";
-        return lit::EXIT_INPUT_ERR;
-    }
+    const Locus at = Locus::fit(ng);
+    check(at.id_bits <= Locus::max_bits, "genome count exceeds the 24-bit genome id");
+    for (auto& g : genomes) g.n_bins_total = std::min(g.n_bins_total, at.windows());
 
     const int threads = std::max(1, cfg.threads);
     const BloomView host_view = bloom.view();
@@ -181,9 +191,9 @@ inline int build_index_v4(const BuildConfig& cfg) {
     const int amr_rc = build_amr_section(cfg.amr_path, host_view, spool, amr_sec);
     if (amr_rc != lit::EXIT_OK) return amr_rc;
 
-    // Create 64 immediately-unlinked shard temp files covering the 45,777 landmark buckets.
+    // Create 64 immediately-unlinked shard temp files covering the landmark buckets, and one for dense hashes.
     constexpr uint32_t N_SHARDS = 64U;
-    constexpr uint32_t SHARD_BUCKETS = (buckets + N_SHARDS - 1U) / N_SHARDS;
+    constexpr uint32_t SHARD_BUCKETS = (max_buckets + N_SHARDS - 1U) / N_SHARDS;
     std::string tmp_base = cfg.out_path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
     std::array<int, N_SHARDS> shard_fds;
     shard_fds.fill(-1);
@@ -203,67 +213,100 @@ inline int build_index_v4(const BuildConfig& cfg) {
         }
     }
 
-    // Extract genomes in bounded parallel batches (~128 genomes/batch -> < 500 MiB working RAM!).
+    // Extract genomes in bounded parallel batches.
     uint64_t total_raw = 0ULL, total_host = 0ULL, total_dups = 0ULL, total_emitted = 0ULL;
     const uint32_t batch_sz = std::max<uint32_t>(static_cast<uint32_t>(threads), 16U);
     std::array<std::vector<ShardLandmarkRec>, N_SHARDS> shard_bufs;
+    struct TempFd {
+        int fd = -1;
+        ~TempFd() { if (fd >= 0) ::close(fd); }
+    } dense_fd{open_unlinked_shard(tmp_base, N_SHARDS, err)};
+    uint64_t n_dense = 0ULL;
 
-    for (uint32_t g0 = 0; g0 < ng; g0 += batch_sz) {
-        const uint32_t g1 = std::min<uint32_t>(ng, g0 + batch_sz);
-        std::vector<ExtractedGenome> batch(g1 - g0);
-        std::exception_ptr failed;
-        #ifdef _OPENMP
-        #pragma omp parallel for num_threads(threads) schedule(dynamic)
-        #endif
-        for (uint32_t i = 0; i < (g1 - g0); ++i) {
-            try {
-                const uint32_t g = g0 + i;
-                extract_genome_landmarks(batch[i], g, rows[g], genomes[g], host_view);
-            } catch (...) {
-                #ifdef _OPENMP
-                #pragma omp critical(v4_extract_err)
-                #endif
-                { if (!failed) failed = std::current_exception(); }
-            }
-        }
-        if (failed) {
-            close_shards();
-            std::rethrow_exception(failed);
-        }
-        for (auto& sb : shard_bufs) sb.clear();
-        for (uint32_t i = 0; i < (g1 - g0); ++i) {
-            const uint32_t g = g0 + i;
-            auto& eg = batch[i];
-            genomes[g].genome_bp = eg.actual_bp;
-            genomes[g].n_bins_indexable = std::max<uint32_t>(1U, eg.windows);
-            genomes[g].sample_frac = double(limit) / double(key_space);
-            genomes[g].sample_thresh = (limit << KEY54_SHIFT) - 1ULL;
-            genomes[g].ani_sketch_thresh = 0ULL;
-            genomes[g].sketch_offset = 0ULL;
-            genomes[g].sketch_size = 0U;
-            genomes[g].pos_shift = POS_SHIFT_MIN;
-            total_raw += eg.raw;
-            total_host += eg.host;
-            total_dups += eg.duplicates;
-            total_emitted += eg.recs.size();
-            for (const auto& rec : eg.recs) {
-                const uint32_t sid = rec.bucket / SHARD_BUCKETS;
-                shard_bufs[sid].push_back(rec);
-            }
-            std::vector<ShardLandmarkRec>().swap(eg.recs);
-        }
-        for (uint32_t s = 0; s < N_SHARDS; ++s) {
-            if (!shard_bufs[s].empty()) {
-                if (!write_fd_all(shard_fds[s], shard_bufs[s].data(),
-                                  shard_bufs[s].size() * sizeof(ShardLandmarkRec), err)) {
-                    close_shards();
-                    std::cerr << "error: " << err << "\n";
-                    return lit::EXIT_INPUT_ERR;
+    auto extract = [&](const std::vector<uint32_t>& order, const BloomView& dense, bool bystander_only) -> bool {
+        for (size_t o0 = 0; o0 < order.size(); o0 += batch_sz) {
+            const size_t count = std::min<size_t>(batch_sz, order.size() - o0);
+            std::vector<ExtractedGenome> batch(count);
+            std::exception_ptr failed;
+            #ifdef _OPENMP
+            #pragma omp parallel for num_threads(threads) schedule(dynamic)
+            #endif
+            for (size_t i = 0; i < count; ++i) {
+                try {
+                    const uint32_t g = order[o0 + i];
+                    extract_genome_landmarks(batch[i], g, rows[g], genomes[g], at, host_view, dense, bystander_only);
+                } catch (...) {
+                    #ifdef _OPENMP
+                    #pragma omp critical(extract_err)
+                    #endif
+                    { if (!failed) failed = std::current_exception(); }
                 }
-                shard_counts[s] += shard_bufs[s].size();
-                shard_bufs[s].clear();
+            }
+            if (failed) std::rethrow_exception(failed);
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t g = order[o0 + i];
+                auto& eg = batch[i];
+                if (!bystander_only) {
+                    genomes[g].genome_bp = eg.actual_bp;
+                    genomes[g].n_bins_indexable = std::max<uint32_t>(1U, eg.windows);
+                    genomes[g].sample_frac = eg.top == sampled_top ? sampled_share : std::ldexp(double(eg.top) + 1., -64);
+                    genomes[g].sample_thresh = eg.top;
+                    genomes[g].ani_sketch_thresh = 0ULL;
+                    genomes[g].sketch_offset = 0ULL;
+                    genomes[g].sketch_size = 0U;
+                    genomes[g].pos_shift = POS_SHIFT_MIN;
+                }
+                total_raw += eg.raw;
+                total_host += eg.host;
+                total_dups += eg.duplicates;
+                total_emitted += eg.recs.size();
+                for (const auto& rec : eg.recs) shard_bufs[rec.bucket / SHARD_BUCKETS].push_back(rec);
+                std::vector<ShardLandmarkRec>().swap(eg.recs);
+                if (!write_fd_all(dense_fd.fd, eg.dense.data(), eg.dense.size() * sizeof(uint64_t), err)) return false;
+                n_dense += eg.dense.size();
+            }
+            for (uint32_t s = 0; s < N_SHARDS; ++s) {
+                auto& sb = shard_bufs[s];
+                if (!write_fd_all(shard_fds[s], sb.data(), sb.size() * sizeof(ShardLandmarkRec), err)) return false;
+                shard_counts[s] += sb.size();
+                sb.clear();
             }
         }
+        return true;
+    };
+    BlockedBloomBuilder dense_filter;
+    auto refill_dense = [&]() -> bool {
+        if (!n_dense) return true;
+        dense_filter.init((n_dense + BLOOM_KEYS_PER_BLOCK - 1ULL) / BLOOM_KEYS_PER_BLOCK);
+        std::vector<uint64_t> tile(index_io_tile / sizeof(uint64_t));
+        for (uint64_t i = 0; i < n_dense; i += tile.size()) {
+            const uint64_t n = std::min<uint64_t>(tile.size(), n_dense - i);
+            if (!lit::pread_exact(dense_fd.fd, tile.data(), n * sizeof(uint64_t), i * sizeof(uint64_t), &err)) return false;
+            for (uint64_t k = 0; k < n; ++k) dense_filter.insert_atomic(tile[k]);
+        }
+        return true;
+    };
+    // Genomes with dense landmarks come first, so that one more look is enough for most others. Manifest lengths
+    // are approximate: if one of the others turns out to have some, everybody is checked again.
+    std::vector<uint32_t> first, rest, again;
+    for (uint32_t g = 0; g < ng; ++g) (rows[g].genome_bp < full_set_bp ? first : rest).push_back(g);
+    bool extracted = false;
+    try {
+        extracted = dense_fd.fd >= 0 && extract(first, BloomView{}, false) && refill_dense();
+        const uint64_t known = n_dense;
+        extracted = extracted && extract(rest, dense_filter.view(), false);
+        for (uint32_t g = 0; g < ng; ++g) {
+            if (n_dense > 0ULL && genomes[g].sample_thresh != UINT64_MAX && (n_dense != known || rows[g].genome_bp < full_set_bp)) again.push_back(g);
+        }
+        extracted = extracted && (n_dense == known || refill_dense()) && extract(again, dense_filter.view(), true);
+    } catch (...) {
+        close_shards();
+        throw;
+    }
+    if (!extracted) {
+        close_shards();
+        std::cerr << "error: " << err << "\n";
+        return lit::EXIT_INPUT_ERR;
     }
     for (auto& sb : shard_bufs) std::vector<ShardLandmarkRec>().swap(sb);
 
@@ -282,13 +325,13 @@ inline int build_index_v4(const BuildConfig& cfg) {
         }
     }
 
-    // Compute total_bp and front-end section layout for the single-file Format v4 archive.
+    // Compute total_bp and front-end section layout for the single-file archive.
     uint64_t total_bp = 0ULL;
     for (const auto& gd : genomes) total_bp += gd.genome_bp;
     const bool has_host = !cfg.host_paths.empty();
     const bool has_amr = !amr_sec.amr_genes.empty();
 
-    std::string meta_json = "{\"format_version\":" + std::to_string(FORMAT_VERSION_V4)
+    std::string meta_json = "{\"format_version\":" + std::to_string(FORMAT_VERSION_V5)
         + ",\"n_genomes\":" + std::to_string(ng)
         + ",\"n_species\":" + std::to_string(species.size())
         + ",\"total_bp\":" + std::to_string(total_bp)
@@ -317,7 +360,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
     };
 
     IndexHeaderDiskV3 hdr{};
-    hdr.format_version = FORMAT_VERSION_V4;
+    hdr.format_version = FORMAT_VERSION_V5;
     hdr.k_mer = K_MER;
     hdr.s_mer = S_MER;
     hdr.t_off = T_OFF;
@@ -330,7 +373,8 @@ inline int build_index_v4(const BuildConfig& cfg) {
     hdr.prefix_bits = static_cast<uint32_t>(PREFIX_BITS);
     hdr.amr_prefix_bits = static_cast<uint32_t>(AMR_PREFIX_BITS);
     hdr.flags = HDR_FLAG_CANONICAL_CONTIGS | HDR_FLAG_HAS_LANDMARKS | (has_amr ? HDR_FLAG_HAS_LITAMR01 : 0U);
-    hdr.reserved0 = 0U;
+    hdr.id_bits = at.id_bits;
+    hdr.n_dense_blocks = dense_filter.n_blocks();
     hdr.hdr_off = hdr_off;
     hdr.meta_len = static_cast<uint64_t>(meta_json.size());
     hdr.total_bp = total_bp;
@@ -351,6 +395,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
     hdr.off_str_pool = place(spool.data.size(), 8);
     hdr.off_sketch_hashes = place(0ULL, 8);
     hdr.off_host_bloom = place(bloom.n_blocks() * 64ULL, 64);
+    hdr.off_dense_filter = place(dense_filter.n_blocks() * 64ULL, 64);
 
     uint64_t off_amr_seq_blob = 0ULL;
     if (has_amr) {
@@ -429,7 +474,8 @@ inline int build_index_v4(const BuildConfig& cfg) {
            && pad_fd(hdr.off_taxa) && emit_fd(taxa.data(), static_cast<uint64_t>(taxa.size()) * sizeof(TaxonDisk))
            && pad_fd(hdr.off_amr) && emit_fd(amr_sec.amr_genes.data(), static_cast<uint64_t>(amr_sec.amr_genes.size()) * sizeof(AmrDisk))
            && pad_fd(hdr.off_str_pool) && emit_fd(spool.data.data(), spool.data.size())
-           && pad_fd(hdr.off_host_bloom) && emit_fd(bloom.view().words, bloom.n_blocks() * 64ULL);
+           && pad_fd(hdr.off_host_bloom) && emit_fd(bloom.view().words, bloom.n_blocks() * 64ULL)
+           && pad_fd(hdr.off_dense_filter) && emit_fd(dense_filter.view().words, dense_filter.n_blocks() * 64ULL);
     if (ok && has_amr) {
         ok = pad_fd(hdr.off_amr_prefix) && emit_fd(amr_sec.amr_prefix.data(), amr_sec.amr_prefix.size() * sizeof(uint64_t))
           && pad_fd(hdr.off_amr_key_suf) && emit_fd(amr_sec.amr_key_suf.data(), amr_sec.amr_key_suf.size() * sizeof(uint32_t))
@@ -437,10 +483,10 @@ inline int build_index_v4(const BuildConfig& cfg) {
           && pad_fd(hdr.off_amr_overflow) && emit_fd(amr_sec.amr_overflow.data(), amr_sec.amr_overflow.size() * sizeof(uint64_t))
           && pad_fd(off_amr_seq_blob) && emit_fd(amr_sec.amr_seq_blob.data(), amr_sec.amr_seq_blob.size());
     }
-    // Reserve space for landmark Header + Directory[buckets].
+    // Reserve space for landmark Header + Directory.
     Header lm_head{};
     lm_head.dense = total_raw;
-    std::vector<Directory> dir(buckets);
+    std::vector<Directory> dir(max_buckets);
     ok = ok && pad_fd(lm_base_off) && emit_fd(&lm_head, sizeof(lm_head))
             && emit_fd(dir.data(), dir.size() * sizeof(Directory));
     if (!ok) {
@@ -451,6 +497,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
 
     // Release host Bloom & AMR arrays now before shard streaming so peak RAM stays tiny!
     bloom = BlockedBloomBuilder{};
+    dense_filter = BlockedBloomBuilder{};
     amr_sec = BuiltAmrSection{};
 
     // Stream shards 0..63 one at a time, sorting & packing their buckets in parallel across all threads!
@@ -460,14 +507,14 @@ inline int build_index_v4(const BuildConfig& cfg) {
     for (uint32_t g = 0; g < ng; ++g) bin_begin[g + 1U] = bin_begin[g] + genomes[g].n_bins_total;
     lm_head.bins = bin_begin.back();
     std::vector<uint32_t> bins(static_cast<size_t>(lm_head.bins), 0U);
-    uint64_t reversed_conflicts = 0ULL;
+    uint64_t reversed_conflicts = 0ULL, bystanders = 0ULL, dropped = 0ULL;
 
     std::vector<std::vector<uint64_t>> th_counts(threads, std::vector<uint64_t>(static_cast<size_t>(ng) * 2U, 0ULL));
     std::vector<std::vector<Marginal>> th_inv(threads, std::vector<Marginal>(ng));
 
     for (uint32_t s = 0; s < N_SHARDS; ++s) {
         const uint32_t b_lo = s * SHARD_BUCKETS;
-        const uint32_t b_hi = std::min<uint32_t>(buckets, b_lo + SHARD_BUCKETS);
+        const uint32_t b_hi = std::min<uint32_t>(max_buckets, b_lo + SHARD_BUCKETS);
         if (b_lo >= b_hi) break;
         const uint32_t nb = b_hi - b_lo;
         const uint64_t nrec = shard_counts[s];
@@ -497,7 +544,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
         uint64_t shard_rev_conf = 0ULL;
         std::exception_ptr failed;
         #ifdef _OPENMP
-        #pragma omp parallel for num_threads(threads) schedule(dynamic, 4) reduction(+:shard_rev_conf)
+        #pragma omp parallel for num_threads(threads) schedule(dynamic, 4) reduction(+:shard_rev_conf, bystanders, dropped)
         #endif
         for (uint32_t bi = 0; bi < nb; ++bi) {
             int tid = 0;
@@ -510,27 +557,41 @@ inline int build_index_v4(const BuildConfig& cfg) {
                 auto& uniq = th_inv[tid];
                 auto* first = rows.data() + boff[bi];
                 auto* end = rows.data() + boff[bi + 1U];
-                std::sort(first, end, [](const Landmark& x, const Landmark& y) noexcept {
+                std::sort(first, end, [&](const Landmark& x, const Landmark& y) noexcept {
                     if (x.suffix != y.suffix) return x.suffix < y.suffix;
                     if (x.decoy() != y.decoy()) return !x.decoy();
-                    return x.genome() < y.genome();
+                    return at.genome(x.locus) < at.genome(y.locus);
                 });
                 std::vector<Landmark> named;
                 std::vector<Short> shared, repeat, control;
+                std::vector<uint32_t> seen_sp;
                 for (auto* a = first; a != end;) {
                     const bool reverse = a->decoy();
                     auto* stop = a + 1;
                     while (stop != end && stop->suffix == a->suffix) ++stop;
                     auto* keep = a;
-                    const uint32_t sp = genomes[a->genome()].species_idx;
-                    bool local = true;
+                    const uint32_t sp = genomes[at.genome(a->locus)].species_idx;
+                    bool local = true, owned = false;
                     while (keep != stop && keep->decoy() == reverse) {
-                        local &= (genomes[keep->genome()].species_idx == sp);
+                        const uint32_t g = at.genome(keep->locus);
+                        local &= (genomes[g].species_idx == sp);
+                        owned |= !bystander(b, keep->suffix, genomes[g]);
                         ++keep;
                     }
                     shard_rev_conf += static_cast<uint64_t>(stop - keep);
-                    for (auto* p = a; p != keep; ++p) {
-                        const uint32_t g = p->genome();
+                    // Bystanders only: a chance pass of the filter.
+                    if (!owned) dropped += static_cast<uint64_t>(keep - a);
+                    seen_sp.clear();
+                    for (auto* p = a; owned && p != keep; ++p) {
+                        const uint32_t g = at.genome(p->locus);
+                        if (bystander(b, p->suffix, genomes[g])) {
+                            const uint32_t s = genomes[g].species_idx;
+                            if (std::find(seen_sp.begin(), seen_sp.end(), s) != seen_sp.end()) { ++dropped; continue; }
+                            seen_sp.push_back(s);
+                            shared.push_back({p->suffix, p->locus});
+                            ++bystanders;
+                            continue;
+                        }
                         ++tally[static_cast<size_t>(2U) * g + (reverse ? 1U : 0U)];
                         const bool single = p->singleton();
                         const bool exclusive = local && single;
@@ -540,7 +601,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
                         } else if (exclusive) {
                             named.push_back(*p);
                             ++uniq[g].target;
-                            auto& k = bins[static_cast<size_t>(bin_begin[g] + p->bin())];
+                            auto& k = bins[static_cast<size_t>(bin_begin[g] + at.bin(p->locus))];
                             check(std::atomic_ref<uint32_t>(k).fetch_add(1U, std::memory_order_relaxed) < UINT32_MAX,
                                   "position count overflow");
                         } else {
@@ -566,7 +627,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
                 d.hash = digest(out_w.data(), d.words(), b);
             } catch (...) {
                 #ifdef _OPENMP
-                #pragma omp critical(v4_pack_err)
+                #pragma omp critical(pack_err)
                 #endif
                 { if (!failed) failed = std::current_exception(); }
             }
@@ -613,9 +674,9 @@ inline int build_index_v4(const BuildConfig& cfg) {
               "incorrect position exposure");
     }
     check(total_host + total_dups + total_emitted == total_raw &&
-          lm_head.centers + reversed_conflicts == total_emitted &&
+          lm_head.centers + reversed_conflicts + dropped == total_emitted &&
           lm_head.words == lm_head.centers + priv_tot,
-          "Format v4 landmark record conservation failure");
+          "landmark record conservation failure");
 
     // Write inventory + bins + trailing IDX_END_MAGIC.
     ok = emit_fd(inventory.data(), inventory.size() * sizeof(Marginal))
@@ -630,6 +691,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
 
     // Patch final GenomeDiskV3 array, landmark Header + Directory, front body_checksum, and header_checksum!
     hdr.total_file_bytes = end_off + sizeof(IDX_END_MAGIC);
+    lm_head.bystanders = bystanders;
     lm_head.dir_hash = digest(dir.data(), dir.size(), 0ULL);
     lm_head.bin_hash = digest(bins.data(), bins.size(), 0ULL);
     lm_head.tally_hash = digest(inventory.data(), inventory.size(), 0ULL);
@@ -649,7 +711,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
     uint64_t front_chk = 0ULL;
     if (!fast_body_checksum_fd(out_fd, body_start, lm_base_off - body_start, front_chk)) {
         abort_out();
-        std::cerr << "error: failed to compute Format v4 front checksum\n";
+        std::cerr << "error: failed to compute front checksum\n";
         return lit::EXIT_INPUT_ERR;
     }
     hdr.body_checksum = front_chk;
@@ -671,7 +733,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
     if (!pwrite_fd_all(out_fd, hdr_off, &hdr, sizeof(hdr), err) || ::fsync(out_fd) != 0 || ::close(out_fd) != 0) {
         out_fd = -1;
         abort_out();
-        std::cerr << "error: failed to finalize Format v4 index\n";
+        std::cerr << "error: failed to finalize index\n";
         return lit::EXIT_INPUT_ERR;
     }
     out_fd = -1;
@@ -682,7 +744,7 @@ inline int build_index_v4(const BuildConfig& cfg) {
     }
     if (std::rename(tmp_out.c_str(), cfg.out_path.c_str()) != 0) {
         std::remove(tmp_out.c_str());
-        std::cerr << "error: failed to atomically rename Format v4 index into place\n";
+        std::cerr << "error: failed to atomically rename index into place\n";
         return lit::EXIT_INPUT_ERR;
     }
     return lit::EXIT_OK;
