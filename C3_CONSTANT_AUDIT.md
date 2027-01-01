@@ -1,6 +1,6 @@
-# LITTORAL v1.4.0 Constant-Sensitivity Audit (`src/littoral/_native/`)
+# LITTORAL v1.4.1 Constant-Sensitivity Audit (`src/littoral/_native/`)
 
-This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `21` native source files (`16,520` total lines: `20` C++20 `.hpp/.cpp` files = `16,477` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (through `v1.4.0`).
+This audit inventories every compile-time `constexpr` and algorithmic numeric literal remaining across all `21` native source files (`17,118` total lines: `20` C++20 `.hpp/.cpp` files = `17,075` LOC + `embed_amr.py` = `43` LOC) in `src/littoral/_native/` (through `v1.4.1`).
 
 Every non-infrastructure constant is classified via AST inspection and live `0.5x / 2.0x` empirical perturbation sweeps on real 16-vCPU cloud metagenomic benchmarks (`DB_8522 + CHM13`, `DB_2506 + 8,342 NCBI AMR`, `Open-AMR`, `9` vetted Zymo/D6331 mocks, `cami2_marine_sr_s0`, `ctrl:hg001_100k`, `ctrl:rand_2m`):
 
@@ -11,11 +11,11 @@ Every non-infrastructure constant is classified via AST inspection and live `0.5
 
 `v1.2.0` adds no constant that can alter a call: `landmark_model.hpp`, `landmark_tail.hpp`, `stats.hpp` and `resist.hpp` are byte-identical to `v1.1.0`, and the three result tables are byte-identical on every open and null dataset. Its new literals are listed in section 5.
 
-## Summary Scoreboard (`v0.14.1` -> `v1.4.0`)
+## Summary Scoreboard (`v0.14.1` -> `v1.4.1`)
 
-| Metric | `v0.14.1` | `v1.0.1` | `v1.1.0` / `v1.2.0` | **`v1.4.0`** |
+| Metric | `v0.14.1` | `v1.0.1` | `v1.1.0` / `v1.2.0` | **`v1.4.1`** |
 |---|---:|---:|---:|---:|
-| Total native C++20 LOC (`src/littoral/_native/*.{hpp,cpp}`) | `21,665` | `11,883` | `13,465` / `15,454` | **`16,477`** (`20` C++20 files + `43` LOC `embed_amr.py` = `16,520`) |
+| Total native C++20 LOC (`src/littoral/_native/*.{hpp,cpp}`) | `21,665` | `11,883` | `13,465` / `15,454` | **`17,075`** (`20` C++20 files + `43` LOC `embed_amr.py` = `17,118`) |
 | **Open sensitivity targets (`OPEN_CLIFF`)** | 24 | 6 | 1 | **`0`** (`-24` vs. `0.14.1`, `-100%`) |
 | Open cliffs in species/strain engine (`landmark*.hpp` + `stats.hpp`) | 21 | 1 shared | 1 shared | **`0`** (`RHO_XTALK` retired by 1-error syncmer survival law) |
 | Open cliffs in AMR & host linkage (`resist.hpp` + `profiler.hpp` + `types.hpp`) | 3 | 6 | 1 shared | **`0`** (`RHO_XTALK` retired by empirical decoy rate `r_bg_decoy`) |
@@ -132,3 +132,24 @@ Across a `4x` range (`512` to `2048`), `Open-8500` F1, `Open-8500` L1, `9-Mock` 
 | `w_lk^4` (`2.0x`) | `0.91172` / `0.30228` | `0.77707` / `0.66351` | `0.65308` / `0.70023` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
 | `exp = 2` (`0.5x`) | `0.91277` / `0.29749` | `0.78128` / `0.65885` | `0.65308` / `0.69929` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
 | `exp = 8` (`2.0x`) | `0.91277` / `0.30558` | `0.78128` / `0.65728` | `0.65308` / `0.70238` | `0.91748` | `1/37` | `2` | `12/12`, `16/16`, `0/12` |
+
+## 9. `v1.4.1` Retention-Bounded Calling, Outgroup Equidistance, Empirical-Bayes ZIBB & Saturated-Core EM Audit (`0` Open Cliffs)
+
+`v1.4.1` adds zero heuristic cliff constants (`0` open sensitivity constants remaining):
+
+| Element | Value | Location | Classification | Rationale |
+|---|---:|---|---|---|
+| Half-genome cellular scale `inv_cell_ext` | `2.0` (`1 / 0.50`) | `landmark_model.hpp` | `DERIVED / HARMLESS_FLAT` | Reciprocal of the 50% cellular whole-genome alignment fraction (`1 / 0.50 = 2.0`) scaling ZIBB dominant-clade breadth `min(1, 2 * dom_cov)`, non-core trace taper `max(0, 1 - 2 * b_rep)^4`, Simpson purity `2 * alpha`, and dual-index Gamma(2) prior concentration in `post_var_r` (the EM core-saturation literal `2.0` and Michelson spill-over exponent `4` are swept separately below). `0.5x / 1.0x / 2.0x` sweep (`{1.0, 2.0, 4.0}`) produces `0.000000` spread on `24`-Sim (`F1 = 0.91804, Prec = 0.95617, L1 = 0.29940` identical), `Open-8500` (`0.7791 / 0.6569`), `355` Illumina isolates at `500k` pairs (`TP = 275 / 355` identical across `{1.0, 2.0, 4.0}`, monotone extra FPs `349 -> 331 -> 327`), `56` diluted LSO runs (`2/56` identical across `{1.0, 2.0, 4.0}`), `Open-2500` (`0.6531 / 0.7007`), `9-Mock` (`0.9175`), `ECOLI_POS = 25/37` (`13/17` at `>= 3k` pairs), `LINN_LSO = 1/37`, `Open-LSO = 0/6`, `Guard 1 = 12/12`, `Guard 2 = 0/14`, `Spikes = 16/16`, and `Nulls = 0/12`. |
+| Multi-locus dispersion floor `disp_min` | `2.0` | `landmark_model.hpp` | `DERIVED` | Exact combinatorial minimum (`hits >= 2` across `bins >= 2` distinct windows) required to distinguish multi-locus multiplex carry-over from a single isolated k-mer collision. |
+| Michelson congeneric spill-over exponent | `4` (`f2 * f2`) | `landmark_model.hpp` | `HARMLESS_FLAT` | Smooth $C^3$ quartic weighting $f_{\text{exp}}^4 (-\log \alpha)$ of shared-locus hit-excess Michelson contrast $(m_2 - m_1)/(m_2 + m_1)$ evaluated on a frozen pre-demotion `sp_called` snapshot across all genomes of each species (`0` penalty when $f_{\text{exp}} \ll 1$, full significance shift $-\log \alpha$ only when a dominant congener explains $f_{\text{exp}} \to 1$ of total hits). `0.5x / 1.0x / 2.0x` exponent sweep (`{2, 4, 8}`) yields `<= 0.00036` F1 spread on `24`-Sim (`0.91767 -> 0.91804 -> 0.91804`), `<= 0.0043` F1 spread on `Open-8500` (`0.7748 -> 0.7791 -> 0.7780`), and `0.000000` spread on `Open-2500` (`0.6531`), `9-Mock` (`0.9175`), `ECOLI_POS` (`25/37`, `13/17` at `>= 3k`), `LINN_LSO` (`1/37`), `Open-LSO` (`0/6`), `Guard 1` (`12/12`), `Guard 2` (`0/14`), `Spikes` (`16/16`), and `Nulls` (`0/12`). |
+| Saturated-core EM scale & exponent | `2.0`, `4` (`u_sh2 * u_sh2`) | `landmark_model.hpp` | `HARMLESS_FLAT` | Smooth $C^3$ transition $\min(1, 2\,d_{\text{attr}} / \max(\text{cap}_{\text{sh}}, n_{\text{denom}} p_{\text{match}}))^4$ keeping 50-locus shared mobile cassettes ($u < 0.04 \implies u^4 < 3\times 10^{-6}$) governed by `poisson_occupied_share()` while preventing multicopy rRNA operons from depressing saturated core shared abundance; `0.5x / 2.0x` scale sweep (`{1.0, 2.0, 4.0}`) yields `0` species-call diffs (`0.000000` F1/Prec/null spread on `24`-Sim and `Open-8500`, `<= 0.0041` L1 variation on `24`-Sim: `0.29738` to `0.30150`, and `<= 0.0028` L1 variation on `Open-8500`: `0.65689` to `0.65968`). |
+
+| Perturbation (`543` core + `24` simulated) | `24`-Sim F1 / Prec / L1 | `Open-8500` F1 / L1 (`v5`) | `Open-2500` F1 / L1 | `9-Mock` F1 | `ECOLI_POS` (`>=3k`) / `LINN_LSO` / `Open-LSO` | `Guard 1` / `Guard 2` / `Spikes` / `Nulls` |
+|---|---:|---:|---:|---:|---|---|
+| as shipped (`inv_cell_ext = 2.0`, `f_exp^4`, `2.0 * d_attr`) | `0.91804` / `0.95617` / `0.29940` | `0.7791` / `0.6569` | `0.6531` / `0.7007` | `0.9175` | `25/37` (`13/17`), `1/37`, `0/6` | `12/12`, `0/14`, `16/16`, `0/12` |
+| `inv_cell_ext = 1.0` (`0.5x`) | `0.91804` / `0.95617` / `0.29940` | `0.7791` / `0.6569` | `0.6531` / `0.7007` | `0.9175` | `25/37` (`13/17`), `1/37`, `0/6` | `12/12`, `0/14`, `16/16`, `0/12` |
+| `inv_cell_ext = 4.0` (`2.0x`) | `0.91804` / `0.95617` / `0.29940` | `0.7791` / `0.6569` | `0.6531` / `0.7007` | `0.9175` | `25/37` (`13/17`), `1/37`, `0/6` | `12/12`, `0/14`, `16/16`, `0/12` |
+| `michelson_exp = 2` (`0.5x`, `f_exp^2`) | `0.91767` / `0.95665` / `0.29939` | `0.7748` / `0.6570` | `0.6531` / `0.7011` | `0.9175` | `25/37` (`13/17`), `1/37`, `0/6` | `12/12`, `0/14`, `16/16`, `0/12` |
+| `michelson_exp = 8` (`2.0x`, `f_exp^8`) | `0.91804` / `0.95617` / `0.29940` | `0.7780` / `0.6571` | `0.6531` / `0.7007` | `0.9175` | `25/37` (`13/17`), `1/37`, `0/6` | `12/12`, `0/14`, `16/16`, `0/12` |
+| `core_sh_scale = 1.0` (`0.5x`) | `0.91804` / `0.95617` / `0.30150` | `0.7791` / `0.6579` | `0.6531` / `0.7003` | `0.9175` | `25/37` (`13/17`), `1/37`, `0/6` | `12/12`, `0/14`, `16/16`, `0/12` |
+| `core_sh_scale = 4.0` (`2.0x`) | `0.91804` / `0.95617` / `0.29738` | `0.7791` / `0.6597` | `0.6531` / `0.7035` | `0.9175` | `25/37` (`13/17`), `1/37`, `0/6` | `12/12`, `0/14`, `16/16`, `0/12` |

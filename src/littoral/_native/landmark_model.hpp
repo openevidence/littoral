@@ -272,6 +272,7 @@ struct Reference {
     uint64_t length;
     uint32_t species;
     double unit = 1.;            // sampled landmarks that one of this genome's landmarks stands for
+    uint64_t genus = 0;          // optional genus taxid connecting congeners whose shared landmarks sit in Many (>8 carriers)
 };
 struct InsertSample {
     Composition bases;
@@ -360,7 +361,7 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
     struct ActiveDonor { uint32_t species; double m_eff; double n; double disp; };
     double disputed = 0, exposure = 0;
     size_t informative = 0;
-    std::vector<double> sp_disputed(species, 0.);
+    std::vector<double> sp_disputed(species, 0.), g_co_net(ng, -1.0), g_v12(ng, 0.);
     std::vector<double> sp_donor_m(species, 0.), sp_donor_n(species, 0.), sp_donor_disp(species, 0.);
     std::vector<InsertSample> inserts(species);
     check(sources.size() == ng && ev.reference.size() == ng && ev.overlap.size() == ng,
@@ -461,14 +462,49 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         const double cut_fam = std::pow(FAMILY_ANI_CUTOFF, K_MER);
         const double clumped = quotient(std::min(z.effective, quotient(x.d * x.d, x.bin_d2, x.d)), x.d);
         z.flank = flank_evidence(x, z.identity, SPECIES_ANI_CUTOFF, quality) / stick;
-        // Two independent requirements: the strain is within the species (occupancy and flanks jointly), and
-        // the hits are too many to be spill-over from a relative. Uneven coverage counts against both.
+        // Shared-breadth Poisson single-copy molecule ceiling: under H0 (conserved shared retention >= cutoff),
+        // non-PCR-duplicated single-copy chromosomal depth cannot exceed -log(1 - all / cutoff) when all < cutoff,
+        // whereas when all >= cutoff (deep absent sisters), m_lrt == x.m with zero slack (exact C^0 at 0 and cutoff).
+        const double d_sh_only = std::max(0., x.ad - x.d);
+        const double m_sh_only = std::max(0., x.am - x.m);
+        const double u_mob = std::clamp(1. - quotient(d_sh_only, cutoff * x.an), 0., 1.);
+        const double w_sc_raw = (x.d > 0. && d_sh_only > 0. && m_sh_only > 0.)
+            ? std::clamp(quotient(x.m * d_sh_only, x.d * m_sh_only), 0., 1.)
+            : 1.;
+        const double all_chr = quotient(x.d + (1. - u_mob * (1. - w_sc_raw)) * d_sh_only, x.an);
+        double m_lrt = x.m;
+        if (all_chr > 0. && all_chr < cutoff && x.d > 0.) {
+            const double q_all = std::clamp(quotient(all_chr, cutoff), 0., 1. - 1e-12);
+            const double lam_max = -std::log(1. - q_all);
+            m_lrt = std::clamp(x.d * quotient(lam_max, -std::expm1(-lam_max), 1.), x.d, x.m);
+        } else if (!(all_chr > 0.)) {
+            m_lrt = x.d;
+        }
+        auto occ_v12 = [&](double r) noexcept {
+            const double raw = (r > cutoff ? 1. : -1.) * quotient(binary_kl(r, cutoff), r) * z.effective;
+            return raw >= 0. ? raw : -std::min(-raw, occ_profile_lrt(m_lrt, x.d, x.n, cutoff) / stick);
+        };
+        const double v12_two = (x.d > 0.) ? 0.5 * (occ_v12(z.retention) + occ_v12(conditional)) : 0.;
+        g_v12[j] = v12_two;
+        const double excess_def = std::min(0., v12_two);
+
         const double occ_sp = z.private_rate > c_pos
             ? occupancy_evidence(z.private_rate, c_pos, x.m, x.d, x.n, z.effective, stick)
             : (z.private_rate < cutoff ? occupancy_evidence(z.private_rate, cutoff, x.m, x.d, x.n, z.effective, stick) : 0.);
+        const double flank_sp = z.flank > 0. ? z.flank * std::exp(excess_def) : z.flank;
         const double phi_priv = std::clamp(quotient(x.n, std::max(x.an, x.n)), 0., 1.);
         const double w_lk_sp = std::max(phi_priv, std::clamp(1. - all, 0., 1.));
-        const double within_sp = occ_sp + z.flank - z.spatial;
+        const double within_sp = (v12_two < 0. ? std::min(occ_sp, v12_two) : occ_sp) + flank_sp - z.spatial;
+        // Smooth relaxation from two-lineage relative_retention (0.4026) to uniform Jensen cutoff (0.3074) ONLY when
+        // BOTH two-channel genome retention (v12_two) AND relative-boundary flank identity (> relative_identity = 0.9683)
+        // exceed -log(alpha): rejects < 96.8%-ANI sisters while recovering > 97%-ANI conspecifics masked on shared family loci.
+        const double least_a = std::max(1e-12, -std::log(std::clamp(alpha, 1e-12, 1.)));
+        const double flk_rel = flank_evidence(x, z.identity, relative_identity, quality) / stick;
+        const double p_two = std::max(0., v12_two - least_a);
+        const double p_flk = std::max(0., flk_rel - least_a);
+        const double w_both = (p_two / (p_two + least_a)) * (p_flk / (p_flk + least_a));
+        const double req_rel = w_both * cutoff + (1. - w_both) * relative_retention;
+        g_co_net[j] = std::min(within_sp, leak_evidence(x.d, req_rel * all * x.n, x.n, clumped) - (w_lk_sp * w_lk_sp) * z.spatial);
         const double leak_sp = leak_evidence(x.d, relative_retention * all * x.n, x.n, clumped) - (w_lk_sp * w_lk_sp) * z.spatial;
         z.net = std::min(within_sp, leak_sp);
         auto net_at = [&](double c) noexcept {
@@ -544,6 +580,277 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
     const double rate_ul_all = quotient(d_ul, n_ul);
     const double err_xtalk = std::max(1. - quality, 0.5 / (static_cast<double>(sample.bases) + 1.));
     const double rho_derived = std::pow(quality, K_MER - 1) * err_xtalk / (3. * static_cast<double>(footprint));
+
+    // Permutation-invariant Kish Zero-Inflated Beta-Binomial (ZIBB) multiplex flowcell carry-over law:
+    // Smoothly activates via Simpson cellular-dose purity omega_mono on single-organism libraries (omega_mono ~ 0
+    // on multi-species communities), subtracting loci shared with dominant clade(s) and pooling non-homologous
+    // dispersed trace connected components with Kish effective-clade shrinkage (1 / CELLULAR_EXTENT = 2.0 scale).
+    const double inv_cell_ext = 2.0;
+    const double disp_min = 2.0;
+    const double cut_fam_hom = std::pow(FAMILY_ANI_CUTOFF, K_MER);
+    std::vector<uint64_t> sp_genus(species, 0ULL);
+    for (size_t j = 0; j < ng; ++j) if (sources[j].genus != 0ULL) sp_genus[sources[j].species] = sources[j].genus;
+        std::vector<double> sp_pres_dose(species, 0.), sp_max_ad(species, 0.), sp_max_obs_b(species, 0.);
+    double max_pres_dose = 0.;
+    for (size_t j = 0; j < ng; ++j) {
+        const auto& x = ev.values[j];
+        const auto& z = result.genomes[j];
+        const uint32_t s_id = sources[j].species;
+        const bool sp_ok_z = (z.net > 0. && z.identity >= SPECIES_ANI_CUTOFF);
+        if (sp_ok_z || z.genus_or_family_ok) {
+            const double safe_dose = sp_ok_z ? z.dose : quotient(quotient(x.m, x.n), std::max(cutoff, z.kept));
+            if (safe_dose > sp_pres_dose[s_id]) {
+                sp_pres_dose[s_id] = safe_dose;
+                if (safe_dose > max_pres_dose) max_pres_dose = safe_dose;
+            }
+        }
+        if (!(x.d > 0. || x.ad > 0.)) continue;
+        if (x.ad > sp_max_ad[s_id]) sp_max_ad[s_id] = x.ad;
+        const double obs_b = std::max(quotient(x.d, x.n), quotient(x.ad, x.an));
+        if (obs_b > sp_max_obs_b[s_id]) sp_max_obs_b[s_id] = obs_b;
+    }
+    double omega_mono = 0., dom_dose = 0., dom_sites_exp = 0.;
+    std::vector<double> sh_dom(species, 0.);
+    std::vector<uint8_t> is_dom_seed(species, 0U), hom_dom(species, 0U);
+    std::vector<double> sp_tr_hits(species, 0.), sp_tr_sites(species, 0.), sp_tr_theta(species, 0.);
+    std::vector<uint32_t> sp_tr_idx(species, UINT32_MAX), tr_sps;
+    std::vector<uint32_t> tr_comp_id;
+    size_t n_tr_comps = 0;
+    if (max_pres_dose > 0.) {
+        std::vector<uint32_t> top_seeds;
+        for (uint32_t s_id = 0; s_id < species; ++s_id) {
+            if (sp_pres_dose[s_id] >= max_pres_dose * (1. - 1e-12)) top_seeds.push_back(s_id);
+        }
+        // Check whether all tied max-dose seeds belong to one homologous dominant clade:
+        bool single_dom_clade = (top_seeds.size() == 1U);
+        if (top_seeds.size() >= 2U) {
+            const size_t ns_t = top_seeds.size();
+            std::vector<std::vector<double>> t_sh(ns_t, std::vector<double>(ns_t, 0.));
+            for (const auto& ec : ev.shared_ecs) {
+                if (ec.key.sp.size() < 2U || ec.val.loci == 0U) continue;
+                std::vector<size_t> hit_t;
+                for (const uint32_t m_raw : ec.key.sp) {
+                    if (m_raw & bystander_flag) continue;
+                    const uint32_t s_id = m_raw & ~bystander_flag;
+                    for (size_t k = 0; k < ns_t; ++k) if (top_seeds[k] == s_id) hit_t.push_back(k);
+                }
+                const double ld = static_cast<double>(ec.val.loci);
+                for (size_t a = 0; a < hit_t.size(); ++a) {
+                    for (size_t b = a + 1; b < hit_t.size(); ++b) {
+                        t_sh[hit_t[a]][hit_t[b]] += ld;
+                        t_sh[hit_t[b]][hit_t[a]] += ld;
+                    }
+                }
+            }
+            std::vector<uint8_t> vis(ns_t, 0U);
+            std::vector<size_t> q = {0U};
+            vis[0] = 1U;
+            for (size_t qi = 0; qi < q.size(); ++qi) {
+                const size_t u = q[qi];
+                const uint32_t su = top_seeds[u];
+                for (size_t v = 0; v < ns_t; ++v) {
+                    if (vis[v]) continue;
+                    const uint32_t sv = top_seeds[v];
+                    const bool same_g = (sp_genus[su] != 0ULL && sp_genus[su] == sp_genus[sv]);
+                    const bool fam_sh = t_sh[u][v] >= cut_fam_hom * std::min(std::max(1., sp_max_ad[su]), std::max(1., sp_max_ad[sv]));
+                    if (same_g || fam_sh) { vis[v] = 1U; q.push_back(v); }
+                }
+            }
+            single_dom_clade = (q.size() == ns_t);
+        }
+        double dom_cov = 0.;
+        dom_dose = max_pres_dose;
+        if (single_dom_clade) {
+            double ad_dom = 1.;
+            for (const uint32_t s0 : top_seeds) {
+                is_dom_seed[s0] = 1U;
+                ad_dom = std::max(ad_dom, sp_max_ad[s0]);
+            }
+            // Pass 1: shared loci with tied seeds to identify all 1-hop homologous dominant congeners symmetrically:
+            std::vector<double> sh_seed(species, 0.);
+            for (const auto& ec : ev.shared_ecs) {
+                bool has_seed = false;
+                for (const uint32_t m_raw : ec.key.sp) {
+                    const uint32_t s_id = m_raw & ~bystander_flag;
+                    if (s_id < species && is_dom_seed[s_id]) { has_seed = true; break; }
+                }
+                if (!has_seed) continue;
+                const double loci_d = static_cast<double>(ec.val.loci);
+                for (const uint32_t m_raw : ec.key.sp) {
+                    if (m_raw & bystander_flag) continue;
+                    const uint32_t s_id = m_raw & ~bystander_flag;
+                    if (s_id < species) sh_seed[s_id] += loci_d;
+                }
+            }
+            for (uint32_t s_id = 0; s_id < species; ++s_id) {
+                bool same_seed_gen = false;
+                for (const uint32_t s0 : top_seeds) {
+                    if (sp_genus[s0] != 0ULL && sp_genus[s_id] == sp_genus[s0]) { same_seed_gen = true; break; }
+                }
+                if (is_dom_seed[s_id] || same_seed_gen ||
+                    (sp_max_ad[s_id] > 0. && sh_seed[s_id] >= cut_fam_hom * std::min(ad_dom, sp_max_ad[s_id]))) {
+                    hom_dom[s_id] = 1U;
+                    if (sp_pres_dose[s_id] > dom_dose) dom_dose = sp_pres_dose[s_id];
+                    if (sp_max_obs_b[s_id] > dom_cov) dom_cov = sp_max_obs_b[s_id];
+                }
+            }
+            // Pass 2: subtract shared_ecs across ALL `hom_dom` species symmetrically:
+            for (const auto& ec : ev.shared_ecs) {
+                bool has_dom = false;
+                for (const uint32_t m_raw : ec.key.sp) {
+                    const uint32_t s_id = m_raw & ~bystander_flag;
+                    if (s_id < species && hom_dom[s_id]) { has_dom = true; break; }
+                }
+                if (!has_dom) continue;
+                const double loci_d = static_cast<double>(ec.val.loci);
+                for (const uint32_t m_raw : ec.key.sp) {
+                    if (m_raw & bystander_flag) continue;
+                    const uint32_t s_id = m_raw & ~bystander_flag;
+                    if (s_id < species) sh_dom[s_id] += loci_d;
+                }
+            }
+        } else {
+            for (uint32_t s_id = 0; s_id < species; ++s_id) dom_cov = std::max(dom_cov, sp_max_obs_b[s_id]);
+        }
+        std::vector<double> dom_priv_sites;
+        for (size_t j = 0; j < ng; ++j) {
+            const auto& x = ev.values[j];
+            const auto& z = result.genomes[j];
+            const uint32_t s_id = sources[j].species;
+            const double sites_priv = std::max(std::min(x.n, 1.), std::round(x.n * sources[j].unit));
+            if (hom_dom[s_id]) { dom_priv_sites.push_back(sites_priv); continue; }
+            const double an_clean = std::max(x.n, x.an - sh_dom[s_id]);
+            const double ad_clean = std::clamp(std::max(x.d, x.ad - sh_dom[s_id]), 0., an_clean);
+            const double sites_all = std::max(sites_priv, std::round(an_clean * sources[j].unit));
+            const double hits_all = std::min(sites_all, std::ceil(ad_clean * sources[j].unit));
+            if (hits_all >= disp_min && x.bins >= disp_min && corrected_identity(x, quality) >= SPECIES_ANI_CUTOFF) {
+                const double b_clean = std::clamp(quotient(ad_clean, an_clean), 0., 1. - 1e-9);
+                const double th_b = -std::log(1. - b_clean) / std::max(cutoff, z.kept);
+                if (th_b > sp_tr_theta[s_id]) sp_tr_theta[s_id] = th_b;
+                if (hits_all > sp_tr_hits[s_id] || (hits_all == sp_tr_hits[s_id] && sites_all > sp_tr_sites[s_id])) {
+                    sp_tr_hits[s_id] = hits_all;
+                    sp_tr_sites[s_id] = sites_all;
+                }
+            }
+        }
+        std::sort(dom_priv_sites.begin(), dom_priv_sites.end());
+        for (const double sv : dom_priv_sites) dom_sites_exp += sv;
+        for (uint32_t s_id = 0; s_id < species; ++s_id) {
+            if (hom_dom[s_id]) continue;
+            if (sp_tr_hits[s_id] >= disp_min || sp_pres_dose[s_id] > 0.) {
+                sp_tr_idx[s_id] = static_cast<uint32_t>(tr_sps.size());
+                tr_sps.push_back(s_id);
+            }
+        }
+        const size_t n_tr = tr_sps.size();
+        if (n_tr >= 1U) {
+            std::vector<std::vector<std::pair<uint32_t, double>>> sh_adj(n_tr);
+            for (const auto& ec : ev.shared_ecs) {
+                if (ec.key.sp.size() < 2U) continue;
+                std::vector<uint32_t> ti_list;
+                for (const uint32_t m_raw : ec.key.sp) {
+                    if (m_raw & bystander_flag) continue;
+                    const uint32_t s_id = m_raw & ~bystander_flag;
+                    if (s_id < species && sp_tr_idx[s_id] != UINT32_MAX) ti_list.push_back(sp_tr_idx[s_id]);
+                }
+                const double loci_d = static_cast<double>(ec.val.loci);
+                for (size_t ia = 0; ia < ti_list.size(); ++ia) {
+                    for (size_t ib = ia + 1; ib < ti_list.size(); ++ib) {
+                        const uint32_t u = ti_list[ia], v = ti_list[ib];
+                        sh_adj[u].emplace_back(v, loci_d);
+                        sh_adj[v].emplace_back(u, loci_d);
+                    }
+                }
+            }
+            std::vector<std::vector<uint32_t>> tr_hom_adj(n_tr);
+            for (size_t u = 0; u < n_tr; ++u) {
+                const uint32_t su = tr_sps[u];
+                if (sp_genus[su] != 0ULL) {
+                    for (size_t v = 0; v < n_tr; ++v) {
+                        if (v != u && sp_genus[tr_sps[v]] == sp_genus[su]) tr_hom_adj[u].push_back(static_cast<uint32_t>(v));
+                    }
+                }
+                auto& vec = sh_adj[u];
+                std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                const double ad_u = std::max(1., sp_max_ad[su] - sh_dom[su]);
+                size_t k = 0;
+                while (k < vec.size()) {
+                    const uint32_t v = vec[k].first;
+                    double sum_l = 0.;
+                    while (k < vec.size() && vec[k].first == v) { sum_l += vec[k].second; ++k; }
+                    const double ad_v = std::max(1., sp_max_ad[tr_sps[v]] - sh_dom[tr_sps[v]]);
+                    if (sum_l >= cut_fam_hom * std::min(ad_u, ad_v)) tr_hom_adj[u].push_back(v);
+                }
+            }
+            tr_comp_id.assign(n_tr, UINT32_MAX);
+            std::vector<uint32_t> bfs_q;
+            std::vector<double> clade_doses;
+            if (single_dom_clade) clade_doses.push_back(dom_dose);
+            for (size_t u = 0; u < n_tr; ++u) {
+                if (tr_comp_id[u] != UINT32_MAX) continue;
+                const uint32_t cid = static_cast<uint32_t>(n_tr_comps++);
+                tr_comp_id[u] = cid;
+                bfs_q.assign(1U, static_cast<uint32_t>(u));
+                double best_cd = 0.;
+                for (size_t qi = 0; qi < bfs_q.size(); ++qi) {
+                    const uint32_t cur_u = bfs_q[qi];
+                    const uint32_t su = tr_sps[cur_u];
+                    const double du = std::max(sp_pres_dose[su], (sp_tr_hits[su] >= disp_min) ? sp_tr_theta[su] : 0.);
+                    if (du > best_cd) best_cd = du;
+                    for (const uint32_t nb : tr_hom_adj[cur_u]) {
+                        if (tr_comp_id[nb] == UINT32_MAX) {
+                            tr_comp_id[nb] = cid;
+                            bfs_q.push_back(nb);
+                        }
+                    }
+                }
+                if (best_cd > 0.) clade_doses.push_back(best_cd);
+            }
+            std::sort(clade_doses.begin(), clade_doses.end());
+            double tot_c_dose = 0.;
+            for (const double cd : clade_doses) tot_c_dose += cd;
+            if (tot_c_dose > 0.) {
+                double h2 = 0.;
+                for (const double cd : clade_doses) { const double pc = cd / tot_c_dose; h2 += pc * pc; }
+                const double imp = (1. - h2) / std::max(1e-12, inv_cell_ext * alpha);
+                const double d_cov_w = std::min(1., inv_cell_ext * dom_cov);
+                omega_mono = std::exp(-(imp * imp)) * (d_cov_w * d_cov_w);
+            }
+        }
+    }
+    std::vector<double> comp_ex(n_tr_comps, 0.), comp_en(n_tr_comps, 0.);
+    if (omega_mono > 0. && n_tr_comps >= 1U) {
+        std::vector<double> c_best_h(n_tr_comps, 0.), c_best_s(n_tr_comps, 0.), c_best_th(n_tr_comps, 0.);
+        for (size_t u = 0; u < tr_sps.size(); ++u) {
+            const uint32_t su = tr_sps[u], cid = tr_comp_id[u];
+            if (!(sp_tr_hits[su] >= disp_min)) continue;
+            const double h_u = sp_tr_hits[su], s_u = sp_tr_sites[su];
+            const double th_u = std::max(sp_pres_dose[su], sp_tr_theta[su]);
+            if (h_u > c_best_h[cid] || (h_u == c_best_h[cid] && (s_u > c_best_s[cid] || (s_u == c_best_s[cid] && th_u < c_best_th[cid])))) {
+                c_best_h[cid] = h_u; c_best_s[cid] = s_u; c_best_th[cid] = th_u;
+            }
+        }
+        std::vector<size_t> comp_ord(n_tr_comps);
+        for (size_t cid = 0; cid < n_tr_comps; ++cid) comp_ord[cid] = cid;
+        std::sort(comp_ord.begin(), comp_ord.end(), [&](size_t a, size_t b) {
+            return std::tuple(c_best_h[a], c_best_s[a], c_best_th[a]) < std::tuple(c_best_h[b], c_best_s[b], c_best_th[b]);
+        });
+        std::vector<uint32_t> comp_remap(n_tr_comps, 0U);
+        for (size_t rk = 0; rk < n_tr_comps; ++rk) comp_remap[comp_ord[rk]] = static_cast<uint32_t>(rk);
+        for (auto& cid : tr_comp_id) cid = comp_remap[cid];
+        for (size_t rk = 0; rk < n_tr_comps; ++rk) {
+            const size_t raw_c = comp_ord[rk];
+            if (!(c_best_h[raw_c] >= disp_min)) continue;
+            const double b_rep = std::clamp(quotient(c_best_h[raw_c], c_best_s[raw_c]), 0., 1.);
+            const double wc = std::max(0., 1. - inv_cell_ext * b_rep);
+            const double wc4 = (wc * wc) * (wc * wc);
+            if (!(wc4 > 0.)) continue;
+            const double zr = c_best_th[raw_c] / std::max(1e-12, alpha * dom_dose);
+            const double wt = wc4 * std::exp(-zr);
+            comp_ex[rk] = wt * std::max(0., c_best_h[raw_c] - disp_min);
+            comp_en[rk] = wt * c_best_s[raw_c];
+        }
+    }
     std::vector<double> combined(ng);
     for (size_t j = 0; j < ng; ++j) {
         const auto& x = ev.values[j];
@@ -564,10 +871,55 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
         const double rate_ul_j = (!sp_linked[sp] && n_ul > sp_ul_n[sp])
                                  ? quotient(std::max(0., d_ul - sp_ul_d[sp]), n_ul - sp_ul_n[sp])
                                  : rate_ul_all;
-        const double rate_bleed = std::min(rate_ul_j, rate_xtalk);
+        const double rate_bleed = std::max(std::min(rate_ul_j, rate_xtalk), omega_mono * rate_ul_j);
         const double rate_j = std::max(std::min(rate_disp, rate_xtalk), rate_bleed);
         const auto a = sites * units, b = rate_j ? a / std::expm1(rate_j) : std::numeric_limits<double>::infinity();
-        const auto logp = double(census::log_tail(uint64_t(sites), uint64_t(hits), a, b));
+        const double logp_seq = double(census::log_tail(uint64_t(sites), uint64_t(hits), a, b));
+        double logp_zibb = -std::numeric_limits<double>::infinity();
+        if (omega_mono > 0. && (x.d > 0. || x.ad > 0.) && !hom_dom[sp] && n_tr_comps >= 1U) {
+            const double an_j = std::max(x.n, x.an - sh_dom[sp]);
+            const double ad_j = std::clamp(std::max(x.d, x.ad - sh_dom[sp]), 0., an_j);
+            const double sites_all = std::max(sites, std::round(an_j * sources[j].unit));
+            const double hits_all = std::min(sites_all, std::ceil(ad_j * sources[j].unit));
+            if (hits_all >= 1.) {
+                const uint32_t ti_sp = sp_tr_idx[sp];
+                const uint32_t self_cid = (ti_sp != UINT32_MAX) ? tr_comp_id[ti_sp] : UINT32_MAX;
+                double sum_ex = 0., sum_ex2 = 0., sum_en = 0., sum_en2 = 0.;
+                for (size_t cid = 0; cid < n_tr_comps; ++cid) {
+                    if (cid == self_cid || !(comp_en[cid] > 0.)) continue;
+                    sum_ex += comp_ex[cid];
+                    sum_ex2 += comp_ex[cid] * comp_ex[cid];
+                    sum_en += comp_en[cid];
+                    sum_en2 += comp_en[cid] * comp_en[cid];
+                }
+                if (sum_ex > 0. && sum_en > 0.) {
+                    const double mu_r = sum_ex / sum_en;
+                    double sum_w_dr2 = 0.;
+                    for (size_t cid = 0; cid < n_tr_comps; ++cid) {
+                        if (cid == self_cid || !(comp_en[cid] > 0.)) continue;
+                        const double dr = (comp_ex[cid] / comp_en[cid]) - mu_r;
+                        sum_w_dr2 += comp_en[cid] * dr * dr;
+                    }
+                    const double k_other = (sum_en2 > 0.) ? std::max(1., (sum_en * sum_en) / sum_en2) : 1.;
+                    const double emp_var_r = sum_w_dr2 / sum_en;
+                    const double post_var_r = ((mu_r * mu_r) / inv_cell_ext + (k_other - 1.) * emp_var_r) / k_other;
+                    const double ex_self = std::max(0., hits_all - disp_min);
+                    const double tot_s1 = sum_ex + ex_self;
+                    const double tot_s2 = sum_ex2 + ex_self * ex_self;
+                    const double km = (tot_s1 > 0.) ? std::max(0., 1. - tot_s2 / (tot_s1 * tot_s1)) : 0.;
+                    const double lam_c = omega_mono * (sum_ex * km) / sum_en;
+                    const double pi_lane = std::clamp(sum_en / std::max(1., exposure - dom_sites_exp - sites_all), 0., 1.);
+                    if (lam_c > 0. && pi_lane > 0.) {
+                        const double a_all = sites_all * units;
+                        const double a_eb = std::clamp((mu_r * mu_r) / std::max(1e-30, post_var_r), 1., std::max(1., a_all));
+                        const double b_z = a_eb / std::expm1(lam_c);
+                        logp_zibb = std::log(std::max(std::numeric_limits<double>::min(), pi_lane)) +
+                                    double(census::log_tail(uint64_t(sites_all), uint64_t(hits_all), a_eb, b_z));
+                    }
+                }
+            }
+        }
+        const auto logp = std::max(logp_seq, logp_zibb);
         check(logp <= 0. && std::isfinite(mark[sp]), "invalid interference evidence");
         z.interference = std::exp(std::min(0., logp + mark[sp]));
         combined[j] = std::max(z.replicate, z.interference);
@@ -587,6 +939,24 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
               std::isfinite(z.interference) && std::isfinite(z.identity), "invalid inference");
     }
 
+    {
+        const double least_co = std::max(1e-12, -std::log(std::clamp(alpha, 1e-12, 1.)));
+        double max_strict_net = 0.;
+        for (size_t j = 0; j < ng; ++j) {
+            if (result.genomes[j].margin > 0. && result.genomes[j].net > max_strict_net) max_strict_net = result.genomes[j].net;
+        }
+        const double u_co_act = quotient(max_strict_net, max_strict_net + least_co, 0.);
+        if (u_co_act > 0.) {
+            for (size_t j = 0; j < ng; ++j) {
+                auto& z = result.genomes[j];
+                const double blended_net = z.net + u_co_act * std::max(0., g_co_net[j] - z.net);
+                if (blended_net > z.net) {
+                    z.net = blended_net;
+                    z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
+                }
+            }
+        }
+    }
     // Species-level shared-landmark deconvolution. A species can lose its core landmarks to relatives in the
     // panel and keep only variable ones; its calls then have to come from shared landmarks that no called
     // species explains. O(1) RAM on active (d > 0) candidates; no work and no allocation on null samples.
@@ -674,8 +1044,9 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                 const double stick = std::max(1., extent * quotient(n_res, sources[g].length) * std::pow(p_loc, K_MER));
                 const double eff_priv = std::min(z.effective, quotient(x.d * x.d, x.bin_d2, x.d));
                 const double clumped = quotient(eff_priv + d_k1_un / stick, d_res);
-                const double within = occupancy_evidence(kept, relative_retention, m_res, d_res, n_res, z.effective, stick) +
-                                      flank_evidence(x, z.identity, relative_identity, quality) / stick;
+                const double occ_r = occupancy_evidence(kept, relative_retention, m_res, d_res, n_res, z.effective, stick);
+                const double flk_r = flank_evidence(x, z.identity, relative_identity, quality) / stick;
+                const double within = occ_r + (flk_r > 0. ? flk_r * std::exp(std::min(0., occ_r)) : flk_r);
                 // Cross-species shared landmarks span the most conserved fraction s_multi of the genome; a relative
                 // conserving relative_retention overall retains min(1, relative_retention / s_multi) of them.
                 const double s_multi = quotient((1. - std::min(1., d_k1_all / sh_ec_tot)) * sh_span, x.an);
@@ -693,30 +1064,253 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                 if (!sp_called[sp]) cur[sp] = rescue(sp);
             }
             for (;;) {
-                // Closest genome first: it explains the hits its relatives only borrow.
-                uint32_t pick = UINT32_MAX;
+                // Closest genome first: promote all exact-tied top (retention, identity) candidates synchronously
+                // before marking shared classes explained so identical twin sisters remain permutation-invariant.
+                uint32_t best_sp = UINT32_MAX;
                 for (uint32_t sp : cand_sps) {
                     if (sp_called[sp] || !(cur[sp].net > 0.) || result.genomes[best_g[sp]].identity < SPECIES_ANI_CUTOFF) continue;
-                    if (pick == UINT32_MAX ||
+                    if (best_sp == UINT32_MAX ||
                         std::tuple(cur[sp].retention, result.genomes[best_g[sp]].identity) >
-                        std::tuple(cur[pick].retention, result.genomes[best_g[pick]].identity)) pick = sp;
+                        std::tuple(cur[best_sp].retention, result.genomes[best_g[best_sp]].identity)) best_sp = sp;
                 }
-                if (pick == UINT32_MAX) break;
-                sp_called[pick] = 1U;
-                auto& z = result.genomes[best_g[pick]];
-                z.net = cur[pick].net;
-                z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
+                if (best_sp == UINT32_MAX) break;
+                const double best_ret = cur[best_sp].retention;
+                const double best_id  = result.genomes[best_g[best_sp]].identity;
+                std::vector<uint32_t> picks;
+                for (uint32_t sp : cand_sps) {
+                    if (sp_called[sp] || !(cur[sp].net > 0.) || result.genomes[best_g[sp]].identity < SPECIES_ANI_CUTOFF) continue;
+                    if (std::abs(cur[sp].retention - best_ret) <= 1e-12 &&
+                        std::abs(result.genomes[best_g[sp]].identity - best_id) <= 1e-12) {
+                        picks.push_back(sp);
+                    }
+                }
+                for (const uint32_t pick : picks) {
+                    sp_called[pick] = 1U;
+                    auto& z = result.genomes[best_g[pick]];
+                    z.net = cur[pick].net;
+                    z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
+                }
                 std::vector<uint32_t> touched;
-                for (const auto* list : {&sp_ecs[pick], &screens[pick]}) for (size_t ei : *list) {
-                    if (ec_explained[ei]) continue;
-                    ec_explained[ei] = 1U;
-                    for (const uint32_t nb : ev.shared_ecs[ei].key.sp) {
-                        if (nb < species && sp_is_cand[nb] && !sp_called[nb]) touched.push_back(nb);
+                for (const uint32_t pick : picks) {
+                    for (const auto* list : {&sp_ecs[pick], &screens[pick]}) for (size_t ei : *list) {
+                        if (ec_explained[ei]) continue;
+                        ec_explained[ei] = 1U;
+                        for (const uint32_t nb : ev.shared_ecs[ei].key.sp) {
+                            if (nb < species && sp_is_cand[nb] && !sp_called[nb]) touched.push_back(nb);
+                        }
                     }
                 }
                 std::sort(touched.begin(), touched.end());
                 touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
                 for (uint32_t nb : touched) cur[nb] = rescue(nb);
+            }
+
+            // Post-rescue co-presence promotion: synchronous monotone fixed-point iteration over `ec_explained`
+            // (least fixed point is strictly invariant to candidate/species-ID ordering).
+            {
+                const double least_co = std::max(1e-12, -std::log(std::clamp(alpha, 1e-12, 1.)));
+                std::vector<double> base_net(species, 0.);
+                for (uint32_t sp : cand_sps) base_net[sp] = result.genomes[best_g[sp]].net;
+                for (;;) {
+                    double max_post_net = 0.;
+                    for (uint32_t sp : cand_sps) {
+                        if (sp_called[sp] && result.genomes[best_g[sp]].net > max_post_net) {
+                            max_post_net = result.genomes[best_g[sp]].net;
+                        }
+                    }
+                    const double u_post_co = quotient(max_post_net, max_post_net + least_co, 0.);
+                    if (!(u_post_co > 0.)) break;
+                    std::vector<uint32_t> newly_called;
+                    for (uint32_t sp : cand_sps) {
+                        if (sp_called[sp]) continue;
+                        const uint32_t g = best_g[sp];
+                        auto& z = result.genomes[g];
+                        const double b_net = base_net[sp];
+                        if (z.identity < SPECIES_ANI_CUTOFF || !(g_co_net[g] > b_net)) continue;
+                        double d_exp_c = 0.;
+                        for (size_t ei : sp_ecs[sp]) {
+                            if (ec_explained[ei]) d_exp_c += static_cast<double>(ev.shared_ecs[ei].val.loci);
+                        }
+                        const double u_sh_exp = std::clamp(quotient(d_exp_c, std::max(1., d_sh_obs[sp])), 0., 1.);
+                        const double blended = b_net + (u_post_co * u_sh_exp) * (g_co_net[g] - b_net);
+                        if (blended > b_net) {
+                            z.net = blended;
+                            z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
+                            if (z.margin > 0.) newly_called.push_back(sp);
+                        }
+                    }
+                    if (newly_called.empty()) break;
+                    for (const uint32_t sp : newly_called) {
+                        sp_called[sp] = 1U;
+                        for (const auto* list : {&sp_ecs[sp], &screens[sp]}) {
+                            for (size_t ei : *list) ec_explained[ei] = 1U;
+                        }
+                    }
+                }
+            }
+
+            // Michelson-weighted congeneric spill-over calibration evaluated on a frozen `sp_called_pre` snapshot
+            // and applied across all genomes of each species so multi-assembly species cannot bypass demotion.
+            {
+                const double least_w = std::max(0., -std::log(std::clamp(alpha, 1e-12, 1.)));
+                const auto sp_called_pre = sp_called;
+                std::vector<double> sp_req_net(species, 0.);
+                for (uint32_t sp : cand_sps) {
+                    if (!sp_called_pre[sp]) continue;
+                    const uint32_t g = best_g[sp];
+                    const auto& x = ev.values[g];
+                    const uint64_t gen_a = sources[g].genus;
+                    double d_exp_higher = 0.;
+                    for (const auto* list : {&sp_ecs[sp], &screens[sp]}) {
+                        for (size_t ei : *list) {
+                            const auto& ec = ev.shared_ecs[ei];
+                            double max_um = 0.;
+                            for (const uint32_t m_raw : ec.key.sp) {
+                                const uint32_t s2 = m_raw & ~bystander_flag;
+                                if (s2 == sp || s2 >= species || !sp_called_pre[s2]) continue;
+                                const double m2 = ev.values[best_g[s2]].m;
+                                max_um = std::max(max_um, std::clamp(quotient(m2 - x.m, m2 + x.m), 0., 1.));
+                            }
+                            d_exp_higher += max_um * static_cast<double>(ec.val.loci);
+                        }
+                    }
+                    if (gen_a != 0ULL) {
+                        double max_um_gen = 0.;
+                        for (uint32_t s2 : cand_sps) {
+                            if (s2 == sp || !sp_called_pre[s2] || sources[best_g[s2]].genus != gen_a) continue;
+                            const double m2 = ev.values[best_g[s2]].m;
+                            max_um_gen = std::max(max_um_gen, std::clamp(quotient(m2 - x.m, m2 + x.m), 0., 1.));
+                        }
+                        d_exp_higher += max_um_gen * std::max(0., (x.ad - x.d) - d_sh_obs[sp]);
+                    }
+                    const double f_exp = std::clamp(quotient(d_exp_higher, std::max(1., x.ad)), 0., 1.);
+                    const double f2 = f_exp * f_exp;
+                    sp_req_net[sp] = (f2 * f2) * least_w;
+                }
+                for (size_t j = 0; j < ng; ++j) {
+                    const uint32_t sp = sources[j].species;
+                    if (sp >= species || !(sp_req_net[sp] > 0.)) continue;
+                    auto& z = result.genomes[j];
+                    if (!(z.margin > 0.)) continue;
+                    z.net -= sp_req_net[sp];
+                    z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
+                    if (!(z.margin > 0.) && !z.genus_or_family_ok) z.dose = 0.;
+                }
+                for (uint32_t sp : cand_sps) sp_called[sp] = 0U;
+                for (size_t j = 0; j < ng; ++j) {
+                    const uint32_t sp = sources[j].species;
+                    if (sp < species && sp_is_cand[sp] && result.genomes[j].margin > 0.) sp_called[sp] = 1U;
+                }
+            }
+
+            // Post-rescue outgroup equidistance check: when an unindexed species sits equidistant (~93-95% ANI) to
+            // multiple congeners, uncalled non-ascended sister species B exhibit private-landmark density exceeding
+            // two-lineage spill-over relative_retention * sum_C p_C from all called congeners C, whereas true >=96.83%-ANI
+            // conspecifics clear relative_identity via flk_rel_a (strictly order-independent across all species).
+            {
+                const double cut_gen_hom = std::pow(GENUS_ANI_CUTOFF, K_MER);
+                std::vector<uint32_t> act_sps, sp_act_idx(species, UINT32_MAX);
+                std::vector<double> sp_called_p(species, 0.);
+                for (uint32_t sp : cand_sps) {
+                    const uint32_t g = best_g[sp];
+                    if (g == UINT32_MAX) continue;
+                    sp_act_idx[sp] = static_cast<uint32_t>(act_sps.size());
+                    act_sps.push_back(sp);
+                    if (sp_called[sp]) sp_called_p[sp] = quotient(ev.values[g].d, ev.values[g].n);
+                }
+                const size_t n_act = act_sps.size();
+                if (n_act >= 2U) {
+                    std::vector<std::unordered_map<uint32_t, double>> gen_sh(n_act);
+                    for (const auto& ec : ev.shared_ecs) {
+                        if (ec.val.loci == 0U || ec.key.sp.size() < 2U) continue;
+                        std::vector<uint32_t> ai;
+                        for (const uint32_t m_raw : ec.key.sp) {
+                            const uint32_t s_id = m_raw & ~bystander_flag;
+                            if (s_id < species && sp_act_idx[s_id] != UINT32_MAX) ai.push_back(sp_act_idx[s_id]);
+                        }
+                        std::sort(ai.begin(), ai.end());
+                        ai.erase(std::unique(ai.begin(), ai.end()), ai.end());
+                        if (ai.size() < 2U) continue;
+                        const double ld = static_cast<double>(ec.val.loci);
+                        for (size_t ia = 0; ia < ai.size(); ++ia) {
+                            for (size_t ib = ia + 1; ib < ai.size(); ++ib) {
+                                const uint32_t u = ai[ia], v = ai[ib];
+                                if (u != v) { gen_sh[u][v] += ld; gen_sh[v][u] += ld; }
+                            }
+                        }
+                    }
+                    auto is_congener_pair = [&](size_t u, size_t v) noexcept -> bool {
+                        const uint32_t su = act_sps[u], sv = act_sps[v];
+                        if (sp_genus[su] != 0ULL && sp_genus[sv] != 0ULL && sp_genus[su] != sp_genus[sv]) return false;
+                        if (sp_genus[su] != 0ULL && sp_genus[su] == sp_genus[sv]) {
+                            const auto& xu = ev.values[best_g[su]];
+                            const auto& xv = ev.values[best_g[sv]];
+                            if ((xu.ad - xu.d) >= cut_gen_hom * std::max(1., xu.ad) &&
+                                (xv.ad - xv.d) >= cut_gen_hom * std::max(1., xv.ad)) return true;
+                        }
+                        const auto it = gen_sh[u].find(static_cast<uint32_t>(v));
+                        return it != gen_sh[u].end() &&
+                               it->second >= cut_gen_hom * std::min(std::max(1., d_sh_obs[su]), std::max(1., d_sh_obs[sv]));
+                    };
+                    std::vector<double> uncalled_out_kl(n_act, 0.);
+                    for (size_t ub = 0; ub < n_act; ++ub) {
+                        const uint32_t s_b = act_sps[ub];
+                        if (sp_called[s_b]) continue;
+                        const uint32_t gb = best_g[s_b];
+                        const auto& xb = ev.values[gb];
+                        const auto& zb = result.genomes[gb];
+                        if (!zb.genus_ok || !(xb.d >= cut_gen_hom * std::max(1., std::min(xb.ad, xb.n)))) continue;
+                        double sum_exp_rate = 0.;
+                        for (size_t uc = 0; uc < n_act; ++uc) {
+                            const uint32_t s_c = act_sps[uc];
+                            if (!sp_called[s_c] || !is_congener_pair(ub, uc)) continue;
+                            const auto& zc = result.genomes[best_g[s_c]];
+                            sum_exp_rate += (1. - std::pow(std::clamp(zc.identity, 0., 1.), K_MER)) * relative_retention * sp_called_p[s_c];
+                        }
+                        const double exp_db = std::min(xb.n, sum_exp_rate * xb.n);
+                        if (sum_exp_rate > 0. && xb.d > exp_db) {
+                            const double clump_b = quotient(zb.effective, xb.d);
+                            uncalled_out_kl[ub] = std::max(0., leak_evidence(xb.d, exp_db, xb.n, clump_b));
+                        }
+                    }
+                    for (size_t j = 0; j < ng; ++j) {
+                        auto& z = result.genomes[j];
+                        if (!(z.margin > 0.)) continue;
+                        const uint32_t s_a = sources[j].species;
+                        const uint32_t ua = sp_act_idx[s_a];
+                        if (ua == UINT32_MAX) continue;
+                        const auto& xa = ev.values[j];
+                        const double least_out = std::max(1e-12, -std::log(std::clamp(alpha, 1e-12, 1.)));
+                        const double u_id_a = std::clamp(
+                            quotient(relative_identity - z.identity, relative_identity - SPECIES_ANI_CUTOFF), 0., 1.);
+                        const double v12_def = std::max(0., -g_v12[j]);
+                        const double u_v12_a = quotient(v12_def, v12_def + least_out, 0.);
+                        if (!(u_id_a > 0.) && !(u_v12_a > 0.)) continue;
+                        double out_pen = 0.;
+                        for (size_t ub = 0; ub < n_act; ++ub) {
+                            if (ub == ua || sp_called[act_sps[ub]] || !(uncalled_out_kl[ub] > 0.)) continue;
+                            if (!is_congener_pair(ua, ub)) continue;
+                            const auto& xb = ev.values[best_g[act_sps[ub]]];
+                            // Smooth dominance weight on v12_def channel: only uncalled same-genus congeners carrying
+                            // strictly more private hit loci (`xb.d > xa.d`) penalize a >=96.83%-ANI rescued core call
+                            // (a true shared-core species with `xa.d >= xb.d` has `ex_d == 0` -> `u_dom_ex == 0`).
+                            const double ex_d = std::max(0., xb.d - xa.d);
+                            const double u_dom_ex = quotient(ex_d, ex_d + least_out, 0.);
+                            const double w_ub = std::max(u_id_a, u_v12_a * u_dom_ex);
+                            out_pen = std::max(out_pen, w_ub * uncalled_out_kl[ub]);
+                        }
+                        if (out_pen > 0.) {
+                            z.net -= out_pen;
+                            z.margin = std::min({z.identity - SPECIES_ANI_CUTOFF, z.occurrence, z.net});
+                            if (!(z.margin > 0.) && !z.genus_or_family_ok) z.dose = 0.;
+                        }
+                    }
+                    for (uint32_t sp : cand_sps) sp_called[sp] = 0U;
+                    for (size_t j = 0; j < ng; ++j) {
+                        const uint32_t sp = sources[j].species;
+                        if (sp < species && sp_is_cand[sp] && result.genomes[j].margin > 0.) sp_called[sp] = 1U;
+                    }
+                }
             }
 
             // Self-stopping species-level shared-landmark EM for deconvolved whole-genome abundance z.dose.
@@ -785,7 +1379,11 @@ inline Inference infer(const Experiment& sample, const Evidence& ev,
                         for (uint32_t sp : active_c) {
                             const auto& x = ev.values[best_g[sp]];
                             const double cap_sh = std::max(1., n_sh_vec[sp] * p_match[sp]);
-                            const double r_sh = poisson_occupied_share(m_attr[sp], std::min(cap_sh, d_attr[sp]), cap_sh);
+                            const double r_sh_raw = poisson_occupied_share(m_attr[sp], std::min(cap_sh, d_attr[sp]), cap_sh);
+                            const double u_sh = std::min(1., 2.0 * quotient(d_attr[sp], std::max(cap_sh, n_denom[sp] * p_match[sp])));
+                            const double u_sh2 = u_sh * u_sh;
+                            const double core_sh = u_sh2 * u_sh2;
+                            const double r_sh = r_sh_raw + core_sh * (1. - r_sh_raw);
                             const double m_sh_cap = std::min(m_attr[sp] * r_sh, std::max(0., x.am - x.m));
                             const double nxt = std::max(1e-12, (x.m + m_sh_cap) / (n_denom[sp] * p_match[sp]));
                             const double rel = std::fabs(nxt - theta[sp]) / std::max(theta[sp], 1e-12);
