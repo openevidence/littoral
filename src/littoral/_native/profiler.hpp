@@ -1553,7 +1553,8 @@ inline void SampleRun::analyze(linked::Evidence&& evidence) {
     stat_spill_bytes += ev.window_spill_bytes;
     std::vector<linked::Reference> reference(ng);
     for (uint32_t g = 0; g < ng; ++g) {
-        reference[g] = {idx.genomes[g].genome_bp, idx.genomes[g].species_idx, linked::sampling_unit(idx.genomes[g]), idx.species[idx.genomes[g].species_idx].genus_taxid};
+        const uint32_t sp_i = idx.genomes[g].species_idx;
+        reference[g] = {idx.genomes[g].genome_bp, sp_i, linked::sampling_unit(idx.genomes[g]), idx.species[sp_i].genus_taxid, idx.species[sp_i].family_taxid};
     }
     linked::Experiment sample{n_reads_input, n_bases_input, n_reads_micro, n_reads_host, n_reads_lc,
         global_qerr_fp, global_qerr_cnt, 0ULL, 0ULL, 0ULL, is_pe ? 2ULL : 1ULL};

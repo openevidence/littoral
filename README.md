@@ -8,11 +8,11 @@ It runs paired-end, single-end, PacBio HiFi, and Oxford Nanopore reads through o
 
 ![LITTORAL accuracy across species, resistance genes, strains, absent-species controls, and null tests](figures/fig1_accuracy_and_calibration.png)
 
-*Species, strain, and antimicrobial resistance accuracy alongside absent-species and negative controls. Panels A, B, and D compare LITTORAL with other tools on shared reference databases (marker-gene tools in panel A use their own); panel H compares 1.4.1 against 1.4.0.*
+*Species, strain, and antimicrobial resistance accuracy alongside absent-species and negative controls. Panels A, B, and D compare LITTORAL with other tools on shared reference databases (marker-gene tools in panel A use their own); panel H compares 1.4.2 against 1.4.1.*
 
 ## Why LITTORAL
 
-- **Fast profiling with bounded memory:** On an 8,522-genome database with human host filtering, LITTORAL streams the index in 0.33 GiB of RAM and finishes a marine short-read sample in 11.6 seconds (1.6x faster than Sylph with 7x less memory), or runs in memory in 10.0 seconds (1.9x faster at 4.98 GiB), and completes cleanly inside a strict 1 GiB container limit.
+- **Fast profiling with bounded memory:** On an 8,522-genome database with human host filtering, LITTORAL streams the index in 0.33 GiB of RAM and finishes a marine short-read sample in 11.5 seconds (1.7x faster than Sylph with 7x less memory), or runs in memory in 10.0 seconds (1.9x faster at 4.98 GiB), and completes cleanly inside a strict 1 GiB container limit.
 - **Stronger species, viral, and strain accuracy:** Across open multi-platform benchmarks and nine real Zymo mock communities, LITTORAL leads Sylph on species F1 (and has lower average abundance error on both open suites), with zero false calls on null controls and no relative called in eight full-depth absent-species isolates. Short viral genomes and plasmids retain up to 1,024 landmarks so a handful of reads suffices for detection, while absent relatives are usually reported at genus or family rank rather than forced to a false species call.
 - **Consensus resistance-gene profiling:** LITTORAL calls antimicrobial resistance genes directly from read alignments and links each allele to its host species when flanking sequence supports the assignment. It leads KMA on exact-allele and gene-family accuracy across clinical isolates.
 - **Deterministic and calibrated:** Every output table is reproducible across thread counts, read orders, mate swaps, and streaming or memory-mapped index modes. Null controls covering random DNA, human reads, repeats, reversed reads, and amplicons produce zero false calls.
@@ -92,15 +92,15 @@ LITTORAL stores canonical 53-base landmarks, the host Bloom filter, and the resi
 
 *Index disk footprint, build resources, profiling speed and memory against Sylph on 16 CPU threads, and an overview of the single-file landmark architecture.*
 
-Extra processors shorten runs further: on 60 threads with the index in memory, the marine sample and a deep *E. coli* isolate of 20 million read pairs take 6.2 and 6.5 seconds, and twenty small samples profiled together take under nine (7.7, 7.7, and 10.9 seconds when streamed). Extracting or classifying every read keeps a temporary table on disk, so allow at least 4 GiB of memory for large samples.
+Extra processors shorten runs further: on 60 threads with the index in memory, the marine sample and a deep *E. coli* isolate of 20 million read pairs take 6.1 and 5.8 seconds, and twenty small samples profiled together take under nine (7.8, 7.6, and 10.3 seconds when streamed). Extracting or classifying every read keeps a temporary table on disk, so allow at least 4 GiB of memory for large samples.
 
 | Benchmark | LITTORAL | Best incumbent | Takeaway |
 |---|---|---|---|
 | Real Zymo mocks (9 communities) | 0.917 F1 | 0.853 (Sylph) | Higher species F1 across nine real communities |
-| Open 8,522-genome suite | 0.779 F1 | 0.703 (Sylph) | Higher species F1 with lower abundance error |
+| Open 8,522-genome suite | 0.782 F1 | 0.703 (Sylph) | Higher species F1 with lower abundance error |
 | Open 2,506-genome suite | 0.653 F1 | 0.596 (Sylph) | Higher species F1 across short and long reads |
 | Clinical resistance genes (4 isolates) | 0.987 F1 | 0.861 (KMA) | Higher exact-allele and family accuracy |
-| Marine short reads (8,522 genomes, 16 threads) | 11.6 s, 0.33 GiB | 19.1 s, 2.33 GiB (Sylph) | 1.6x faster streamed with 7x less RAM |
+| Marine short reads (8,522 genomes, 16 threads) | 11.5 s, 0.33 GiB | 19.0 s, 2.30 GiB (Sylph) | 1.7x faster streamed with 7x less RAM |
 
 ## How It Works
 

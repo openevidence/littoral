@@ -393,7 +393,7 @@ int main() {
 
     // 2. Same 50x species with 25% accessory loss + 1,500 shared landmarks with a second 50x species,
     //    where 50 shared loci carry 2,000,000 molecules from a multicopy mobile cassette:
-    //    Under the R1 cap_sh = max(1, (n_denom - x.n) * p_match) bug, sp0 dose exploded to 222.95x!
+    //    Under the earlier cap_sh = max(1, (n_denom - x.n) * p_match) formulation, sp0 dose exploded to 222.95x!
     {
         Evidence ev;
         ev.query_centers = 8000000;
@@ -479,7 +479,7 @@ def test_sdist_metadata_and_platform_wheel_tags(tmp_path: Path) -> None:
     import importlib.util
 
     try:
-        assert importlib.metadata.version("littoral") == "1.4.1"
+        assert importlib.metadata.version("littoral") == "1.4.2"
     except importlib.metadata.PackageNotFoundError:
         pass
     if (ROOT / "setup.py").is_file() and importlib.util.find_spec("setuptools") is not None:
@@ -496,7 +496,7 @@ def test_sdist_metadata_and_platform_wheel_tags(tmp_path: Path) -> None:
                 check=True,
             )
             lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-            assert lines[-2:] == ["littoral", "1.4.1"]
+            assert lines[-2:] == ["littoral", "1.4.2"]
     from littoral import _backend
     old_env = {k: os.environ.get(k) for k in ("LITTORAL_DEBUG", "CXX", "CXXFLAGS", "LITTORAL_NO_ZLIB_NG", "LITTORAL_NO_OPENMP")}
     try:
@@ -1240,3 +1240,549 @@ int main() {
     subprocess.run([_cxx(), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", f"-I{inc}", str(src), "-o", str(exe)], check=True)
     rc = subprocess.run([str(exe)], check=False).returncode
     assert rc == 0, f"probe_v141_r2 failed with rc={rc}"
+
+
+def test_v142_gtdb_lso_transposon_and_carryover_rescue(tmp_path: Path) -> None:
+    """Mutant-proof v1.4.2 regression guard:
+    (1) 1-rep genus==0 (Format v4) & GTDB same-genus core-sharing recall + 3! permutation invariance,
+    (2) absent-species LSO genus_ok dominant-clade ZIBB + 7-locus transposon w_mc_j calibration,
+    (3) interference-suppressed carry-over donor dominance invariant + 4! permutation invariance.
+    """
+    src = tmp_path / "probe_v142.cpp"
+    src.write_text(
+        r"""
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <numeric>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "landmark_model.hpp"
+namespace litd::pdetail {
+inline int open_unlinked_tmp(const char*, std::string&, const char*) { return -1; }
+}
+
+using namespace litd::linked;
+
+static Experiment mk_exp(uint64_t frags, uint64_t bases) {
+    Experiment e{};
+    e.fragments = frags; e.bases = bases;
+    e.qual_expected = bases * 999ULL; e.qual_total = bases * 1000ULL; e.mates = 2;
+    return e;
+}
+
+static Observation mk_obs(double n, double d, double m, double an, double ad, double am, double ani,
+                          double pairs_ovr = -1., double apairs_ovr = -1., double bin_m2_ovr = -1.) {
+    Observation x{};
+    x.n = n; x.d = d; x.m = m; x.M = m; x.one = std::max(0.0, 2.0 * d - m);
+    const double c = m / std::max(1.0, d);
+    x.pairs = (pairs_ovr >= 0.) ? pairs_ovr : (d * c * std::max(0.0, c - 1.0));
+    x.an = an; x.ad = ad; x.am = am;
+    const double ac = am / std::max(1.0, ad);
+    x.apairs = (apairs_ovr >= 0.) ? apairs_ovr : (ad * ac * std::max(0.0, ac - 1.0));
+    x.div = std::min(1024.0, std::max(1.0, d));
+    x.bins = std::max(1.0, std::min(64.0, std::max(1.0, d)));
+    x.bin_d2 = std::max(d, (d * d) / 64.0);
+    x.bin_m2 = (bin_m2_ovr >= 0.) ? bin_m2_ovr : std::max(m, (m * m) / 64.0);
+    x.gap = d > 0.0 ? 1.0 / std::max(4.0, d) : 1.0;
+    x.kuipd = 0.02; x.kuipv = 0.02;
+    const double q = 0.999;
+    const double eff_m = std::max(1.0, m);
+    const double eff_d = std::max(1.0, d);
+    const double p_m = q * ani + (1.0 - q) * (1.0 - ani) / 3.0;
+    x.eq = eff_m * 30.0 * p_m; x.ne = eff_m * 30.0 * (1.0 - p_m);
+    x.loc = eff_d; x.loc_eq = eff_d * 30.0 * p_m; x.loc_ne = eff_d * 30.0 * (1.0 - p_m);
+    x.peer_eq = eff_m * 30.0 * 0.998; x.peer_ne = eff_m * 30.0 * 0.002;
+    x.negn = 1000000; x.negd = 0;
+    return x;
+}
+
+int main() {
+    int fail_mask = 0;
+
+    // [Bit 1]: 1-rep-per-species `genus == 0` (Format v4) AND `GTDB` (same genus) core-sharing E. coli + Shigella:
+    // True present species 0 (`98.5%` ANI, accessory `n=4415, d=530, m=2447`, whole-genome `an=20415, ad=16530, am=78447`,
+    // `all_rate=0.810`) shares 16,000 core loci in `shared_ecs` with two absent congeners (`96.2%` ANI, `n=3500, d=560 > 530`).
+    for (uint64_t gen_mode : {0ULL, 561ULL}) {
+        std::vector<Observation> base_obs = {
+            mk_obs(4415, 530, 2447, 20415, 16530, 78447, 0.9850),
+            mk_obs(8714, 598, 2802, 24714, 16598, 78802, 0.9450),
+            mk_obs(8500, 560, 2650, 24500, 16560, 78650, 0.9440),
+        };
+        std::vector<uint32_t> perm = {0, 1, 2};
+        double ref_m0 = 0.;
+        bool first_p = true;
+        do {
+            Evidence ev{};
+            ev.query_centers = 220000ULL;
+            ev.values.resize(3); ev.reference.resize(3); ev.overlap.resize(3);
+            std::vector<Reference> refs(3);
+            for (uint32_t orig = 0; orig < 3; ++orig) {
+                uint32_t ps = perm[orig];
+                ev.values[ps] = base_obs[orig];
+                refs[ps].length = 5000000ULL;
+                refs[ps].species = ps;
+                refs[ps].unit = 1.0;
+                refs[ps].genus = gen_mode;
+            }
+            SharedEcEntry ec{};
+            ec.key.sp = {perm[0], perm[1], perm[2]};
+            std::sort(ec.key.sp.begin(), ec.key.sp.end());
+            ec.val.loci = 16000U;
+            ec.val.distinct = 80000U;
+            ev.shared_ecs.push_back(ec);
+            auto fit = infer(mk_exp(120000, 36000000), ev, refs, 3U, 0.01);
+            const auto& z0 = fit.genomes[perm[0]];
+            const auto& z1 = fit.genomes[perm[1]];
+            const auto& z2 = fit.genomes[perm[2]];
+            if (!(z0.margin > 0.) || (z1.margin > 0.) || (z2.margin > 0.)) fail_mask |= 1;
+            if (first_p) { ref_m0 = z0.margin; first_p = false; }
+            else if (std::abs(z0.margin - ref_m0) > 1e-12) fail_mask |= 1;
+        } while (std::next_permutation(perm.begin(), perm.end()));
+    }
+
+    // [Bit 2]: Absent-species LSO isolate (`91.2–91.5%` ANI `genus_ok` dominant clade, 0 species passing `infer()`)
+    // + 12 non-homologous trace bleed clades + 7-locus IS6 transposon pile-up (`698` reads on 7 shared loci, `10` singleton private hits):
+    {
+        const size_t n_sp = 15;
+        Evidence ev{};
+        ev.query_centers = 450000ULL;
+        ev.values.resize(n_sp); ev.reference.resize(n_sp); ev.overlap.resize(n_sp);
+        std::vector<Reference> refs(n_sp);
+        ev.values[0] = mk_obs(14356, 480, 15000, 15800, 920, 32000, 0.9150);
+        ev.values[1] = mk_obs(13900, 410, 13000, 15400, 860, 29000, 0.9120);
+        refs[0].length = 2800000ULL; refs[0].species = 0U; refs[0].unit = 1.0; refs[0].genus = 1279ULL;
+        refs[1].length = 2750000ULL; refs[1].species = 1U; refs[1].unit = 1.0; refs[1].genus = 1279ULL;
+        ev.values[2] = mk_obs(16299, 10, 11, 17577, 17, 708, 0.9770, /*pairs=*/2.0, /*apairs=*/240000.0, /*bin_m2=*/11.0);
+        refs[2].length = 2900000ULL; refs[2].species = 2U; refs[2].unit = 1.0; refs[2].genus = 1716ULL;
+        for (size_t i = 3; i < n_sp; ++i) {
+            const double dh = static_cast<double>(4 + (i % 4));
+            ev.values[i] = mk_obs(18000, dh, dh, 19000, dh, dh, 0.9800, 0.0, 0.0);
+            refs[i].length = 3000000ULL; refs[i].species = static_cast<uint32_t>(i); refs[i].unit = 1.0; refs[i].genus = static_cast<uint64_t>(5000 + i);
+        }
+        auto fit = infer(mk_exp(800000, 240000000), ev, refs, n_sp, 0.01);
+        if (fit.genomes[2].margin > 0.) fail_mask |= 2;
+        for (size_t i = 0; i < n_sp; ++i) {
+            if (fit.genomes[i].margin > 0.) fail_mask |= 2;
+        }
+    }
+
+    // [Bit 4]: Interference-suppressed donor (`occ <= 0`, `interference > replicate`) must NOT let
+    // `rescue()` falsely call absent sister (`occ > 0`) via shared core ECs, across all `4! = 24` permutations:
+    {
+        std::vector<uint32_t> perm = {0, 1, 2, 3};
+        do {
+            Evidence ev{}; ev.query_centers = 400000ULL;
+            ev.values.resize(4); ev.reference.resize(4); ev.overlap.resize(4);
+            std::vector<Reference> refs(4);
+            const Observation core_obs[4] = {
+                mk_obs(20000, 19800, 3500000, 22000, 21800, 3800000, 0.9995),
+                mk_obs( 7500,     8,      16, 11100,  3608,    9516, 0.9980),
+                mk_obs(  500,     7,       9,  4100,  3607,    9509, 0.9900),
+                mk_obs(15000,     0,       0, 15000,     0,       0, 0.5000),
+            };
+            const uint64_t gens[4] = {561ULL, 1279ULL, 1279ULL, 9999ULL};
+            for (uint32_t orig = 0; orig < 4; ++orig) {
+                uint32_t ps = perm[orig];
+                ev.values[ps] = core_obs[orig];
+                refs[ps].length = (orig == 0) ? 5000000ULL : 3000000ULL;
+                refs[ps].species = ps;
+                refs[ps].unit = 1.0;
+                refs[ps].genus = gens[orig];
+            }
+            SharedEcEntry ec{};
+            ec.key.sp = {std::min(perm[1], perm[2]), std::max(perm[1], perm[2])};
+            ec.val.loci = 3600U; ec.val.distinct = 9500U;
+            ev.shared_ecs.push_back(ec);
+            auto fit = infer(mk_exp(2500000, 750000000), ev, refs, 4U, 0.01);
+            if (!(fit.genomes[perm[0]].margin > 0.) ||
+                (fit.genomes[perm[1]].occurrence > 0.) ||
+                !(fit.genomes[perm[2]].occurrence > 0.) ||
+                (fit.genomes[perm[2]].margin > 0.)) {
+                fail_mask |= 4;
+            }
+        } while (std::next_permutation(perm.begin(), perm.end()));
+    }
+
+    std::printf("V142_PROBE fail_mask=%d\n", fail_mask);
+    return fail_mask == 0 ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "probe_v142"
+    inc = Path(__file__).resolve().parents[1] / "src" / "littoral" / "_native"
+    subprocess.run(
+        [_cxx(), "-std=c++20", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", f"-I{inc}", str(src), "-o", str(exe)],
+        check=True,
+    )
+    rc = subprocess.run([str(exe)], check=False).returncode
+    assert rc == 0, f"probe_v142 failed with rc={rc}"
+
+
+def test_v142_dominance_suppression_and_flank_continuity(tmp_path: Path) -> None:
+    """Mutant-proof v1.4.2 continuity & multi-strain invariance guard:
+    (1) multi-assembly no-self-sabotage, pure/co-infection core-sharing panel monotonicity, bystander_flag,
+        two-sided Format v4 k == 1 species-private dominance, and single-window replicate-pileup immunity,
+    (2) monotone two-channel outgroup equidistance across flank identities 0.962 -> 1.0000 with zero bandpass hump,
+    (3) C^0-continuous shared multicopy weighting and rescue() continuity across cutoff with k == 1 preservation.
+    """
+    src = tmp_path / "probe_v142_cont.cpp"
+    src.write_text(
+        r"""
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#include "landmark_model.hpp"
+namespace litd::pdetail {
+inline int open_unlinked_tmp(const char*, std::string&, const char*) { return -1; }
+}
+
+using namespace litd::linked;
+
+template <typename RefT = Reference>
+static RefT mk_ref(uint64_t len, uint32_t sp, uint64_t gen, uint64_t fam) {
+    RefT r{};
+    r.length = len; r.species = sp; r.unit = 1.0; r.genus = gen;
+    if constexpr (requires { r.family; }) { r.family = fam; }
+    return r;
+}
+
+static Experiment mk_exp(uint64_t frags, uint64_t bases) {
+    Experiment e{};
+    e.fragments = frags; e.bases = bases;
+    e.qual_expected = bases * 999ULL; e.qual_total = bases * 1000ULL; e.mates = 2;
+    return e;
+}
+
+static Observation mk_obs(double n, double d, double m, double an, double ad, double am, double ani, bool single_win = false) {
+    Observation x{};
+    x.n = n; x.d = d; x.m = m; x.M = m;
+    x.one = std::max(0., 2. * d - m);
+    const double c = (d > 0.) ? (m / d) : 1.;
+    x.pairs = d * c * std::max(0., c - 1.);
+    x.an = an; x.ad = ad; x.am = am;
+    const double ac = (ad > 0.) ? (am / ad) : 1.;
+    x.apairs = ad * ac * std::max(0., ac - 1.);
+    x.div = single_win ? std::min(1., d) : std::min(1024., d);
+    x.bins = single_win ? (d > 0. ? 1. : 0.) : ((d > 0.) ? std::min(64., std::max(4., d)) : 0.);
+    x.bin_d2 = single_win ? (d * d) : ((x.bins > 0.) ? std::max(d, (d * d) / x.bins) : 0.);
+    x.bin_m2 = single_win ? (m * m) : ((x.bins > 0.) ? std::max(m, (m * m) / x.bins) : 0.);
+    x.gap = (d > 0.) ? (1. / std::max(4., d)) : 1.;
+    x.kuipd = 0.02; x.kuipv = 0.02;
+    const double q = 0.999;
+    const double pm = q * ani + (1. - q) * (1. - ani) / 3.;
+    x.eq = m * 30. * pm; x.ne = m * 30. * (1. - pm);
+    x.loc = d; x.loc_eq = d * 30. * pm; x.loc_ne = d * 30. * (1. - pm);
+    x.peer_eq = m * 30. * 0.998; x.peer_ne = m * 30. * 0.002;
+    x.negn = 500000; x.negd = 0;
+    return x;
+}
+
+int main() {
+    int fail_mask = 0;
+
+    // --- [Bit 1]: Multi-assembly no-self-sabotage, pure/co-infection core-sharing panel monotonicity, bystander_flag,
+    //              and genuinely interference-suppressed (`occ <= 0`) single-strain carry-over donor suppression ---
+    {
+        // 1a: Multi-assembly species 1 (`1A` close strain + `1B` distant conspecific strain with d=3, occ <= 0):
+        Evidence ev1{};
+        ev1.query_centers = 400000ULL;
+        ev1.values = {
+            mk_obs(20000, 19800, 3500000, 22000, 21800, 3800000, 0.9995),
+            mk_obs( 1500,   150,     450, 19500, 18150,   54450, 0.9900),
+            mk_obs( 3000,     3,       3, 21000, 18003,   54003, 0.9850),
+        };
+        ev1.reference.resize(3); ev1.overlap.resize(3);
+        std::vector<Reference> refs1 = {
+            mk_ref(6000000ULL, 0U, 286ULL, 135621ULL),
+            mk_ref(5000000ULL, 1U, 561ULL, 543ULL),
+            mk_ref(5100000ULL, 1U, 561ULL, 543ULL),
+        };
+        SharedEcEntry ec1{}; ec1.key.sp = {1U}; ec1.val = {18000ULL, 54000ULL, 6000ULL};
+        ev1.shared_ecs.push_back(ec1);
+        auto fit1 = infer(mk_exp(2500000, 750000000), ev1, refs1, 2U, 0.01);
+        if (!(fit1.genomes[1].margin > 0.)) fail_mask |= 1;
+
+        // 1b & 1c: Pure 100-species panel, co-infection, and bystander_flag:
+        for (int mode = 0; mode < 3; ++mode) {
+            const uint32_t n_sp = (mode == 0) ? 100U : 3U;
+            Evidence evb{};
+            evb.query_centers = 400000ULL;
+            evb.values.resize(n_sp); evb.reference.resize(n_sp); evb.overlap.resize(n_sp);
+            std::vector<Reference> refsb(n_sp);
+            for (uint32_t i = 0; i < n_sp; ++i) {
+                evb.values[i] = mk_obs(15000, 0, 0, 15000, 0, 0, 0.50);
+                refsb[i] = mk_ref(5000000ULL, i, 1000ULL + i, 2000ULL + i);
+            }
+            if (mode == 0) {
+                evb.values[0] = mk_obs(4415, 530, 53000, 20415, 16530, 1653000, 0.9850);
+                evb.values[1] = mk_obs(8000,   2,     2, 24000, 16002, 1600002, 0.9850);
+            } else {
+                evb.values[0] = mk_obs(4415, 530,  2447, 20415, 16530,   78447, 0.9850);
+                evb.values[1] = mk_obs(8000,   3,     3, 24000, 16003,   76003, 0.9850);
+                evb.values[2] = mk_obs(20000, 19800, 3500000, 22000, 21800, 3800000, 0.9995);
+            }
+            refsb[0].genus = 561ULL; refsb[1].genus = 561ULL;
+            SharedEcEntry ecb{};
+            ecb.key.sp = {0U, mode == 2 ? (1U | bystander_flag) : 1U};
+            ecb.val = {16000ULL, mode == 0 ? 1600000ULL : 76000ULL, 5000ULL};
+            evb.shared_ecs.push_back(ecb);
+            auto fitb = infer(mk_exp(mode == 0 ? 20000000ULL : 2500000ULL, mode == 0 ? 6000000000ULL : 750000000ULL), evb, refsb, n_sp, 0.01);
+            if (!(fitb.genomes[0].margin > 0.) || (fitb.genomes[1].margin > 0.)) fail_mask |= 1;
+        }
+
+        // 1d: Genuinely interference-suppressed (`occ <= 0`, `interference > replicate`) 1-strain carry-over donor
+        //     (`sp 1`: `n=7500, d=8, m=16` -> `occ < 0`, `all_rate = 0.325 >= cutoff`) vs absent sister (`sp 2`: `n=500, d=7, m=9` -> `occ > 0`),
+        //     sharing `3,600` core loci across all `4!` species-ID permutations:
+        {
+            std::vector<uint32_t> perm = {0, 1, 2, 3};
+            do {
+                Evidence evc{}; evc.query_centers = 400000ULL;
+                evc.values.resize(4); evc.reference.resize(4); evc.overlap.resize(4);
+                std::vector<Reference> refsc(4);
+                const Observation core_obs[4] = {
+                    mk_obs(20000, 19800, 3500000, 22000, 21800, 3800000, 0.9995),
+                    mk_obs( 7500,     8,      16, 11100,  3608,    9516, 0.9980),
+                    mk_obs(  500,     7,       9,  4100,  3607,    9509, 0.9900),
+                    mk_obs(15000,     0,       0, 15000,     0,       0, 0.5000),
+                };
+                const uint64_t gens[4] = {561ULL, 1279ULL, 1279ULL, 9999ULL};
+                for (uint32_t orig = 0; orig < 4; ++orig) {
+                    uint32_t ps = perm[orig];
+                    evc.values[ps] = core_obs[orig];
+                    refsc[ps] = mk_ref((orig == 0) ? 5000000ULL : 3000000ULL, ps, gens[orig], gens[orig]);
+                }
+                SharedEcEntry ecc{};
+                ecc.key.sp = {std::min(perm[1], perm[2]), std::max(perm[1], perm[2])};
+                ecc.val = {3600ULL, 9500ULL, 1200ULL};
+                evc.shared_ecs.push_back(ecc);
+                auto fitc = infer(mk_exp(2500000, 750000000), evc, refsc, 4U, 0.01);
+                if (!(fitc.genomes[perm[0]].margin > 0.) ||
+                    (fitc.genomes[perm[1]].occurrence > 0.) ||
+                    !(fitc.genomes[perm[2]].occurrence > 0.) ||
+                    (fitc.genomes[perm[2]].margin > 0.)) {
+                    fail_mask |= 1;
+                }
+            } while (std::next_permutation(perm.begin(), perm.end()));
+        }
+    }
+
+    // --- [Bit 2]: Flank-identity monotonicity (`0.985 -> 1.0000` at `xb.d = 598`) ---
+    for (uint64_t gen_mode : {0ULL, 561ULL}) {
+        double prev_margin = -1e9, prev_net = -1e9;
+        for (double ani_ec : {0.985, 0.990, 0.995, 0.998, 0.999, 0.9999, 1.0000}) {
+            Evidence ev{};
+            ev.query_centers = 220000ULL;
+            ev.values = {
+                mk_obs(4415, 530, 2447, 20415, 16530, 78447, ani_ec),
+                mk_obs(8714, 598, 2802, 24714, 16598, 78802, 0.9450),
+                mk_obs(8500, 560, 2650, 24500, 16560, 78650, 0.9440),
+            };
+            ev.reference.resize(3); ev.overlap.resize(3);
+            std::vector<Reference> refs(3);
+            for (uint32_t i = 0; i < 3; ++i) refs[i] = mk_ref(5000000ULL, i, gen_mode, 543ULL);
+            SharedEcEntry ec{}; ec.key.sp = {0U, 1U, 2U}; ec.val = {16000ULL, 80000ULL, 5000ULL};
+            ev.shared_ecs.push_back(ec);
+            auto fit = infer(mk_exp(120000, 36000000), ev, refs, 3U, 0.01);
+            const double m0 = fit.genomes[0].margin, n0 = fit.genomes[0].net;
+            if (!(m0 > 0.) || m0 + 1e-12 < prev_margin || n0 + 1e-12 < prev_net ||
+                (fit.genomes[1].margin > 0.) || (fit.genomes[2].margin > 0.)) {
+                fail_mask |= 2;
+            }
+            prev_margin = m0;
+            prev_net = n0;
+        }
+    }
+
+    // --- [Bit 4]: Shared-landmark continuity across `cutoff * sh_n = 3073.57` ---
+    {
+        double prev_net = 0.;
+        bool has_prev = false;
+        for (int d_sh = 3070; d_sh <= 3078; ++d_sh) {
+            Evidence ev{};
+            ev.query_centers = 100000ULL;
+            const double ad = 600.0 + static_cast<double>(d_sh);
+            const double am = 900.0 + 50.0 * static_cast<double>(d_sh);
+            ev.values = {mk_obs(5000, 600, 900, 15000, ad, am, 0.9850)};
+            ev.reference.resize(1); ev.overlap.resize(1);
+            std::vector<Reference> refs = {mk_ref(5000000ULL, 0U, 561ULL, 543ULL)};
+            auto fit = infer(mk_exp(200000, 60000000), ev, refs, 1U, 0.01);
+            const auto& z = fit.genomes[0];
+            if (z.margin > 0. || z.all_rate > 0.30 || (has_prev && std::abs(z.net - prev_net) > 0.5)) {
+                fail_mask |= 4;
+            }
+            prev_net = z.net;
+            has_prev = true;
+        }
+    }
+
+    // --- [Bit 8]: Outgroup equidistance zero bandpass hump (`xb.d = 900` monotone non-decreasing `0.970 -> 1.000`
+    //              AND equidistant unindexed sister `d = 450` vs `d = 800` rejected across `0.962 -> 0.995`) ---
+    {
+        double prev_net = -1e9;
+        for (double ani_ec : {0.970, 0.975, 0.980, 0.985, 0.990, 0.995, 0.999, 1.000}) {
+            Evidence ev{}; ev.query_centers = 220000ULL;
+            ev.values = {
+                mk_obs(4415, 530, 2447, 20415, 16530, 78447, ani_ec),
+                mk_obs(8714, 900, 4200, 24714, 16900, 80200, 0.9450),
+            };
+            ev.reference.resize(2); ev.overlap.resize(2);
+            std::vector<Reference> refs = {mk_ref(5000000ULL, 0U, 561ULL, 543ULL), mk_ref(5000000ULL, 1U, 561ULL, 543ULL)};
+            SharedEcEntry ec{}; ec.key.sp = {0U, 1U}; ec.val = {16000ULL, 76000ULL, 5000ULL};
+            ev.shared_ecs.push_back(ec);
+            auto fit = infer(mk_exp(120000, 36000000), ev, refs, 2U, 0.01);
+            if (fit.genomes[0].net + 1e-9 < prev_net) fail_mask |= 8;
+            prev_net = fit.genomes[0].net;
+        }
+        for (double ani_a : {0.962, 0.970, 0.975, 0.980, 0.983, 0.986, 0.990, 0.995}) {
+            Evidence ev{}; ev.query_centers = 220000ULL;
+            ev.values = {
+                mk_obs(5000, 450, 4500, 21000, 16450, 164500, ani_a),
+                mk_obs(5000, 800, 8000, 21000, 16800, 168000, 0.9450),
+            };
+            ev.reference.resize(2); ev.overlap.resize(2);
+            std::vector<Reference> refs = {mk_ref(5000000ULL, 0U, 561ULL, 543ULL), mk_ref(5000000ULL, 1U, 561ULL, 543ULL)};
+            SharedEcEntry ec{}; ec.key.sp = {0U, 1U}; ec.val = {16000ULL, 160000ULL, 5000ULL};
+            ev.shared_ecs.push_back(ec);
+            auto fit = infer(mk_exp(300000, 90000000), ev, refs, 2U, 0.01);
+            if (fit.genomes[0].margin > 0.) fail_mask |= 8;
+        }
+    }
+
+    // --- [Bit 16]: Two-sided `k == 1` species-private support (`sp_k1_loci`, `sp_k1_mol`) in `sp_interf_supp` / `supp_dom`
+    //               + `zj.interference > zj.replicate` single-window `bins = 1` pile-up immunity ---
+    {
+        // (a) Multi-strain true pathogen (`0A` + `0B` sharing 99% of private loci in `k == 1` `{0}`) + 1-strain stray congener:
+        {
+            const uint32_t n_sp = 13U;
+            Evidence ev{}; ev.query_centers = 400000ULL;
+            ev.values.resize(n_sp + 1U); ev.reference.resize(n_sp + 1U); ev.overlap.resize(n_sp + 1U);
+            std::vector<Reference> refs(n_sp + 1U);
+            ev.values[0] = mk_obs(   44,     5,      24, 16569, 16530,   78447, 0.9850); // sp 0 strain 0A
+            ev.values[1] = mk_obs(   44,     2,       8, 16569, 16527,   78431, 0.9840); // sp 0 strain 0B
+            ev.values[2] = mk_obs( 8000,     8,      30, 24000, 16008,   76030, 0.9850); // sp 1 1-strain stray congener (`occ < 0`)
+            ev.values[3] = mk_obs(20000, 19800, 3500000, 22000, 21800, 3800000, 0.9995); // sp 2 deep dominant species
+            refs[0] = mk_ref(5000000ULL, 0U, 561ULL, 543ULL);
+            refs[1] = mk_ref(5000000ULL, 0U, 561ULL, 543ULL);
+            refs[2] = mk_ref(5000000ULL, 1U, 561ULL, 543ULL);
+            refs[3] = mk_ref(6000000ULL, 2U, 286ULL, 135621ULL);
+            for (uint32_t s = 3; s < n_sp; ++s) {
+                ev.values[s + 1U] = mk_obs(15000, 5, 6, 15000, 5, 6, 0.50);
+                refs[s + 1U] = mk_ref(4000000ULL, s, 7000ULL + s, 8000ULL + s);
+            }
+            SharedEcEntry ec_k1{}; ec_k1.key.sp = {0U}; ec_k1.val = {525ULL, 2423ULL, 200ULL};
+            SharedEcEntry ec_k2{}; ec_k2.key.sp = {0U, 1U}; ec_k2.val = {16000ULL, 76000ULL, 5000ULL};
+            ev.shared_ecs = {ec_k1, ec_k2};
+            auto fit = infer(mk_exp(2500000, 750000000), ev, refs, n_sp, 0.01);
+            if (!(fit.genomes[0].margin > 0.) || (fit.genomes[2].margin > 0.)) fail_mask |= 16;
+        }
+
+        // (b) Multi-strain interference-suppressed carry-over donor (`1A` + `1B` sharing `k == 1` `{1}`: `20` loci / `40` mol)
+        //     must STILL suppress 1-strain absent sister (`sp 2`: `n=900, d=12, m=18, occ > 0`):
+        {
+            const uint32_t n_sp = 10U;
+            Evidence ev{}; ev.query_centers = 400000ULL;
+            ev.values.resize(n_sp + 1U); ev.reference.resize(n_sp + 1U); ev.overlap.resize(n_sp + 1U);
+            std::vector<Reference> refs(n_sp + 1U);
+            ev.values[0] = mk_obs(20000, 19800, 3500000, 22000, 21800, 3800000, 0.9995); // sp 0 dominant
+            ev.values[1] = mk_obs( 5000,     4,       6,  8620,  3624,    9546, 0.9980); // sp 1 strain 1A (`occ < 0`)
+            ev.values[2] = mk_obs( 5000,     3,       5,  8620,  3623,    9545, 0.9975); // sp 1 strain 1B (`occ < 0`)
+            ev.values[3] = mk_obs(  900,    12,      18,  4500,  3612,    9518, 0.9900); // sp 2 absent sister (`occ > 0`)
+            refs[0] = mk_ref(5000000ULL, 0U, 561ULL, 543ULL);
+            refs[1] = mk_ref(3000000ULL, 1U, 1279ULL, 1279ULL);
+            refs[2] = mk_ref(3000000ULL, 1U, 1279ULL, 1279ULL);
+            refs[3] = mk_ref(3000000ULL, 2U, 1279ULL, 1279ULL);
+            for (uint32_t s = 3; s < n_sp; ++s) {
+                ev.values[s + 1U] = mk_obs(15000, 5, 6, 15000, 5, 6, 0.50);
+                refs[s + 1U] = mk_ref(3000000ULL, s, 8000ULL + s, 9000ULL + s);
+            }
+            SharedEcEntry ec_k1{}; ec_k1.key.sp = {1U}; ec_k1.val = {20ULL, 40ULL, 10ULL};
+            SharedEcEntry ec_k2{}; ec_k2.key.sp = {1U, 2U}; ec_k2.val = {3600ULL, 9500ULL, 1200ULL};
+            ev.shared_ecs = {ec_k1, ec_k2};
+            auto fit = infer(mk_exp(2500000, 750000000), ev, refs, n_sp, 0.01);
+            if ((fit.genomes[1].occurrence > 0.) || !(fit.genomes[3].occurrence > 0.) || (fit.genomes[3].margin > 0.)) {
+                fail_mask |= 16;
+            }
+        }
+
+        // (c) Single-window `bins = 1` replicate-failed pile-up (`replicate == 1.0`, `interference << replicate`) must NEVER set `sp_interf_supp`:
+        {
+            Evidence ev{}; ev.query_centers = 100000ULL;
+            ev.values = {
+                mk_obs( 1500, 15, 25, 17500, 16015, 320025, 0.9900, false), // sp 0 true core-sharing species
+                mk_obs(15000, 20, 40, 31000, 16020, 320040, 0.9850, true),  // sp 1 1-window `bins = 1` repeat pile-up!
+            };
+            ev.reference.resize(2); ev.overlap.resize(2);
+            std::vector<Reference> refs = {mk_ref(5000000ULL, 0U, 561ULL, 543ULL), mk_ref(5000000ULL, 1U, 561ULL, 543ULL)};
+            SharedEcEntry ec{}; ec.key.sp = {0U, 1U}; ec.val = {16000ULL, 320000ULL, 5000ULL};
+            ev.shared_ecs.push_back(ec);
+            auto fit = infer(mk_exp(200000, 60000000), ev, refs, 2U, 0.01);
+            if (!(fit.genomes[0].margin > 0.) || (fit.genomes[1].margin > 0.)) fail_mask |= 16;
+        }
+    }
+
+    // --- [Bit 32]: Smooth `rescue()` continuity across `z.all_rate == cutoff` (`ad = 2948..2952`)
+    //               AND multi-assembly `k == 1` rescue preserved when `+1` `k >= 2` shared hit is added ---
+    {
+        double prev_net = 0.;
+        bool has_prev = false;
+        for (int ad : {2948, 2949, 2950, 2951, 2952}) {
+            Evidence ev{}; ev.query_centers = 100000ULL;
+            ev.values = {
+                mk_obs(2000, 20, 500, 10000, static_cast<double>(ad), static_cast<double>(ad) * 25., 0.9990),
+                mk_obs(8000,  0,   0, 16000, static_cast<double>(ad - 20), static_cast<double>(ad - 20) * 25., 0.50),
+            };
+            ev.reference.resize(2); ev.overlap.resize(2);
+            std::vector<Reference> refs = {mk_ref(5000000ULL, 0U, 561ULL, 543ULL), mk_ref(5000000ULL, 1U, 561ULL, 543ULL)};
+            SharedEcEntry ec{}; ec.key.sp = {0U, 1U};
+            ec.val = {static_cast<uint64_t>(ad - 20), static_cast<uint64_t>((ad - 20) * 25), 1000ULL};
+            ev.shared_ecs.push_back(ec);
+            auto fit = infer(mk_exp(100000, 30000000), ev, refs, 2U, 0.01);
+            const auto& z0 = fit.genomes[0];
+            if (!(z0.margin > 0.) || (has_prev && std::abs(z0.net - prev_net) > 1.0)) fail_mask |= 32;
+            prev_net = z0.net;
+            has_prev = true;
+        }
+        for (uint64_t k2_hits : {0ULL, 1ULL, 2ULL}) {
+            const double ad = 20.0 + 2920.0 + static_cast<double>(k2_hits);
+            Evidence ev{}; ev.query_centers = 100000ULL;
+            ev.values = {
+                mk_obs(2000, 20, 500, 10000, ad, ad * 25., 0.9990),
+                mk_obs(8000,  0,   0, 16000, static_cast<double>(k2_hits), static_cast<double>(k2_hits) * 25., 0.50),
+            };
+            ev.reference.resize(2); ev.overlap.resize(2);
+            std::vector<Reference> refs = {mk_ref(5000000ULL, 0U, 561ULL, 543ULL), mk_ref(5000000ULL, 1U, 561ULL, 543ULL)};
+            SharedEcEntry ec1{}; ec1.key.sp = {0U}; ec1.val = {2920ULL, 73000ULL, 1000ULL};
+            ev.shared_ecs.push_back(ec1);
+            if (k2_hits > 0ULL) {
+                SharedEcEntry ec2{}; ec2.key.sp = {0U, 1U}; ec2.val = {k2_hits, k2_hits * 25ULL, 1ULL};
+                ev.shared_ecs.push_back(ec2);
+            }
+            auto fit = infer(mk_exp(100000, 30000000), ev, refs, 2U, 0.01);
+            if (!(fit.genomes[0].margin > 0.)) fail_mask |= 32;
+        }
+    }
+
+    std::printf("V142_CONT_PROBE fail_mask=%d\n", fail_mask);
+    return fail_mask == 0 ? 0 : 1;
+}
+""",
+        encoding="utf-8",
+    )
+    exe = tmp_path / "probe_v142_cont"
+    inc = Path(__file__).resolve().parents[1] / "src" / "littoral" / "_native"
+    subprocess.run(
+        [_cxx(), "-std=c++20", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-Wno-unknown-pragmas", f"-I{inc}", str(src), "-o", str(exe)],
+        check=True,
+    )
+    rc = subprocess.run([str(exe)], check=False).returncode
+    assert rc == 0, f"probe_v142_cont failed with rc={rc}"
